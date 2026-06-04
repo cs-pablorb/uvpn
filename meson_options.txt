@@ -1,0 +1,2 @@
+option('trace', type : 'boolean', value : false,
+  description : 'Enable timestamped control-channel tracing')

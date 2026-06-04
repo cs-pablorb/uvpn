@@ -1,0 +1,34 @@
+project('uovpn', 'c',
+  version         : '0.1.0',
+  license         : 'MPL-2.0',
+  default_options : [
+    'c_std=c11',
+    'warning_level=2',
+    'b_ndebug=if-release',
+  ])
+
+# libdco is a separate project.  For development against an uninstalled
+# libdco build, point pkg-config at its build directory:
+#   PKG_CONFIG_PATH=../libdco/build/meson-uninstalled meson setup build
+libdco    = dependency('libdco')
+libssl    = dependency('libssl',    required : true)
+libcrypto = dependency('libcrypto', required : true)
+
+uovpn_sources = [
+    'main.c',
+    'reliable.c',
+    'tls_wrap.c',
+    'crypto.c',
+    'session.c',
+]
+
+uovpn_c_args = []
+if get_option('trace')
+    uovpn_c_args += '-DUOVPN_TRACE'
+endif
+
+executable('uovpn',
+    sources      : uovpn_sources,
+    c_args       : uovpn_c_args,
+    dependencies : [libdco, libssl, libcrypto],
+    install      : true)
