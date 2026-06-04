@@ -1,18 +1,39 @@
 #!/bin/bash
-# run-test.sh — end-to-end P2P connectivity test for uovpn
+# run-test.sh — end-to-end mesh connectivity test for uovpn
 #
-# Topology:
+# Topology: three nodes on a shared L2 transport segment (bridge in a
+# dedicated "switch" netns), asymmetric remote counts:
 #
-#   [ uovpn-server netns ]            [ uovpn-client netns ]
-#   veth-srv  192.168.99.1/24 <-----> veth-cli  192.168.99.2/24
-#   tun0      10.99.0.1/32             tun0      10.99.0.2/32
+#   node A (uovpn-A): transport 192.168.99.1, VPN 10.99.0.1
+#                     remotes: B and C        (2 initiated sessions)
+#   node B (uovpn-B): transport 192.168.99.2, VPN 10.99.0.2
+#                     remotes: C              (1 initiated session)
+#   node C (uovpn-C): transport 192.168.99.3, VPN 10.99.0.3
+#                     remotes: none           (pure listener)
+#
+#   [uovpn-A] vethA --+
+#   [uovpn-B] vethB --+-- br0 (netns uovpn-sw)
+#   [uovpn-C] vethC --+
+#
+# Each pair has exactly one direct session (A-B, A-C, B-C), so the full
+# 6-way directed ping matrix must pass.  Peer VPN IPs and peer-ids are
+# negotiated in-band (IV_IPV4 / IV_ID).
+#
+# Checks performed:
+#   1. full 6-way directed ping matrix (initial mesh)
+#   2. per-node /32 host routes learned via IV_IPV4
+#   3. per-node established-session counts (asymmetric initiator counts)
+#   4. rogue node R with an untrusted certificate is rejected by C and
+#      the mesh stays intact
+#   5. graceful B restart (SIGTERM): explicit exit notify lets A and C
+#      drop the session immediately; recovery within a few seconds
+#   6. B crash (SIGKILL): no exit notify — A recovers via the DCO
+#      keepalive timeout + backoff; matrix, routes, counts re-verified
 #
 # Requires real root (CAP_NET_ADMIN) because the ovpn kernel module uses
-# GENL_ADMIN_PERM for its netlink commands, which requires global
-# CAP_NET_ADMIN — unprivileged user namespaces are not sufficient.
+# GENL_ADMIN_PERM for its netlink commands.
 #
 # Usage:  sudo bash test/run-test.sh
-#         or: run from a root shell
 
 set -euo pipefail
 
@@ -33,21 +54,22 @@ if [ -d "$LIBDCO_BUILD" ]; then
     export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-SERVER_NS="uovpn-server"
-CLIENT_NS="uovpn-client"
-SERVER_TRANSPORT="192.168.99.1"
-CLIENT_TRANSPORT="192.168.99.2"
-SERVER_VPN="10.99.0.1"
-CLIENT_VPN="10.99.0.2"
+NODES=(A B C)
+ALL_NS=(A B C R)              # R = rogue node (untrusted cert)
+SW_NS="uovpn-sw"
 VPN_PORT=1194
-
-SERVER_LOG="/tmp/uovpn-server-$$.log"
-CLIENT_LOG="/tmp/uovpn-client-$$.log"
-
 CONNECT_TIMEOUT=30
+RECONNECT_TIMEOUT=40
 
-SERVER_PID=""
-CLIENT_PID=""
+declare -A TRANSPORT=( [A]=192.168.99.1 [B]=192.168.99.2 [C]=192.168.99.3
+                       [R]=192.168.99.9 )
+declare -A VPN=(       [A]=10.99.0.1    [B]=10.99.0.2    [C]=10.99.0.3
+                       [R]=10.99.0.9    )
+declare -A PID=()
+declare -A LOG=()
+for n in "${ALL_NS[@]}"; do
+    LOG[$n]="/tmp/uovpn-$n-$$.log"
+done
 
 # ------------------------------------------------------------------ #
 # Cleanup on exit                                                      #
@@ -56,26 +78,27 @@ CLIENT_PID=""
 cleanup() {
     local rc=$?
 
-    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
-    [ -n "$CLIENT_PID" ] && kill "$CLIENT_PID" 2>/dev/null || true
+    for n in "${ALL_NS[@]}"; do
+        [ -n "${PID[$n]:-}" ] && kill "${PID[$n]}" 2>/dev/null || true
+    done
     sleep 0.3
 
-    ip netns del "$SERVER_NS" 2>/dev/null || true
-    ip netns del "$CLIENT_NS" 2>/dev/null || true
-    # veth-srv disappears automatically when its namespace is deleted
+    for n in "${ALL_NS[@]}"; do
+        ip netns del "uovpn-$n" 2>/dev/null || true
+    done
+    ip netns del "$SW_NS" 2>/dev/null || true
 
     if [ $rc -eq 0 ]; then
         echo "[test] ✓ PASSED"
-        rm -f "$SERVER_LOG" "$CLIENT_LOG"
+        rm -f "${LOG[@]}"
     else
         echo "[test] ✗ FAILED (exit code $rc)"
-        echo
-        echo "=== Server log ==="
-        cat "$SERVER_LOG" 2>/dev/null || echo "  (empty)"
-        echo
-        echo "=== Client log ==="
-        cat "$CLIENT_LOG" 2>/dev/null || echo "  (empty)"
-        rm -f "$SERVER_LOG" "$CLIENT_LOG"
+        for n in "${ALL_NS[@]}"; do
+            echo
+            echo "=== Node $n log ==="
+            cat "${LOG[$n]}" 2>/dev/null || echo "  (empty)"
+        done
+        rm -f "${LOG[@]}"
     fi
     exit $rc
 }
@@ -114,9 +137,13 @@ check_prereqs() {
 # ------------------------------------------------------------------ #
 
 ensure_certs() {
-    if [ ! -f "$CERTS_DIR/tc.key" ] || \
-       [ ! -f "$CERTS_DIR/server.crt" ] || \
-       [ ! -f "$CERTS_DIR/client.crt" ]; then
+    local missing=0
+    for n in "${ALL_NS[@]}"; do
+        [ -f "$CERTS_DIR/node$n.crt" ] || missing=1
+    done
+    [ -f "$CERTS_DIR/tc.key" ] || missing=1
+
+    if [ "$missing" -eq 1 ]; then
         echo "[test] Generating test credentials..."
         bash "$SCRIPT_DIR/gen-certs.sh"
     else
@@ -125,134 +152,277 @@ ensure_certs() {
 }
 
 # ------------------------------------------------------------------ #
-# Network namespace setup                                              #
+# Network namespace setup: 3 nodes + 1 bridge ("switch") namespace      #
 # ------------------------------------------------------------------ #
 
 setup_namespaces() {
     echo "[test] Setting up network namespaces..."
 
     # Clean up any stale state from a previous run
-    ip netns del "$SERVER_NS" 2>/dev/null || true
-    ip netns del "$CLIENT_NS" 2>/dev/null || true
-    ip link del veth-srv 2>/dev/null || true
+    for n in "${ALL_NS[@]}"; do
+        ip netns del "uovpn-$n" 2>/dev/null || true
+    done
+    ip netns del "$SW_NS" 2>/dev/null || true
 
-    ip netns add "$SERVER_NS"
-    ip netns add "$CLIENT_NS"
+    ip netns add "$SW_NS"
+    ip netns exec "$SW_NS" ip link add br0 type bridge
+    ip netns exec "$SW_NS" ip link set br0 up
+    ip netns exec "$SW_NS" ip link set lo up
 
-    ip link add veth-srv type veth peer name veth-cli
-    ip link set veth-srv netns "$SERVER_NS"
-    ip link set veth-cli netns "$CLIENT_NS"
+    for n in "${ALL_NS[@]}"; do
+        ip netns add "uovpn-$n"
 
-    ip netns exec "$SERVER_NS" ip addr add "$SERVER_TRANSPORT/24" dev veth-srv
-    ip netns exec "$SERVER_NS" ip link set veth-srv up
-    ip netns exec "$SERVER_NS" ip link set lo up
+        ip link add "veth$n" type veth peer name "veth$n-br"
+        ip link set "veth$n"    netns "uovpn-$n"
+        ip link set "veth$n-br" netns "$SW_NS"
 
-    ip netns exec "$CLIENT_NS" ip addr add "$CLIENT_TRANSPORT/24" dev veth-cli
-    ip netns exec "$CLIENT_NS" ip link set veth-cli up
-    ip netns exec "$CLIENT_NS" ip link set lo up
+        ip netns exec "uovpn-$n" ip addr add "${TRANSPORT[$n]}/24" dev "veth$n"
+        ip netns exec "uovpn-$n" ip link set "veth$n" up
+        ip netns exec "uovpn-$n" ip link set lo up
 
-    # Sanity-check: transport-level connectivity
-    ip netns exec "$CLIENT_NS" ping -c1 -W2 "$SERVER_TRANSPORT" >/dev/null 2>&1 \
-        || { echo "[test] ERROR: veth connectivity check failed"; return 1; }
-    echo "[test] Transport layer OK: $SERVER_TRANSPORT <-> $CLIENT_TRANSPORT"
+        ip netns exec "$SW_NS" ip link set "veth$n-br" master br0
+        ip netns exec "$SW_NS" ip link set "veth$n-br" up
+    done
+
+    # Sanity-check: full transport-level mesh (incl. the rogue node)
+    for x in "${ALL_NS[@]}"; do
+        for y in "${ALL_NS[@]}"; do
+            [ "$x" = "$y" ] && continue
+            ip netns exec "uovpn-$x" ping -c1 -W2 "${TRANSPORT[$y]}" >/dev/null 2>&1 \
+                || { echo "[test] ERROR: transport $x -> $y failed"; return 1; }
+        done
+    done
+    echo "[test] Transport layer OK (full mesh)"
 }
 
 # ------------------------------------------------------------------ #
-# Start uovpn processes                                               #
+# Start uovpn nodes                                                    #
 # ------------------------------------------------------------------ #
 
-start_server() {
-    local client_fp
-    client_fp="$(cat "$CERTS_DIR/client.fp")"
+# start_node <name> [remote-node ...]
+start_node() {
+    local n=$1; shift
+    local args=()
 
-    echo "[test] Starting uovpn server (netns: $SERVER_NS)..."
-    ip netns exec "$SERVER_NS" \
+    for r in "$@"; do
+        args+=(--remote "${TRANSPORT[$r]}")
+    done
+    # Trust every other node's fingerprint
+    for o in "${NODES[@]}"; do
+        [ "$o" = "$n" ] && continue
+        args+=(--peer-fingerprint "$(cat "$CERTS_DIR/node$o.fp")")
+    done
+
+    echo "[test] Starting node $n (remotes: ${*:-none})..."
+    ip netns exec "uovpn-$n" \
         "$UOVPN" \
-            --server \
-            --port       "$VPN_PORT" \
-            --dev        tun0 \
-            --tls-crypt  "$CERTS_DIR/tc.key" \
-            --cert       "$CERTS_DIR/server.crt" \
-            --key        "$CERTS_DIR/server.key" \
-            --peer-fingerprint "$client_fp" \
-            --ifconfig   "$SERVER_VPN" "$CLIENT_VPN" \
-            --keepalive  5 30 \
-        >"$SERVER_LOG" 2>&1 &
-    SERVER_PID=$!
-    echo "[test] Server PID: $SERVER_PID"
+            --port      "$VPN_PORT" \
+            --dev       tun0 \
+            --tls-crypt "$CERTS_DIR/tc.key" \
+            --cert      "$CERTS_DIR/node$n.crt" \
+            --key       "$CERTS_DIR/node$n.key" \
+            --ifconfig  "${VPN[$n]}" \
+            --keepalive 2 10 \
+            "${args[@]}" \
+        >>"${LOG[$n]}" 2>&1 &
+    PID[$n]=$!
+    echo "[test] Node $n PID: ${PID[$n]}"
 }
 
-start_client() {
-    local server_fp
-    server_fp="$(cat "$CERTS_DIR/server.fp")"
-
-    echo "[test] Starting uovpn client (netns: $CLIENT_NS)..."
-    ip netns exec "$CLIENT_NS" \
-        "$UOVPN" \
-            --remote     "$SERVER_TRANSPORT" \
-            --port       "$VPN_PORT" \
-            --dev        tun0 \
-            --tls-crypt  "$CERTS_DIR/tc.key" \
-            --cert       "$CERTS_DIR/client.crt" \
-            --key        "$CERTS_DIR/client.key" \
-            --peer-fingerprint "$server_fp" \
-            --ifconfig   "$CLIENT_VPN" "$SERVER_VPN" \
-            --keepalive  5 30 \
-        >"$CLIENT_LOG" 2>&1 &
-    CLIENT_PID=$!
-    echo "[test] Client PID: $CLIENT_PID"
+start_all() {
+    # Listeners first to minimize initial retransmissions
+    start_node C
+    start_node B C
+    start_node A B C
 }
 
 # ------------------------------------------------------------------ #
-# Wait for both sides to report the tunnel as active                   #
+# Connectivity matrix                                                  #
 # ------------------------------------------------------------------ #
 
-wait_for_tunnel() {
-    echo "[test] Waiting for VPN tunnel (up to ${CONNECT_TIMEOUT}s)..."
+# ping_matrix <count> <timeout-per-ping>: all 6 directed pings
+ping_matrix() {
+    local count=$1 wait=$2 x y
+    for x in "${NODES[@]}"; do
+        for y in "${NODES[@]}"; do
+            [ "$x" = "$y" ] && continue
+            ip netns exec "uovpn-$x" \
+                ping -c"$count" -W"$wait" -i0.3 "${VPN[$y]}" >/dev/null 2>&1 \
+                || return 1
+        done
+    done
+    return 0
+}
 
-    local elapsed=0
-    while [ "$elapsed" -lt "$CONNECT_TIMEOUT" ]; do
-        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-            echo "[test] ERROR: server process died"
-            return 1
-        fi
-        if ! kill -0 "$CLIENT_PID" 2>/dev/null; then
-            echo "[test] ERROR: client process died"
-            return 1
-        fi
+wait_for_mesh() {
+    local timeout=$1 label=$2
+    echo "[test] Waiting for $label (up to ${timeout}s)..."
 
-        local srv_up cli_up
-        srv_up=$(grep -c "tunnel tun0 is up" "$SERVER_LOG" 2>/dev/null || true)
-        cli_up=$(grep -c "tunnel tun0 is up" "$CLIENT_LOG" 2>/dev/null || true)
+    # Wall-clock elapsed time: a failing matrix iteration costs more than
+    # one second (ping timeouts), so count real seconds, not iterations.
+    local start=$SECONDS
+    while [ $((SECONDS - start)) -lt "$timeout" ]; do
+        for n in "${NODES[@]}"; do
+            if ! kill -0 "${PID[$n]}" 2>/dev/null; then
+                echo "[test] ERROR: node $n died"
+                return 1
+            fi
+        done
 
-        if [ "${srv_up:-0}" -ge 1 ] && [ "${cli_up:-0}" -ge 1 ]; then
-            echo "[test] Both sides report tunnel up after ${elapsed}s"
+        if ping_matrix 1 1; then
+            echo "[test] $label OK after $((SECONDS - start))s"
             return 0
         fi
 
         sleep 1
-        elapsed=$((elapsed + 1))
     done
 
-    echo "[test] ERROR: timeout after ${CONNECT_TIMEOUT}s"
+    echo "[test] ERROR: timeout waiting for $label"
     return 1
 }
 
-# ------------------------------------------------------------------ #
-# Connectivity tests                                                   #
-# ------------------------------------------------------------------ #
-
-run_connectivity_tests() {
+run_full_matrix() {
     echo
-    echo "[test] --- Connectivity tests ---"
+    echo "[test] --- Connectivity matrix (6 directed paths) ---"
+    local x y
+    for x in "${NODES[@]}"; do
+        for y in "${NODES[@]}"; do
+            [ "$x" = "$y" ] && continue
+            echo "[test] ping $x -> $y (${VPN[$y]})"
+            ip netns exec "uovpn-$x" ping -c2 -W3 -i0.3 "${VPN[$y]}" >/dev/null
+        done
+    done
+    echo "[test] Full matrix passed."
+}
 
-    echo "[test] ping $SERVER_VPN from client namespace..."
-    ip netns exec "$CLIENT_NS" ping -c3 -W3 -i0.5 "$SERVER_VPN"
+# ------------------------------------------------------------------ #
+# Mesh state assertions                                                #
+# ------------------------------------------------------------------ #
 
-    echo "[test] ping $CLIENT_VPN from server namespace..."
-    ip netns exec "$SERVER_NS" ping -c3 -W3 -i0.5 "$CLIENT_VPN"
+# Every node must have learned a /32 host route (via IV_IPV4) to each
+# of its two peers.
+check_routes() {
+    echo
+    echo "[test] --- Host route check (learned via IV_IPV4) ---"
+    local x y
+    for x in "${NODES[@]}"; do
+        for y in "${NODES[@]}"; do
+            [ "$x" = "$y" ] && continue
+            if ! ip netns exec "uovpn-$x" ip route show dev tun0 \
+                    | grep -q "^${VPN[$y]} "; then
+                echo "[test] ERROR: node $x is missing the host route to ${VPN[$y]}"
+                ip netns exec "uovpn-$x" ip route show dev tun0 || true
+                return 1
+            fi
+        done
+    done
+    echo "[test] All 6 host routes present."
+}
 
-    echo "[test] All connectivity tests passed."
+# Every node must have an established session with each of the other
+# two nodes — A initiated 2, B initiated 1 + accepted 1, C accepted 2.
+# (>= because logs accumulate across the reconnect check.)
+check_peer_counts() {
+    echo
+    echo "[test] --- Per-node session count check ---"
+    local n count
+    for n in "${NODES[@]}"; do
+        count=$(grep -Ec 'peer [0-9]+ .* is up' "${LOG[$n]}" || true)
+        if [ "$count" -lt 2 ]; then
+            echo "[test] ERROR: node $n reports only $count peer(s) up (expected 2)"
+            return 1
+        fi
+        echo "[test] node $n: $count peer-up event(s)"
+    done
+}
+
+# ------------------------------------------------------------------ #
+# Rogue node: valid tls-crypt key but a certificate nobody trusts.     #
+# Its connection to C must be rejected; the mesh must stay intact.     #
+# ------------------------------------------------------------------ #
+
+rogue_check() {
+    echo
+    echo "[test] --- Rogue node check (untrusted certificate) ---"
+
+    echo "[test] Starting rogue node R -> C..."
+    ip netns exec "uovpn-R" \
+        "$UOVPN" \
+            --port      "$VPN_PORT" \
+            --dev       tun0 \
+            --tls-crypt "$CERTS_DIR/tc.key" \
+            --cert      "$CERTS_DIR/nodeR.crt" \
+            --key       "$CERTS_DIR/nodeR.key" \
+            --ifconfig  "${VPN[R]}" \
+            --keepalive 2 10 \
+            --peer-fingerprint "$(cat "$CERTS_DIR/nodeC.fp")" \
+            --remote    "${TRANSPORT[C]}" \
+        >>"${LOG[R]}" 2>&1 &
+    PID[R]=$!
+
+    sleep 5
+
+    if grep -Eq 'peer [0-9]+ .* is up' "${LOG[R]}"; then
+        echo "[test] ERROR: rogue node established a session!"
+        return 1
+    fi
+    if ! grep -q "matches no configured fingerprint" "${LOG[C]}"; then
+        echo "[test] ERROR: node C never rejected the rogue certificate"
+        return 1
+    fi
+    if ip netns exec "uovpn-C" ip route show dev tun0 \
+            | grep -q "^${VPN[R]} "; then
+        echo "[test] ERROR: node C installed a route for the rogue node"
+        return 1
+    fi
+
+    kill "${PID[R]}" 2>/dev/null || true
+    PID[R]=""
+    echo "[test] Rogue node correctly rejected."
+
+    # The mesh must be unaffected
+    ping_matrix 1 2 || { echo "[test] ERROR: mesh degraded after rogue attempt"; return 1; }
+    echo "[test] Mesh unaffected by rogue attempt."
+}
+
+# ------------------------------------------------------------------ #
+# Reconnect checks: restart node B, gracefully and by crash            #
+# ------------------------------------------------------------------ #
+
+# Graceful restart (SIGTERM): B sends explicit exit notifications, so A
+# and C drop their sessions immediately and A reconnects within ~1-3s —
+# no keepalive timeout involved.
+graceful_restart_check() {
+    echo
+    echo "[test] --- Reconnect check 1: graceful restart of node B (exit notify) ---"
+    kill "${PID[B]}"
+    wait "${PID[B]}" 2>/dev/null || true
+    PID[B]=""
+    sleep 1
+
+    start_node B C
+    wait_for_mesh "$RECONNECT_TIMEOUT" "mesh recovery after graceful B restart"
+
+    if ! grep -q "peer .* announced exit" "${LOG[A]}"; then
+        echo "[test] ERROR: node A never received B's exit notification"
+        return 1
+    fi
+    echo "[test] Exit notification confirmed in A's log."
+}
+
+# Crash restart (SIGKILL): no exit notification is sent; A's stale
+# session must die via the DCO keepalive timeout (~10s with
+# --keepalive 2 10) before its backoff reconnect kicks in.
+crash_restart_check() {
+    echo
+    echo "[test] --- Reconnect check 2: crash of node B (keepalive timeout) ---"
+    kill -9 "${PID[B]}"
+    wait "${PID[B]}" 2>/dev/null || true
+    PID[B]=""
+    sleep 1
+
+    start_node B C
+    wait_for_mesh "$RECONNECT_TIMEOUT" "mesh recovery after B crash"
 }
 
 # ------------------------------------------------------------------ #
@@ -260,15 +430,21 @@ run_connectivity_tests() {
 # ------------------------------------------------------------------ #
 
 echo "========================================"
-echo " uovpn P2P integration test"
+echo " uovpn 3-node mesh integration test"
 echo "========================================"
 echo
 
 check_prereqs
 ensure_certs
 setup_namespaces
-start_server
-sleep 0.5
-start_client
-wait_for_tunnel
-run_connectivity_tests
+start_all
+wait_for_mesh "$CONNECT_TIMEOUT" "initial mesh"
+run_full_matrix
+check_routes
+check_peer_counts
+rogue_check
+graceful_restart_check
+crash_restart_check
+run_full_matrix
+check_routes
+check_peer_counts

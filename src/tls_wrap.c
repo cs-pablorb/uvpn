@@ -56,8 +56,8 @@
  *
  * We only use the first 32 bytes of each 128-byte section.
  */
-int tls_wrap_key_load(const char *path, bool is_server,
-                       struct tls_wrap_key *key)
+/* Parse the static key file into its raw bytes.  Returns 0 on success. */
+static int key_file_parse(const char *path, uint8_t raw[512])
 {
     FILE *fp = fopen(path, "r");
     if (!fp) {
@@ -65,7 +65,6 @@ int tls_wrap_key_load(const char *path, bool is_server,
         return -1;
     }
 
-    uint8_t raw[512];
     int raw_len = 0;
     char line[256];
     bool in_block = false;
@@ -100,14 +99,19 @@ int tls_wrap_key_load(const char *path, bool is_server,
         fprintf(stderr, "tls_wrap: key file too short (%d bytes)\n", raw_len);
         return -1;
     }
+    return 0;
+}
 
-    /*
-     * key2[0]: cipher = raw[0..63],   hmac = raw[64..127]
-     * key2[1]: cipher = raw[128..191], hmac = raw[192..255]
-     *
-     * Client (direction=0): enc=key2[0], dec=key2[1]
-     * Server (direction=1): enc=key2[1], dec=key2[0]
-     */
+/*
+ * key2[0]: cipher = raw[0..63],   hmac = raw[64..127]
+ * key2[1]: cipher = raw[128..191], hmac = raw[192..255]
+ *
+ * Client (direction=0): enc=key2[0], dec=key2[1]
+ * Server (direction=1): enc=key2[1], dec=key2[0]
+ */
+static void key_split(const uint8_t raw[512], bool is_server,
+                       struct tls_wrap_key *key)
+{
     const uint8_t *k0_cipher = raw;
     const uint8_t *k0_hmac   = raw + 64;
     const uint8_t *k1_cipher = raw + 128;
@@ -124,6 +128,29 @@ int tls_wrap_key_load(const char *path, bool is_server,
         memcpy(key->ke_dec, k0_cipher, 32);
         memcpy(key->ka_dec, k0_hmac,   32);
     }
+}
+
+int tls_wrap_key_load(const char *path, bool is_server,
+                       struct tls_wrap_key *key)
+{
+    uint8_t raw[512];
+
+    if (key_file_parse(path, raw) < 0)
+        return -1;
+    key_split(raw, is_server, key);
+    return 0;
+}
+
+int tls_wrap_key_load_both(const char *path,
+                            struct tls_wrap_key *initiator_key,
+                            struct tls_wrap_key *responder_key)
+{
+    uint8_t raw[512];
+
+    if (key_file_parse(path, raw) < 0)
+        return -1;
+    key_split(raw, false, initiator_key);
+    key_split(raw, true,  responder_key);
     return 0;
 }
 

@@ -15,11 +15,11 @@ libssl    = dependency('libssl',    required : true)
 libcrypto = dependency('libcrypto', required : true)
 
 uovpn_sources = [
-    'main.c',
-    'reliable.c',
-    'tls_wrap.c',
-    'crypto.c',
-    'session.c',
+    'src/main.c',
+    'src/reliable.c',
+    'src/tls_wrap.c',
+    'src/crypto.c',
+    'src/session.c',
 ]
 
 uovpn_c_args = []

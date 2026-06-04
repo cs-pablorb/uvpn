@@ -45,6 +45,19 @@ int tls_wrap_key_load(const char *path, bool is_server,
                        struct tls_wrap_key *key);
 
 /*
+ * tls_wrap_key_load_both - load the static key in both directional variants.
+ *
+ * Fills @initiator_key with the direction-0 (initiator/client) view and
+ * @responder_key with the direction-1 (responder/server) view, so a mesh
+ * node can run sessions in either role from a single key file.
+ *
+ * Returns 0 on success, -1 on error.
+ */
+int tls_wrap_key_load_both(const char *path,
+                            struct tls_wrap_key *initiator_key,
+                            struct tls_wrap_key *responder_key);
+
+/*
  * tls_crypt_wrap - encrypt and authenticate a control packet.
  *
  * Input layout expected in @plain / @plain_len:
