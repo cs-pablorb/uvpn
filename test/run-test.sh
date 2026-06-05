@@ -30,12 +30,33 @@
 #   6. B crash (SIGKILL): no exit notify — A recovers via the DCO
 #      keepalive timeout + backoff; matrix, routes, counts re-verified
 #
-# Requires real root (CAP_NET_ADMIN) because the ovpn kernel module uses
-# GENL_ADMIN_PERM for its netlink commands.
+# Runs UNPRIVILEGED: the whole test re-executes itself inside an
+# unprivileged user namespace (unshare -r -m -n) where the current user
+# maps to root and holds CAP_NET_ADMIN over the test's network
+# namespaces.  This relies on the ovpn kernel module accepting
+# namespace-local CAP_NET_ADMIN for its netlink commands.
 #
-# Usage:  sudo bash test/run-test.sh
+# Usage:  bash test/run-test.sh
 
 set -euo pipefail
+
+# ------------------------------------------------------------------ #
+# Privilege setup: re-exec inside an unprivileged user namespace       #
+# ------------------------------------------------------------------ #
+
+if [ -z "${UOVPN_TEST_UNSHARED:-}" ]; then
+    if ! unshare -r -m -n true 2>/dev/null; then
+        echo "[test] ERROR: cannot create user namespaces (unshare -r -m -n failed)"
+        exit 1
+    fi
+    export UOVPN_TEST_UNSHARED=1
+    # user ns (root mapping) + mount ns (private /run/netns) + fresh
+    # "root" network ns to keep the host's networking untouched
+    exec unshare -r -m -n bash "$0" "$@"
+fi
+
+# Private /run so `ip netns add` never touches the host's namespace dir
+mount -t tmpfs tmpfs /run
 
 # ------------------------------------------------------------------ #
 # Paths and constants                                                  #
@@ -88,6 +109,8 @@ cleanup() {
     done
     ip netns del "$SW_NS" 2>/dev/null || true
 
+    rm -f /tmp/uovpn-*-$$.conf
+
     if [ $rc -eq 0 ]; then
         echo "[test] ✓ PASSED"
         rm -f "${LOG[@]}"
@@ -110,12 +133,6 @@ trap cleanup EXIT
 
 check_prereqs() {
     local ok=1
-
-    if [ "$(id -u)" -ne 0 ]; then
-        echo "[test] ERROR: must run as root (ovpn genl requires global CAP_NET_ADMIN)"
-        echo "       Run with: sudo $0"
-        ok=0
-    fi
 
     if [ ! -x "$UOVPN" ]; then
         echo "[test] ERROR: $UOVPN not found — run 'ninja -C build' first"
@@ -200,30 +217,46 @@ setup_namespaces() {
 # ------------------------------------------------------------------ #
 
 # start_node <name> [remote-node ...]
+#
+# Nodes A/B/C are configured via an OpenVPN-style config file with ALL
+# credentials inline (<cert>/<key>/<tls-crypt>/<peer-fingerprint>),
+# exercising the config-file path.  The rogue node (rogue_check) keeps
+# using command-line flags so that path stays covered too.
 start_node() {
     local n=$1; shift
-    local args=()
+    local conf="/tmp/uovpn-$n-$$.conf"
 
-    for r in "$@"; do
-        args+=(--remote "${TRANSPORT[$r]}")
-    done
-    # Trust every other node's fingerprint
-    for o in "${NODES[@]}"; do
-        [ "$o" = "$n" ] && continue
-        args+=(--peer-fingerprint "$(cat "$CERTS_DIR/node$o.fp")")
-    done
+    {
+        echo "# uovpn mesh test — node $n"
+        echo "port $VPN_PORT"
+        echo "dev tun0"
+        echo "ifconfig ${VPN[$n]}"
+        echo "keepalive 2 10"
+        for r in "$@"; do
+            echo "remote ${TRANSPORT[$r]} $VPN_PORT"
+        done
+        # Trust every other node's fingerprint
+        echo "<peer-fingerprint>"
+        for o in "${NODES[@]}"; do
+            [ "$o" = "$n" ] && continue
+            cat "$CERTS_DIR/node$o.fp"
+        done
+        echo "</peer-fingerprint>"
+        echo "<tls-crypt>"
+        cat "$CERTS_DIR/tc.key"
+        echo "</tls-crypt>"
+        echo "<cert>"
+        cat "$CERTS_DIR/node$n.crt"
+        echo "</cert>"
+        echo "<key>"
+        cat "$CERTS_DIR/node$n.key"
+        echo "</key>"
+    } > "$conf"
+    chmod 600 "$conf"
 
     echo "[test] Starting node $n (remotes: ${*:-none})..."
     ip netns exec "uovpn-$n" \
-        "$UOVPN" \
-            --port      "$VPN_PORT" \
-            --dev       tun0 \
-            --tls-crypt "$CERTS_DIR/tc.key" \
-            --cert      "$CERTS_DIR/node$n.crt" \
-            --key       "$CERTS_DIR/node$n.key" \
-            --ifconfig  "${VPN[$n]}" \
-            --keepalive 2 10 \
-            "${args[@]}" \
+        "$UOVPN" --config "$conf" \
         >>"${LOG[$n]}" 2>&1 &
     PID[$n]=$!
     echo "[test] Node $n PID: ${PID[$n]}"

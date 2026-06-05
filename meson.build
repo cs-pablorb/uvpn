@@ -16,6 +16,7 @@ libcrypto = dependency('libcrypto', required : true)
 
 uovpn_sources = [
     'src/main.c',
+    'src/config.c',
     'src/reliable.c',
     'src/tls_wrap.c',
     'src/crypto.c',

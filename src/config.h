@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+/*
+ * uovpn — configuration parsing (command line and config file)
+ *
+ * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ */
+#ifndef UOVPN_CONFIG_H
+#define UOVPN_CONFIG_H
+
+#include <stdint.h>
+
+#define MAX_REMOTES 16
+#define MAX_FPS     16
+
+/*
+ * Parsed configuration.
+ *
+ * Every credential can be given as a file path (cert_file, ...) or as
+ * inline PEM/key material (cert_inline, ...) loaded from an OpenVPN-style
+ * <cert>...</cert> block in the config file.  Inline pointers reference
+ * the config-file buffer, which stays alive for the process lifetime.
+ */
+struct args {
+    const char *remotes[MAX_REMOTES];   /* "<host>[:<port>]" */
+    int         remote_count;
+    int         port;
+    const char *dev;
+    const char *tls_crypt_file, *tls_crypt_inline;
+    const char *cert_file,      *cert_inline;
+    const char *key_file,       *key_inline;
+    const char *ca_file,        *ca_inline;
+    uint8_t     fps[MAX_FPS][32];
+    int         fp_count;
+    const char *local_vpn4;
+    const char *local_vpn6;
+    int         keepalive_interval;
+    int         keepalive_timeout;
+};
+
+/*
+ * parse_args - parse the command line into @a.
+ *
+ * Supports the same options as the config file (prefixed with "--"),
+ * plus "--config FILE" which loads a config file in place.
+ * Returns 0 on success, -1 on error (after printing a message).
+ */
+int parse_args(int argc, char **argv, struct args *a);
+
+/*
+ * config_load - parse an OpenVPN-style config file into @a.
+ *
+ * One option per line (no "--" prefix), '#'/';' comments, and inline
+ * blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>.
+ * The file content is kept in memory for the process lifetime.
+ * Returns 0 on success, -1 on error (after printing a message).
+ */
+int config_load(const char *path, struct args *a);
+
+void usage(const char *prog);
+
+#endif /* UOVPN_CONFIG_H */

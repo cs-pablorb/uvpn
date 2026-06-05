@@ -611,6 +611,67 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 }
 
 /* ------------------------------------------------------------------ */
+/* Inline (in-memory PEM) credential loading                            */
+/* ------------------------------------------------------------------ */
+
+static int use_cert_inline(SSL_CTX *ctx, const char *pem)
+{
+    BIO *b = BIO_new_mem_buf(pem, -1);
+    X509 *x = b ? PEM_read_bio_X509(b, NULL, NULL, NULL) : NULL;
+    int ok = x && SSL_CTX_use_certificate(ctx, x) == 1;
+
+    X509_free(x);
+    BIO_free(b);
+    if (!ok) {
+        fprintf(stderr, "session: failed to load inline certificate\n");
+        ERR_print_errors_fp(stderr);
+        return -1;
+    }
+    return 0;
+}
+
+static int use_key_inline(SSL_CTX *ctx, const char *pem)
+{
+    BIO *b = BIO_new_mem_buf(pem, -1);
+    EVP_PKEY *pk = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, NULL) : NULL;
+    int ok = pk && SSL_CTX_use_PrivateKey(ctx, pk) == 1;
+
+    EVP_PKEY_free(pk);
+    BIO_free(b);
+    if (!ok) {
+        fprintf(stderr, "session: failed to load inline private key\n");
+        ERR_print_errors_fp(stderr);
+        return -1;
+    }
+    return 0;
+}
+
+static int use_ca_inline(SSL_CTX *ctx, const char *pem)
+{
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    BIO *b = BIO_new_mem_buf(pem, -1);
+    int loaded = 0;
+
+    if (b) {
+        X509 *x;
+        while ((x = PEM_read_bio_X509(b, NULL, NULL, NULL)) != NULL) {
+            if (X509_STORE_add_cert(store, x) == 1)
+                loaded++;
+            X509_free(x);
+        }
+        /* The read loop always ends with a "no start line" error */
+        ERR_clear_error();
+    }
+    BIO_free(b);
+
+    if (loaded == 0) {
+        fprintf(stderr, "session: no usable certificate in inline CA\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Session initialisation                                               */
 /* ------------------------------------------------------------------ */
 
@@ -645,14 +706,20 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
     /* Minimum TLS 1.2 */
     SSL_CTX_set_min_proto_version(sess->ssl_ctx, TLS1_2_VERSION);
 
-    /* Load certificate and private key */
-    if (cfg->cert_file &&
+    /* Load certificate and private key (inline PEM wins over a path) */
+    if (cfg->cert_inline) {
+        if (use_cert_inline(sess->ssl_ctx, cfg->cert_inline) < 0)
+            goto err;
+    } else if (cfg->cert_file &&
         SSL_CTX_use_certificate_file(sess->ssl_ctx, cfg->cert_file,
                                       SSL_FILETYPE_PEM) != 1) {
         ERR_print_errors_fp(stderr);
         goto err;
     }
-    if (cfg->key_file &&
+    if (cfg->key_inline) {
+        if (use_key_inline(sess->ssl_ctx, cfg->key_inline) < 0)
+            goto err;
+    } else if (cfg->key_file &&
         SSL_CTX_use_PrivateKey_file(sess->ssl_ctx, cfg->key_file,
                                      SSL_FILETYPE_PEM) != 1) {
         ERR_print_errors_fp(stderr);
@@ -666,9 +733,12 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
                            SSL_VERIFY_PEER |
                            SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
                            verify_peer_fingerprint_cb);
-    } else if (cfg->ca_file) {
-        if (SSL_CTX_load_verify_locations(sess->ssl_ctx,
-                                           cfg->ca_file, NULL) != 1) {
+    } else if (cfg->ca_inline || cfg->ca_file) {
+        if (cfg->ca_inline) {
+            if (use_ca_inline(sess->ssl_ctx, cfg->ca_inline) < 0)
+                goto err;
+        } else if (SSL_CTX_load_verify_locations(sess->ssl_ctx,
+                                                  cfg->ca_file, NULL) != 1) {
             ERR_print_errors_fp(stderr);
             goto err;
         }

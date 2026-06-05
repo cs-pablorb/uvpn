@@ -58,6 +58,15 @@ int tls_wrap_key_load_both(const char *path,
                             struct tls_wrap_key *responder_key);
 
 /*
+ * tls_wrap_key_load_both_mem - like tls_wrap_key_load_both, but parses
+ * the key material from a NUL-terminated in-memory string (e.g. an
+ * inline <tls-crypt> config block).
+ */
+int tls_wrap_key_load_both_mem(const char *data,
+                                struct tls_wrap_key *initiator_key,
+                                struct tls_wrap_key *responder_key);
+
+/*
  * tls_crypt_wrap - encrypt and authenticate a control packet.
  *
  * Input layout expected in @plain / @plain_len:

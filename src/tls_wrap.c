@@ -56,22 +56,23 @@
  *
  * We only use the first 32 bytes of each 128-byte section.
  */
-/* Parse the static key file into its raw bytes.  Returns 0 on success. */
-static int key_file_parse(const char *path, uint8_t raw[512])
+/* Parse static key material from memory.  Returns 0 on success. */
+static int key_data_parse(const char *data, uint8_t raw[512])
 {
-    FILE *fp = fopen(path, "r");
-    if (!fp) {
-        perror(path);
-        return -1;
-    }
-
     int raw_len = 0;
-    char line[256];
     bool in_block = false;
+    const char *p = data;
 
-    while (fgets(line, sizeof(line), fp)) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = '\0';
+    while (*p) {
+        /* Carve out one line (bounded copy; input is read-only) */
+        char line[256];
+        size_t l = strcspn(p, "\n");
+        size_t cp = l < sizeof(line) - 1 ? l : sizeof(line) - 1;
+        memcpy(line, p, cp);
+        line[cp] = '\0';
+        p += l;
+        if (*p == '\n')
+            p++;
 
         if (strstr(line, "-----BEGIN OpenVPN Static key")) {
             in_block = true;
@@ -86,20 +87,37 @@ static int key_file_parse(const char *path, uint8_t raw[512])
         for (size_t i = 0; i + 1 < llen && raw_len < 512; i += 2) {
             unsigned int byte;
             if (sscanf(line + i, "%02x", &byte) != 1) {
-                fclose(fp);
-                fprintf(stderr, "tls_wrap: invalid hex in key file\n");
+                fprintf(stderr, "tls_wrap: invalid hex in key material\n");
                 return -1;
             }
             raw[raw_len++] = (uint8_t)byte;
         }
     }
-    fclose(fp);
 
     if (raw_len < 256) {
-        fprintf(stderr, "tls_wrap: key file too short (%d bytes)\n", raw_len);
+        fprintf(stderr, "tls_wrap: key material too short (%d bytes)\n",
+                raw_len);
         return -1;
     }
     return 0;
+}
+
+/* Parse the static key file into its raw bytes.  Returns 0 on success. */
+static int key_file_parse(const char *path, uint8_t raw[512])
+{
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        perror(path);
+        return -1;
+    }
+
+    /* The key file is ~1.3 KB; 8 KB leaves ample headroom */
+    char data[8192];
+    size_t n = fread(data, 1, sizeof(data) - 1, fp);
+    fclose(fp);
+    data[n] = '\0';
+
+    return key_data_parse(data, raw);
 }
 
 /*
@@ -148,6 +166,19 @@ int tls_wrap_key_load_both(const char *path,
     uint8_t raw[512];
 
     if (key_file_parse(path, raw) < 0)
+        return -1;
+    key_split(raw, false, initiator_key);
+    key_split(raw, true,  responder_key);
+    return 0;
+}
+
+int tls_wrap_key_load_both_mem(const char *data,
+                                struct tls_wrap_key *initiator_key,
+                                struct tls_wrap_key *responder_key)
+{
+    uint8_t raw[512];
+
+    if (key_data_parse(data, raw) < 0)
         return -1;
     key_split(raw, false, initiator_key);
     key_split(raw, true,  responder_key);

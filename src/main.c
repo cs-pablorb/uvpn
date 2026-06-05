@@ -9,16 +9,12 @@
  * their VPN IP (IV_IPV4/IV_IPV6) and the peer-id to stamp on data
  * packets (IV_ID) in-band during the key exchange.
  *
- * Usage:
- *   uovpn --port <n> --dev <ifname> --tls-crypt <key.key>
- *         --cert <c.pem> --key <k.pem>
- *         { --ca <ca.crt> | --peer-fingerprint SHA256:XX:... [...] }
- *         [--remote <host>[:<port>] ...]
- *         [--ifconfig <local_vpn_ipv4>] [--ifconfig-ipv6 <local_vpn_ipv6>]
- *         [--keepalive <interval> <timeout>]
+ * Configuration comes from the command line and/or an OpenVPN-style
+ * config file (--config FILE) with inline <cert>/<key>/... blocks; see
+ * config.c and usage() for the option list.
  *
  * Note: configure each peer pair in ONE direction only (exactly one of
- * the two nodes lists the other as --remote); simultaneous connect
+ * the two nodes lists the other as a remote); simultaneous connect
  * creates two redundant sessions.
  */
 
@@ -37,11 +33,10 @@
 #include <unistd.h>
 
 #include "libdco.h"
+#include "config.h"
 #include "session.h"
 
 #define MAX_SESSIONS       32
-#define MAX_REMOTES        16
-#define MAX_FPS            16
 #define HANDSHAKE_TIMEOUT  30   /* seconds before a stalled session dies */
 #define BACKOFF_INITIAL    1    /* reconnect backoff, seconds            */
 #define BACKOFF_MAX        60
@@ -56,128 +51,6 @@ static void on_signal(int sig)
 {
     (void)sig;
     g_stop = 1;
-}
-
-/* ------------------------------------------------------------------ */
-/* Argument parsing                                                     */
-/* ------------------------------------------------------------------ */
-
-struct args {
-    const char *remotes[MAX_REMOTES];   /* "<host>[:<port>]" */
-    int         remote_count;
-    int         port;
-    const char *dev;
-    const char *tls_crypt_file;
-    const char *cert_file;
-    const char *key_file;
-    const char *ca_file;
-    uint8_t     fps[MAX_FPS][32];
-    int         fp_count;
-    const char *local_vpn4;
-    const char *local_vpn6;
-    int         keepalive_interval;
-    int         keepalive_timeout;
-};
-
-static void usage(const char *prog)
-{
-    fprintf(stderr,
-        "Usage: %s --port N --dev IFACE --tls-crypt FILE\n"
-        "          --cert FILE --key FILE\n"
-        "          { --ca FILE | --peer-fingerprint SHA256:XX:... [...] }\n"
-        "          [--remote HOST[:PORT] ...]\n"
-        "          [--ifconfig LOCAL_VPN_IPV4] [--ifconfig-ipv6 LOCAL_VPN_IPV6]\n"
-        "          [--keepalive INTERVAL TIMEOUT]\n",
-        prog);
-}
-
-static int parse_fingerprint(const char *str, uint8_t out[32])
-{
-    /* Accept "SHA256:AB:CD:..." or "AB:CD:..." */
-    if (strncasecmp(str, "SHA256:", 7) == 0)
-        str += 7;
-
-    int n = 0;
-    while (*str && n < 32) {
-        unsigned int b;
-        if (sscanf(str, "%02x", &b) != 1)
-            return -1;
-        out[n++] = (uint8_t)b;
-        str += 2;
-        if (*str == ':') str++;
-    }
-    return (n == 32) ? 0 : -1;
-}
-
-static int parse_args(int argc, char **argv, struct args *a)
-{
-    memset(a, 0, sizeof(*a));
-    a->port               = 1194;
-    a->keepalive_interval = 10;
-    a->keepalive_timeout  = 60;
-
-    for (int i = 1; i < argc; i++) {
-#define NEXTARG(dst) do { \
-    if (++i >= argc) { fprintf(stderr, "missing arg for %s\n", argv[i-1]); return -1; } \
-    (dst) = argv[i]; } while (0)
-
-        if (!strcmp(argv[i], "--remote")) {
-            const char *r; NEXTARG(r);
-            if (a->remote_count >= MAX_REMOTES) {
-                fprintf(stderr, "too many remotes (max %d)\n", MAX_REMOTES);
-                return -1;
-            }
-            a->remotes[a->remote_count++] = r;
-        } else if (!strcmp(argv[i], "--port")) {
-            const char *s; NEXTARG(s);
-            a->port = atoi(s);
-        } else if (!strcmp(argv[i], "--dev")) {
-            NEXTARG(a->dev);
-        } else if (!strcmp(argv[i], "--tls-crypt")) {
-            NEXTARG(a->tls_crypt_file);
-        } else if (!strcmp(argv[i], "--cert")) {
-            NEXTARG(a->cert_file);
-        } else if (!strcmp(argv[i], "--key")) {
-            NEXTARG(a->key_file);
-        } else if (!strcmp(argv[i], "--ca")) {
-            NEXTARG(a->ca_file);
-        } else if (!strcmp(argv[i], "--peer-fingerprint")) {
-            const char *fp; NEXTARG(fp);
-            if (a->fp_count >= MAX_FPS) {
-                fprintf(stderr, "too many fingerprints (max %d)\n", MAX_FPS);
-                return -1;
-            }
-            if (parse_fingerprint(fp, a->fps[a->fp_count]) < 0) {
-                fprintf(stderr, "invalid fingerprint: %s\n", fp);
-                return -1;
-            }
-            a->fp_count++;
-        } else if (!strcmp(argv[i], "--ifconfig")) {
-            NEXTARG(a->local_vpn4);
-        } else if (!strcmp(argv[i], "--ifconfig-ipv6")) {
-            NEXTARG(a->local_vpn6);
-        } else if (!strcmp(argv[i], "--keepalive")) {
-            const char *s; NEXTARG(s); a->keepalive_interval = atoi(s);
-            NEXTARG(s);                a->keepalive_timeout  = atoi(s);
-        } else {
-            fprintf(stderr, "unknown option: %s\n", argv[i]);
-            return -1;
-        }
-#undef NEXTARG
-    }
-
-    if (!a->dev || !a->tls_crypt_file || !a->cert_file || !a->key_file) {
-        fprintf(stderr, "uovpn: --dev, --tls-crypt, --cert and --key are required\n");
-        return -1;
-    }
-    if (!a->ca_file && a->fp_count == 0) {
-        fprintf(stderr, "uovpn: one of --ca or --peer-fingerprint is required\n");
-        return -1;
-    }
-    if (!a->local_vpn4 && !a->local_vpn6)
-        fprintf(stderr, "uovpn: warning: no --ifconfig — peers will have no "
-                        "route to this node\n");
-    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -389,8 +262,11 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
         .udp_fd                 = ctx->udp_fd,
         .peer_addrlen           = plen,
         .cert_file              = ctx->args->cert_file,
+        .cert_inline            = ctx->args->cert_inline,
         .key_file               = ctx->args->key_file,
+        .key_inline             = ctx->args->key_inline,
         .ca_file                = ctx->args->ca_file,
+        .ca_inline              = ctx->args->ca_inline,
         .peer_fingerprints      = ctx->args->fp_count ? ctx->args->fps : NULL,
         .peer_fingerprint_count = ctx->args->fp_count,
         .wrap_key               = is_initiator ? ctx->initiator_key
@@ -685,8 +561,12 @@ int main(int argc, char **argv)
         goto err_dco;
 
     /* Load the tls-crypt key in both directional variants */
-    if (tls_wrap_key_load_both(a.tls_crypt_file,
-                                &ctx.initiator_key, &ctx.responder_key) < 0) {
+    int kret = a.tls_crypt_inline
+        ? tls_wrap_key_load_both_mem(a.tls_crypt_inline,
+                                      &ctx.initiator_key, &ctx.responder_key)
+        : tls_wrap_key_load_both(a.tls_crypt_file,
+                                  &ctx.initiator_key, &ctx.responder_key);
+    if (kret < 0) {
         fprintf(stderr, "uovpn: failed to load tls-crypt key\n");
         goto err_udp;
     }

@@ -40,10 +40,11 @@ struct session_cfg {
     struct sockaddr_storage peer_addr;
     socklen_t               peer_addrlen;
 
-    /* TLS credentials */
-    const char *cert_file;
-    const char *key_file;
-    const char *ca_file;        /* NULL when fingerprints are set */
+    /* TLS credentials: either a file path or inline PEM material
+     * (the *_inline variant wins when both are set) */
+    const char *cert_file, *cert_inline;
+    const char *key_file,  *key_inline;
+    const char *ca_file,   *ca_inline;  /* unused when fingerprints set */
 
     /* Table of acceptable peer certificate fingerprints (SHA-256).
      * Shared by all sessions; any match is accepted.
