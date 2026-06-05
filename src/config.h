@@ -35,6 +35,7 @@ struct args {
     const char *local_vpn6;
     int         keepalive_interval;
     int         keepalive_timeout;
+    int         reneg_sec;
 };
 
 /*

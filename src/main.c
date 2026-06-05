@@ -278,6 +278,7 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
         .local_vpn_ip6          = ctx->args->local_vpn6,
         .keepalive_interval     = ctx->args->keepalive_interval,
         .keepalive_timeout      = ctx->args->keepalive_timeout,
+        .reneg_sec              = ctx->args->reneg_sec,
     };
     memcpy(&cfg.peer_addr, peer, plen);
 
@@ -375,6 +376,22 @@ static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
 
     session_destroy(ctx, slot, true);
     schedule_reconnect(ctx, slot);
+}
+
+/* The kernel asks for a key rotation (data-channel packet-id space for
+ * the current key is running out): renegotiate ahead of the timer. */
+static void on_key_swap_needed(uint32_t peer_id, int key_id, void *user_data)
+{
+    struct app_ctx *ctx = user_data;
+    (void)key_id;
+
+    int slot = slot_by_peer_id(ctx, peer_id);
+    if (slot < 0)
+        return;
+
+    fprintf(stderr, "uovpn: kernel requests key rotation for peer %u\n",
+            peer_id);
+    session_rekey_start(ctx->slots[slot]);
 }
 
 static void on_peer_float(uint32_t peer_id,
@@ -530,8 +547,9 @@ int main(int argc, char **argv)
 
     /* DCO callbacks */
     struct dco_callbacks dco_cbs = {
-        .peer_del   = on_peer_del,
-        .peer_float = on_peer_float,
+        .peer_del        = on_peer_del,
+        .peer_float      = on_peer_float,
+        .key_swap_needed = on_key_swap_needed,
     };
 
     /* Create the ovpn interface in multi-peer mode */

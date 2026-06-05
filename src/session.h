@@ -74,6 +74,9 @@ struct session_cfg {
     /* Keepalive (seconds; 0 = disabled) */
     int keepalive_interval;
     int keepalive_timeout;
+
+    /* Periodic data-channel key renegotiation (seconds; 0 = disabled) */
+    int reneg_sec;
 };
 
 /* ------------------------------------------------------------------ */
@@ -122,6 +125,13 @@ struct session {
     /* Current key-exchange key_id (0-7) */
     uint8_t key_id;
 
+    /* Soft-reset renegotiation in progress: the control channel runs a
+     * fresh handshake while the data plane stays on the old key */
+    bool rekeying;
+
+    /* When the current data-channel keys were installed (reneg timer) */
+    time_t keys_installed_at;
+
     /* Peer registration state with DCO */
     bool dco_peer_registered;
 
@@ -140,7 +150,8 @@ struct session {
     bool            route4_installed;
     bool            route6_installed;
 
-    /* Creation time, for handshake-age timeouts */
+    /* Start of the current negotiation (session creation or rekey),
+     * for handshake-age timeouts */
     time_t created_at;
 };
 
@@ -174,6 +185,16 @@ void session_teardown(struct session *sess, bool from_kernel);
  * (responder).  Call once after session_init().
  */
 int session_start(struct session *sess);
+
+/*
+ * session_rekey_start - begin an OpenVPN-style soft-reset renegotiation
+ * (P_CONTROL_SOFT_RESET_V1): a complete fresh TLS handshake and
+ * key_method_2 exchange under the next key_id while the data channel
+ * keeps running on the old key.  The new key is staged in the secondary
+ * DCO slot and atomically swapped in on completion.
+ * No-op unless the session is ACTIVE.  Returns 0 on success.
+ */
+int session_rekey_start(struct session *sess);
 
 /*
  * session_recv_packet - process one incoming UDP payload.

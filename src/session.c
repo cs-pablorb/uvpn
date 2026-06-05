@@ -505,15 +505,29 @@ static int install_keys(struct session *sess)
         sess->dco_peer_registered = true;
     }
 
-    /* Install primary key */
+    /* Install the keys.  The initial negotiation fills the primary slot
+     * directly; a renegotiation stages the new key in the secondary slot
+     * and atomically swaps it in — the old key then keeps decrypting
+     * in-flight packets from the secondary slot until the next rekey
+     * overwrites it (data packets carry the key_id, so the kernel picks
+     * the right key on RX). */
+    dco_key_slot_t slot = sess->rekeying ? DCO_KEY_SLOT_SECONDARY
+                                         : DCO_KEY_SLOT_PRIMARY;
     int ret = dco_new_key(sess->cfg.dco, sess->cfg.dco_peer_id,
-                           sess->key_id,
-                           DCO_KEY_SLOT_PRIMARY, DCO_CIPHER_AES_GCM,
+                           sess->key_id, slot, DCO_CIPHER_AES_GCM,
                            enc_key, CIPHER_KEY_LEN, enc_nonce,
                            dec_key, CIPHER_KEY_LEN, dec_nonce);
     if (ret < 0) {
         fprintf(stderr, "session: dco_new_key failed: %s\n", strerror(-ret));
         return -1;
+    }
+    if (sess->rekeying) {
+        ret = dco_swap_keys(sess->cfg.dco, sess->cfg.dco_peer_id);
+        if (ret < 0) {
+            fprintf(stderr, "session: dco_swap_keys failed: %s\n",
+                    strerror(-ret));
+            return -1;
+        }
     }
 
     /* Host routes to the peer's VPN IP */
@@ -675,6 +689,42 @@ static int use_ca_inline(SSL_CTX *ctx, const char *pem)
 /* Session initialisation                                               */
 /* ------------------------------------------------------------------ */
 
+/*
+ * (Re)create the SSL object with fresh memory BIOs.  Used at session
+ * creation and again for every soft-reset renegotiation, which runs a
+ * complete new TLS handshake.  The SSL object owns the only reference
+ * to both BIOs: SSL_free releases them (sess->bio_* are only valid
+ * while sess->ssl is alive).
+ */
+static int session_ssl_new(struct session *sess)
+{
+    if (sess->ssl) {
+        SSL_free(sess->ssl); /* also frees the previous BIOs */
+        sess->ssl = NULL;
+    }
+
+    sess->bio_in  = BIO_new(BIO_s_mem());
+    sess->bio_out = BIO_new(BIO_s_mem());
+    sess->ssl = (sess->bio_in && sess->bio_out) ? SSL_new(sess->ssl_ctx)
+                                                : NULL;
+    if (!sess->ssl) {
+        BIO_free(sess->bio_in);
+        BIO_free(sess->bio_out);
+        sess->bio_in = sess->bio_out = NULL;
+        return -1;
+    }
+
+    /* BIO ownership transfers to SSL */
+    SSL_set_bio(sess->ssl, sess->bio_in, sess->bio_out);
+
+    if (sess->cfg.is_initiator)
+        SSL_set_connect_state(sess->ssl);
+    else
+        SSL_set_accept_state(sess->ssl);
+
+    return 0;
+}
+
 int session_init(struct session *sess, const struct session_cfg *cfg)
 {
     memset(sess, 0, sizeof(*sess));
@@ -749,24 +799,8 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
     }
 
     /* Create the SSL object with memory BIOs */
-    sess->bio_in  = BIO_new(BIO_s_mem());
-    sess->bio_out = BIO_new(BIO_s_mem());
-    if (!sess->bio_in || !sess->bio_out)
+    if (session_ssl_new(sess) < 0)
         goto err;
-
-    sess->ssl = SSL_new(sess->ssl_ctx);
-    if (!sess->ssl)
-        goto err;
-
-    /* BIO ownership transfers to SSL */
-    BIO_up_ref(sess->bio_in);
-    BIO_up_ref(sess->bio_out);
-    SSL_set_bio(sess->ssl, sess->bio_in, sess->bio_out);
-
-    if (cfg->is_initiator)
-        SSL_set_connect_state(sess->ssl);
-    else
-        SSL_set_accept_state(sess->ssl);
 
     return 0;
 
@@ -888,8 +922,15 @@ static void drive_state_machine(struct session *sess)
                       sess->cfg.keepalive_timeout, 0);
 
         sess->state = SESS_ACTIVE;
-        trace("STATE: -> ACTIVE (keys installed)");
-        fprintf(stderr, "session: data channel active\n");
+        sess->keys_installed_at = time(NULL);
+        trace("STATE: -> ACTIVE (keys installed, key_id %u)", sess->key_id);
+        if (sess->rekeying) {
+            sess->rekeying = false;
+            fprintf(stderr, "session: peer %u rekey complete (key_id %u)\n",
+                    sess->cfg.dco_peer_id, sess->key_id);
+        } else {
+            fprintf(stderr, "session: data channel active\n");
+        }
         break;
     }
 
@@ -916,6 +957,124 @@ static void drive_state_machine(struct session *sess)
 
     default:
         break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Soft-reset renegotiation (periodic rekey)                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The next key_id: 3-bit wire field where 0 marks the initial
+ * negotiation and is never reused, so the counter wraps 7 -> 1
+ * (as in OpenVPN).  Both sides advance in lockstep — every completed
+ * rekey bumps both ends — so a receiver can derive the expected id.
+ */
+static uint8_t next_key_id(uint8_t cur)
+{
+    uint8_t next = (cur + 1) & P_KEY_ID_MASK;
+    return next ? next : 1;
+}
+
+/*
+ * Reset the control channel for a new negotiation under the next
+ * key_id: a fresh TLS handshake over fresh reliability streams.
+ * Session ids, the tls-crypt stream and the DCO peer (with its current
+ * data-channel key) carry over untouched — the data plane keeps
+ * running while the new key is negotiated.
+ */
+static int rekey_begin(struct session *sess)
+{
+    sess->key_id = next_key_id(sess->key_id);
+    sess->rekeying = true;
+    sess->created_at = time(NULL); /* restart the handshake-age timeout */
+
+    reliable_init(&sess->rel_send);
+    reliable_init(&sess->rel_recv);
+
+    if (session_ssl_new(sess) < 0) {
+        sess->state = SESS_ERROR;
+        return -1;
+    }
+
+    sess->state = SESS_TLS_HANDSHAKE;
+    return 0;
+}
+
+int session_rekey_start(struct session *sess)
+{
+    if (sess->state != SESS_ACTIVE)
+        return 0; /* only an established session can renegotiate */
+
+    fprintf(stderr, "session: peer %u rekey: renegotiating (key_id %u)\n",
+            sess->cfg.dco_peer_id, next_key_id(sess->key_id));
+
+    if (rekey_begin(sess) < 0)
+        return -1;
+
+    /* The SOFT_RESET announces the new key_id as packet 0 of the fresh
+     * send stream — the counterpart consumes it before its reliability
+     * window, exactly like a HARD_RESET starts a stream. */
+    int pid = reliable_enqueue(&sess->rel_send, NULL, 0,
+                                P_CONTROL_SOFT_RESET_V1);
+    if (pid < 0) { /* cannot happen: the window was just reset */
+        sess->state = SESS_ERROR;
+        return -1;
+    }
+    send_control_pkt(sess, P_CONTROL_SOFT_RESET_V1, sess->key_id,
+                      NULL, 0, (uint32_t)pid);
+    trace("TX SOFT_RESET (key_id %u)", sess->key_id);
+
+    /* As TLS client our first flight goes out right away; as TLS
+     * server this is a no-op until the peer's flight arrives. */
+    drive_state_machine(sess);
+    return 0;
+}
+
+/*
+ * Process an incoming P_CONTROL_SOFT_RESET_V1 (tls-crypt authenticated,
+ * so only the real peer can trigger this).
+ *
+ * Handled OUTSIDE the reliability window: the reset is packet 0 of the
+ * peer's NEW stream, which the old receive window would discard as a
+ * duplicate.  Legitimate cases:
+ *
+ *  - ACTIVE and key_id is the successor of ours: the peer started a
+ *    renegotiation — join it.  No SOFT_RESET echo is sent; the ACK
+ *    (and, as TLS client, our first flight) is answer enough.
+ *  - already renegotiating and key_id matches ours: a retransmission
+ *    of the reset that started this rekey — or the peer started
+ *    simultaneously (both ends bump to the same key_id, so the streams
+ *    stay aligned).  Consume packet 0 and (re-)ACK it.
+ *  - anything else: stale or out of place, drop.
+ */
+static void handle_soft_reset(struct session *sess, uint8_t key_id,
+                               uint32_t pkt_id)
+{
+    if (pkt_id != 0)
+        return; /* a reset is always packet 0 of a fresh stream */
+
+    if (sess->state == SESS_ACTIVE && key_id == next_key_id(sess->key_id)) {
+        trace("RX SOFT_RESET (key_id %u): joining rekey", key_id);
+        fprintf(stderr, "session: peer %u rekey: peer renegotiates "
+                        "(key_id %u)\n", sess->cfg.dco_peer_id, key_id);
+        if (rekey_begin(sess) < 0)
+            return;
+        /* Packet 0 of the peer's new stream was the reset itself */
+        sess->rel_recv.recv_next_id = 1;
+        reliable_queue_ack(&sess->rel_recv, 0);
+        /* As TLS client this sends the first flight (ACK piggybacked);
+         * as TLS server the explicit ACK below goes out instead. */
+        drive_state_machine(sess);
+        send_ack_pkt(sess);
+    } else if (sess->rekeying && key_id == sess->key_id) {
+        trace("RX SOFT_RESET (key_id %u): duplicate, re-ACK", key_id);
+        if (sess->rel_recv.recv_next_id == 0)
+            sess->rel_recv.recv_next_id = 1; /* simultaneous reset */
+        reliable_queue_ack(&sess->rel_recv, 0);
+        send_ack_pkt(sess);
+    } else {
+        trace("RX DROP: SOFT_RESET key_id=%u state=%d", key_id, sess->state);
     }
 }
 
@@ -1013,6 +1172,19 @@ int session_recv_packet(struct session *sess,
     uint8_t opcode, key_id;
     pkt_header_decode(buf[0], &opcode, &key_id);
 
+    /* A renegotiation moves the control channel to a new key_id:
+     * traffic still in flight from a previous negotiation must not
+     * contaminate the fresh reliability windows or TLS stream.  Only a
+     * SOFT_RESET may carry a key_id other than the current one (it
+     * announces the next).  Checked before the ACK block is parsed —
+     * stale ACK ids could otherwise clear unrelated entries in the new
+     * send window. */
+    if (opcode != P_CONTROL_SOFT_RESET_V1 && key_id != sess->key_id) {
+        trace("RX DROP: op=%u stale key_id=%u (current %u)",
+              opcode, key_id, sess->key_id);
+        return 0;
+    }
+
     /* Extract peer session ID from the outer packet (not re-encrypted) */
     const uint8_t *peer_sid = buf + 1;
     if (!sess->peer_session_id_known ||
@@ -1067,6 +1239,14 @@ int session_recv_packet(struct session *sess,
     trace("RX op=%u pid=%u payload=%zu state=%d",
           opcode, pkt_id, remaining, sess->state);
 
+    /* SOFT_RESET starts the peer's new stream: handle it before the
+     * (old) receive window, which would discard packet 0 as a
+     * duplicate of the previous stream. */
+    if (opcode == P_CONTROL_SOFT_RESET_V1) {
+        handle_soft_reset(sess, key_id, pkt_id);
+        return 0;
+    }
+
     /* Queue ACK for this packet */
     reliable_queue_ack(&sess->rel_recv, pkt_id);
 
@@ -1115,4 +1295,12 @@ void session_tick(struct session *sess)
         flush_tls_output(sess);
         drive_state_machine(sess);
     }
+
+    /* Periodic renegotiation: replace the data-channel keys in-band
+     * without disturbing the data plane.  Both sides run the timer
+     * (as in OpenVPN); whoever fires first starts the rekey, and a
+     * simultaneous start converges on the same key_id. */
+    if (sess->state == SESS_ACTIVE && sess->cfg.reneg_sec > 0 &&
+        now - sess->keys_installed_at >= sess->cfg.reneg_sec)
+        session_rekey_start(sess);
 }

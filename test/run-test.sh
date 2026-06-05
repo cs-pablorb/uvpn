@@ -23,12 +23,19 @@
 #   1. full 6-way directed ping matrix (initial mesh)
 #   2. per-node /32 host routes learned via IV_IPV4
 #   3. per-node established-session counts (asymmetric initiator counts)
-#   4. rogue node R with an untrusted certificate is rejected by C and
+#   4. seamless periodic rekey: every node runs with reneg-sec 15, so
+#      each session must renegotiate its data-channel keys in-band
+#      (soft reset) shortly after coming up — without bouncing the
+#      session (peer-up count unchanged) and with the matrix intact
+#   5. rogue node R with an untrusted certificate is rejected by C and
 #      the mesh stays intact
-#   5. graceful B restart (SIGTERM): explicit exit notify lets A and C
+#   6. graceful B restart (SIGTERM): explicit exit notify lets A and C
 #      drop the session immediately; recovery within a few seconds
-#   6. B crash (SIGKILL): no exit notify — A recovers via the DCO
+#   7. B crash (SIGKILL): no exit notify — A recovers via the DCO
 #      keepalive timeout + backoff; matrix, routes, counts re-verified
+#
+# The short reneg-sec also keeps rekeys firing in the background during
+# the restart checks, exercising rekey/reconnect interactions.
 #
 # Runs UNPRIVILEGED: the whole test re-executes itself inside an
 # unprivileged user namespace (unshare -r -m -n) where the current user
@@ -81,6 +88,8 @@ SW_NS="uovpn-sw"
 VPN_PORT=1194
 CONNECT_TIMEOUT=30
 RECONNECT_TIMEOUT=40
+RENEG_SEC=15                  # short rekey interval (see check 4)
+REKEY_TIMEOUT=45
 
 declare -A TRANSPORT=( [A]=192.168.99.1 [B]=192.168.99.2 [C]=192.168.99.3
                        [R]=192.168.99.9 )
@@ -232,6 +241,7 @@ start_node() {
         echo "dev tun0"
         echo "ifconfig ${VPN[$n]}"
         echo "keepalive 2 10"
+        echo "reneg-sec $RENEG_SEC"
         for r in "$@"; do
             echo "remote ${TRANSPORT[$r]} $VPN_PORT"
         done
@@ -370,6 +380,53 @@ check_peer_counts() {
 }
 
 # ------------------------------------------------------------------ #
+# Rekey: with reneg-sec 15 every session must renegotiate its keys     #
+# in-band (soft reset) shortly after coming up — seamlessly.           #
+# ------------------------------------------------------------------ #
+
+rekey_check() {
+    echo
+    echo "[test] --- Rekey check (reneg-sec $RENEG_SEC, soft reset) ---"
+
+    # Each node holds 2 sessions and both ends of a session log
+    # "rekey complete", so every node must show at least 2 of them.
+    local start=$SECONDS n count
+    while :; do
+        local ok=1
+        for n in "${NODES[@]}"; do
+            count=$(grep -c 'rekey complete' "${LOG[$n]}" || true)
+            if [ "$count" -lt 2 ]; then
+                ok=0
+                break
+            fi
+        done
+        [ "$ok" -eq 1 ] && break
+
+        if [ $((SECONDS - start)) -ge "$REKEY_TIMEOUT" ]; then
+            echo "[test] ERROR: timeout waiting for rekeys (node $n: $count/2)"
+            return 1
+        fi
+        sleep 1
+    done
+    echo "[test] All sessions rekeyed (after $((SECONDS - start))s)."
+
+    # Seamless means the sessions never bounced: a failed rekey would
+    # tear the session down and reconnect, adding peer-up events ...
+    for n in "${NODES[@]}"; do
+        count=$(grep -Ec 'peer [0-9]+ .* is up' "${LOG[$n]}" || true)
+        if [ "$count" -ne 2 ]; then
+            echo "[test] ERROR: node $n has $count peer-up events after the" \
+                 "rekey (expected exactly 2 — did a session bounce?)"
+            return 1
+        fi
+    done
+
+    # ... and the data plane still works on the new keys.
+    ping_matrix 2 2 || { echo "[test] ERROR: matrix broken after rekey"; return 1; }
+    echo "[test] Rekey seamless: no session bounced, matrix OK on the new keys."
+}
+
+# ------------------------------------------------------------------ #
 # Rogue node: valid tls-crypt key but a certificate nobody trusts.     #
 # Its connection to C must be rejected; the mesh must stay intact.     #
 # ------------------------------------------------------------------ #
@@ -475,6 +532,7 @@ wait_for_mesh "$CONNECT_TIMEOUT" "initial mesh"
 run_full_matrix
 check_routes
 check_peer_counts
+rekey_check
 rogue_check
 graceful_restart_check
 crash_restart_check

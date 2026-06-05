@@ -51,6 +51,8 @@ void usage(const char *prog)
         "  ifconfig VPN_IPV4           local VPN IPv4 (announced in-band)\n"
         "  ifconfig-ipv6 VPN_IPV6      local VPN IPv6 (announced in-band)\n"
         "  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n"
+        "  reneg-sec N                 renegotiate data keys every N\n"
+        "                              seconds (default 3600, 0 = off)\n"
         "\n"
         "In a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\n"
         "given inline as OpenVPN-style <tag>...</tag> blocks.\n",
@@ -188,6 +190,10 @@ static int apply_option(struct args *a, const char *opt,
         a->keepalive_interval = atoi(rest[0]);
         a->keepalive_timeout  = atoi(rest[1]);
         return 2;
+    } else if (!strcmp(opt, "reneg-sec")) {
+        NEED(1);
+        a->reneg_sec = atoi(rest[0]);
+        return 1;
     }
 
     fprintf(stderr, "config: unknown option: %s\n", opt);
@@ -371,6 +377,7 @@ int parse_args(int argc, char **argv, struct args *a)
     a->port               = 1194;
     a->keepalive_interval = 10;
     a->keepalive_timeout  = 60;
+    a->reneg_sec          = 3600;
 
     for (int i = 1; i < argc; i++) {
         if (strncmp(argv[i], "--", 2) != 0) {
