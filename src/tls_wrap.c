@@ -124,8 +124,9 @@ static int key_file_parse(const char *path, uint8_t raw[512])
  * key2[0]: cipher = raw[0..63],   hmac = raw[64..127]
  * key2[1]: cipher = raw[128..191], hmac = raw[192..255]
  *
- * Client (direction=0): enc=key2[0], dec=key2[1]
- * Server (direction=1): enc=key2[1], dec=key2[0]
+ * Direction mapping per stock OpenVPN tls_crypt_init_key():
+ *   tls-server: KEY_DIRECTION_NORMAL  — enc=key2[0], dec=key2[1]
+ *   tls-client: KEY_DIRECTION_INVERSE — enc=key2[1], dec=key2[0]
  */
 static void key_split(const uint8_t raw[512], bool is_server,
                        struct tls_wrap_key *key)
@@ -135,7 +136,7 @@ static void key_split(const uint8_t raw[512], bool is_server,
     const uint8_t *k1_cipher = raw + 128;
     const uint8_t *k1_hmac   = raw + 192;
 
-    if (!is_server) {
+    if (is_server) {
         memcpy(key->ke_enc, k0_cipher, 32);
         memcpy(key->ka_enc, k0_hmac,   32);
         memcpy(key->ke_dec, k1_cipher, 32);

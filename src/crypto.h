@@ -17,19 +17,19 @@
 #define NONCE_TAIL_LEN   8
 
 /*
- * Total key material needed per direction: cipher_key + nonce_tail.
- * Two directions × (32 + 8) = 80 bytes minimum.  We request 192 bytes
- * (generous) to avoid tight limits in the PRF.
+ * Total key material: OpenVPN's "struct key2" — two keys (one per
+ * direction), each a 64-byte cipher key block plus a 64-byte HMAC key
+ * block.  AEAD ciphers use the first CIPHER_KEY_LEN bytes of the cipher
+ * block and take the implicit-IV nonce tail from the first
+ * NONCE_TAIL_LEN bytes of the HMAC block (wire-identical to OpenVPN).
  */
-#define KEY_MATERIAL_LEN 192
+#define KEY_MATERIAL_LEN 256
 
 /*
- * openvpn_prf - OpenVPN's TLS-1.0 PRF (P_hash using HMAC-SHA256).
+ * openvpn_prf - OpenVPN's PRF: the TLS 1.0 PRF (P_MD5 ⊕ P_SHA1, i.e.
+ * the "MD5-SHA1" digest), exactly as stock OpenVPN's ssl_tls1_PRF().
  *
- * Equivalent to:
- *   P_SHA256(secret, label ‖ seed1 ‖ seed2)
- *
- * @secret / @secret_len: HMAC secret
+ * @secret / @secret_len: PRF secret
  * @label:                NUL-terminated label string
  * @seed1 / @seed1_len:   first seed component
  * @seed2 / @seed2_len:   second seed component (may be NULL / 0)
@@ -71,10 +71,14 @@ int key_expand(const uint8_t *pre_master,
 /*
  * key_material_split - extract per-direction keys from the raw key material.
  *
- * The key material layout (OpenVPN convention):
- *   keys[0] = client→server direction
- *   keys[1] = server→client direction
- *   each: cipher_key[CIPHER_KEY_LEN] ‖ nonce_tail[NONCE_TAIL_LEN]
+ * The key material layout (OpenVPN struct key2):
+ *   keys[0] = client→server direction: cipher key block [0..63],
+ *             HMAC key block [64..127]
+ *   keys[1] = server→client direction: cipher key block [128..191],
+ *             HMAC key block [192..255]
+ * The AEAD cipher key is the first CIPHER_KEY_LEN bytes of the cipher
+ * block; the nonce tail (implicit IV) is the first NONCE_TAIL_LEN bytes
+ * of the HMAC block.
  *
  * @key_mat:       KEY_MATERIAL_LEN bytes from key_expand()
  * @is_server:     true if we are the server side

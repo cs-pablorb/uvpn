@@ -25,6 +25,14 @@
 #define P_OPCODE_SHIFT  3
 #define P_KEY_ID_MASK   0x07u
 
+/*
+ * Fixed peer-id a stock OpenVPN endpoint in p2p mode stamps on its
+ * DATA_V2 packets ('v' 'p' 'n', see ssl_ncp.c) once the peer announces
+ * IV_PROTO_DATA_V2 + IV_PROTO_NCP_P2P.  Stock ignores our IV_ID, so a
+ * peer that announces no IV_ID is registered under this id instead.
+ */
+#define OPENVPN_P2P_PEER_ID 0x76706eu
+
 /* Session identifier length in bytes */
 #define SESSION_ID_SIZE 8
 

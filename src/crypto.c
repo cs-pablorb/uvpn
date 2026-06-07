@@ -8,80 +8,48 @@
 #include <string.h>
 
 #include <openssl/evp.h>
+#include <openssl/kdf.h>
 #include <openssl/params.h>
 
 #include "crypto.h"
 #include "proto.h"  /* SESSION_ID_SIZE */
 
 /* ------------------------------------------------------------------ */
-/* HMAC-SHA256 helper (OpenSSL 3 EVP_MAC API)                           */
-/* ------------------------------------------------------------------ */
-
-static int hmac_sha256_2(const uint8_t *key, size_t klen,
-                          const uint8_t *d1, size_t l1,
-                          const uint8_t *d2, size_t l2,
-                          uint8_t out[32])
-{
-    EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
-    if (!mac) return -1;
-    EVP_MAC_CTX *ctx = EVP_MAC_CTX_new(mac);
-    EVP_MAC_free(mac);
-    if (!ctx) return -1;
-
-    char digest[] = "SHA256";
-    OSSL_PARAM params[] = {
-        OSSL_PARAM_construct_utf8_string("digest", digest, 0),
-        OSSL_PARAM_construct_end()
-    };
-
-    int ok = EVP_MAC_init(ctx, key, klen, params) == 1;
-    if (ok && d1) ok = EVP_MAC_update(ctx, d1, l1) == 1;
-    if (ok && d2) ok = EVP_MAC_update(ctx, d2, l2) == 1;
-    size_t outlen = 32;
-    if (ok) ok = EVP_MAC_final(ctx, out, &outlen, 32) == 1;
-    EVP_MAC_CTX_free(ctx);
-    return ok ? 0 : -1;
-}
-
-/* ------------------------------------------------------------------ */
-/* TLS-1.0 P_hash (HMAC-SHA256 variant)                                */
+/* TLS 1.0 PRF (P_MD5 ⊕ P_SHA1) via the OpenSSL TLS1-PRF KDF           */
 /* ------------------------------------------------------------------ */
 
 /*
- * P_SHA256(secret, seed, out, out_len)
- *
- * A(0) = seed
- * A(i) = HMAC(secret, A(i-1))
- * P_SHA256 = HMAC(secret, A(1) ‖ seed) ‖ HMAC(secret, A(2) ‖ seed) ‖ ...
+ * The classic TLS 1.0 PRF: the secret is split in half, P_MD5 runs over
+ * the first half, P_SHA1 over the second, and the outputs are XORed.
+ * OpenSSL implements this in the TLS1-PRF KDF when the digest is the
+ * special "MD5-SHA1" combo — the same call stock OpenVPN makes in
+ * ssl_tls1_PRF(), so the derived key material is wire-identical.
  */
-static int p_hash(const uint8_t *secret, size_t slen,
-                  const uint8_t *seed,   size_t seedlen,
-                  uint8_t *out, size_t outlen)
+static int tls1_prf(const uint8_t *secret, size_t slen,
+                    const uint8_t *seed,   size_t seedlen,
+                    uint8_t *out, size_t outlen)
 {
-    uint8_t a[32]; /* A(i), SHA256 output */
-
-    /* A(1) = HMAC(secret, seed) */
-    if (hmac_sha256_2(secret, slen, seed, seedlen, NULL, 0, a) < 0)
+    EVP_KDF *kdf = EVP_KDF_fetch(NULL, "TLS1-PRF", NULL);
+    if (!kdf)
+        return -1;
+    EVP_KDF_CTX *ctx = EVP_KDF_CTX_new(kdf);
+    EVP_KDF_free(kdf);
+    if (!ctx)
         return -1;
 
-    while (outlen > 0) {
-        /* HMAC(secret, A(i) ‖ seed) */
-        uint8_t chunk[32];
-        if (hmac_sha256_2(secret, slen, a, 32, seed, seedlen, chunk) < 0)
-            return -1;
+    char digest[] = "MD5-SHA1";
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_utf8_string("digest", digest, 0),
+        OSSL_PARAM_construct_octet_string("secret",
+                                          (void *)(uintptr_t)secret, slen),
+        OSSL_PARAM_construct_octet_string("seed",
+                                          (void *)(uintptr_t)seed, seedlen),
+        OSSL_PARAM_construct_end()
+    };
 
-        size_t copy = outlen < 32 ? outlen : 32;
-        memcpy(out, chunk, copy);
-        out    += copy;
-        outlen -= copy;
-
-        /* A(i+1) = HMAC(secret, A(i)) */
-        if (outlen > 0) {
-            if (hmac_sha256_2(secret, slen, a, 32, NULL, 0, a) < 0)
-                return -1;
-        }
-    }
-    return 0;
+    int ok = EVP_KDF_derive(ctx, out, outlen, params) == 1;
+    EVP_KDF_CTX_free(ctx);
+    return ok ? 0 : -1;
 }
 
 int openvpn_prf(const uint8_t *secret, size_t secret_len,
@@ -103,7 +71,7 @@ int openvpn_prf(const uint8_t *secret, size_t secret_len,
     if (seed2 && seed2_len)
         memcpy(seed + pos, seed2, seed2_len);
 
-    return p_hash(secret, secret_len, seed, total, out, out_len);
+    return tls1_prf(secret, secret_len, seed, total, out, out_len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -148,32 +116,33 @@ int key_expand(const uint8_t *pre_master,
 /* ------------------------------------------------------------------ */
 
 /*
- * key_mat layout (each "slot" = CIPHER_KEY_LEN + NONCE_TAIL_LEN = 40 bytes):
- *   slot 0: client→server cipher_key ‖ nonce_tail
- *   slot 1: server→client cipher_key ‖ nonce_tail
- *   (remaining bytes unused)
+ * key_mat is OpenVPN's struct key2: keys[0] (client→server) and keys[1]
+ * (server→client), each a 64-byte cipher key block followed by a
+ * 64-byte HMAC key block.  For AEAD ciphers the cipher key is the first
+ * CIPHER_KEY_LEN bytes of the cipher block and the implicit-IV nonce
+ * tail is the first NONCE_TAIL_LEN bytes of the HMAC block — identical
+ * to stock OpenVPN's key_ctx_update_implicit_iv().
  */
 void key_material_split(const uint8_t *key_mat, int is_server,
                          uint8_t *enc_key,   uint8_t *enc_nonce,
                          uint8_t *dec_key,   uint8_t *dec_nonce)
 {
-#define SLOT_SIZE (CIPHER_KEY_LEN + NONCE_TAIL_LEN)
-    /* slot 0 = client→server, slot 1 = server→client */
-    const uint8_t *c2s = key_mat;
-    const uint8_t *s2c = key_mat + SLOT_SIZE;
+    const uint8_t *c2s_key   = key_mat;        /* keys[0].cipher */
+    const uint8_t *c2s_nonce = key_mat + 64;   /* keys[0].hmac   */
+    const uint8_t *s2c_key   = key_mat + 128;  /* keys[1].cipher */
+    const uint8_t *s2c_nonce = key_mat + 192;  /* keys[1].hmac   */
 
     if (!is_server) {
         /* client: encrypt = c2s, decrypt = s2c */
-        memcpy(enc_key,   c2s,                    CIPHER_KEY_LEN);
-        memcpy(enc_nonce, c2s + CIPHER_KEY_LEN,   NONCE_TAIL_LEN);
-        memcpy(dec_key,   s2c,                    CIPHER_KEY_LEN);
-        memcpy(dec_nonce, s2c + CIPHER_KEY_LEN,   NONCE_TAIL_LEN);
+        memcpy(enc_key,   c2s_key,   CIPHER_KEY_LEN);
+        memcpy(enc_nonce, c2s_nonce, NONCE_TAIL_LEN);
+        memcpy(dec_key,   s2c_key,   CIPHER_KEY_LEN);
+        memcpy(dec_nonce, s2c_nonce, NONCE_TAIL_LEN);
     } else {
         /* server: encrypt = s2c, decrypt = c2s */
-        memcpy(enc_key,   s2c,                    CIPHER_KEY_LEN);
-        memcpy(enc_nonce, s2c + CIPHER_KEY_LEN,   NONCE_TAIL_LEN);
-        memcpy(dec_key,   c2s,                    CIPHER_KEY_LEN);
-        memcpy(dec_nonce, c2s + CIPHER_KEY_LEN,   NONCE_TAIL_LEN);
+        memcpy(enc_key,   s2c_key,   CIPHER_KEY_LEN);
+        memcpy(enc_nonce, s2c_nonce, NONCE_TAIL_LEN);
+        memcpy(dec_key,   c2s_key,   CIPHER_KEY_LEN);
+        memcpy(dec_nonce, c2s_nonce, NONCE_TAIL_LEN);
     }
-#undef SLOT_SIZE
 }

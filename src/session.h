@@ -71,12 +71,28 @@ struct session_cfg {
     const char *local_vpn_ip4;
     const char *local_vpn_ip6;
 
+    /* Static fallback for the peer's VPN IPv4 (the optional second
+     * --ifconfig argument, OpenVPN p2p style): used when the peer
+     * announces no IV_IPV4, e.g. stock OpenVPN.  NULL = none. */
+    const char *static_peer_vpn4;
+
     /* Keepalive (seconds; 0 = disabled) */
     int keepalive_interval;
     int keepalive_timeout;
 
     /* Periodic data-channel key renegotiation (seconds; 0 = disabled) */
     int reneg_sec;
+
+    /* Pull mode (--pull), for connecting to an OpenVPN server in
+     * --mode server: after key_method_2 send PUSH_REQUEST and apply the
+     * server's PUSH_REPLY (ifconfig, peer-id, cipher, route-gateway,
+     * keepalive) before installing keys.  Initiated sessions only. */
+    bool pull;
+
+    /* The DCO device is in P2P mode (a pulled remote's dedicated
+     * device): the kernel neither needs nor accepts peer VPN IPs
+     * there (no inner-IP routing — everything goes to the one peer) */
+    bool dco_p2p;
 };
 
 /* ------------------------------------------------------------------ */
@@ -89,6 +105,7 @@ typedef enum {
     SESS_RESET_RCVD,    /* responder: received HARD_RESET, sent our reset */
     SESS_TLS_HANDSHAKE, /* TLS handshake in progress                      */
     SESS_KEY_EXCHANGE,  /* TLS up; exchanging key_method_2 material       */
+    SESS_PULL,          /* pull mode: waiting for the server's PUSH_REPLY */
     SESS_ACTIVE,        /* data-channel keys installed in DCO             */
     SESS_ERROR,
 } sess_state_t;
@@ -131,6 +148,16 @@ struct session {
 
     /* When the current data-channel keys were installed (reneg timer) */
     time_t keys_installed_at;
+
+    /* Pull mode: when the last PUSH_REQUEST went out (resend timer) */
+    time_t last_push_req;
+
+    /* Pull mode: the address installed from the server's PUSH_REPLY
+     * (removed again at teardown — a reconnect may be assigned a
+     * different address) */
+    char pushed_addr[INET_ADDRSTRLEN];
+    int  pushed_prefix;
+    bool addr_pushed;
 
     /* Peer registration state with DCO */
     bool dco_peer_registered;

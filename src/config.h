@@ -32,10 +32,12 @@ struct args {
     uint8_t     fps[MAX_FPS][32];
     int         fp_count;
     const char *local_vpn4;
+    const char *peer_vpn4;      /* optional 2nd ifconfig arg (p2p peer) */
     const char *local_vpn6;
     int         keepalive_interval;
     int         keepalive_timeout;
     int         reneg_sec;
+    int         pull;           /* request/apply server-pushed options */
 };
 
 /*

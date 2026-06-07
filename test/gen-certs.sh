@@ -29,10 +29,11 @@ for node in A B C R; do
 done
 
 echo "[gen-certs] Generating tls-crypt static key..."
-# 512 bytes = 1024 hex chars; fold to 64 chars/line = 16 lines (OpenVPN format)
-openssl rand -hex 512 \
-    | fold -w 64 \
-    | head -16 \
+# Standard OpenVPN 2048-bit static key: 256 bytes = 512 hex chars,
+# folded to 32 chars/line = 16 lines (what `openvpn --genkey` emits;
+# stock OpenVPN rejects key files with a different size)
+openssl rand -hex 256 \
+    | fold -w 32 \
     | awk 'BEGIN { print "-----BEGIN OpenVPN Static key V1-----" }
                  { print }
            END   { print "-----END OpenVPN Static key V1-----"   }' \

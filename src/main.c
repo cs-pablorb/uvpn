@@ -205,6 +205,25 @@ struct remote_slot {
     int         slot;       /* index into slots[], -1 when down */
     int         backoff;    /* current reconnect backoff, seconds */
     time_t      retry_at;   /* 0 = no retry scheduled */
+
+    /* Pull mode: every pulled remote gets a dedicated P2P ovpn device
+     * and UDP socket.  Stock servers assign peer-ids independently
+     * (the first client is always 0) and stamp them on the data
+     * packets they send us, so several servers on one MP device would
+     * collide in the kernel's RX peer-id lookup; a per-server P2P
+     * device sidesteps that — and is what a stock client does too. */
+    dco_context_t *dco;       /* NULL when not in pull mode */
+    int            udp_fd;    /* -1 when not in pull mode */
+    char           ifname[16];
+};
+
+struct app_ctx;
+
+/* dco_new() user-data: which app context and (for a pulled remote's
+ * dedicated device) which remote a DCO event belongs to */
+struct dco_ep {
+    struct app_ctx *ctx;
+    int             remote;   /* -1 = the main (mesh) MP device */
 };
 
 struct app_ctx {
@@ -222,6 +241,9 @@ struct app_ctx {
     int                 udp_family;   /* AF_INET or AF_INET6 (dual-stack) */
     dco_context_t      *dco;
     struct tls_wrap_key initiator_key, responder_key;
+
+    struct dco_ep main_ep;
+    struct dco_ep remote_eps[MAX_REMOTES];
 };
 
 static int find_free_slot(const struct app_ctx *ctx)
@@ -241,10 +263,14 @@ static int slot_of_remote(const struct app_ctx *ctx, int slot)
 }
 
 /*
- * Create a session in a free slot.  Returns the slot index, -1 on error.
+ * Create a session in a free slot.  @remote is the index of the
+ * initiating remote (-1 for responder sessions): in pull mode it
+ * selects the remote's dedicated P2P device and socket.
+ * Returns the slot index, -1 on error.
  */
 static int session_create(struct app_ctx *ctx, bool is_initiator,
-                           const struct sockaddr *peer, socklen_t plen)
+                           const struct sockaddr *peer, socklen_t plen,
+                           int remote)
 {
     int slot = find_free_slot(ctx);
     if (slot < 0) {
@@ -257,9 +283,12 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
     if (!sess)
         return -1;
 
+    const struct remote_slot *rs =
+        (remote >= 0 && ctx->args->pull) ? &ctx->remotes[remote] : NULL;
+
     struct session_cfg cfg = {
         .is_initiator           = is_initiator,
-        .udp_fd                 = ctx->udp_fd,
+        .udp_fd                 = rs ? rs->udp_fd : ctx->udp_fd,
         .peer_addrlen           = plen,
         .cert_file              = ctx->args->cert_file,
         .cert_inline            = ctx->args->cert_inline,
@@ -271,14 +300,17 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
         .peer_fingerprint_count = ctx->args->fp_count,
         .wrap_key               = is_initiator ? ctx->initiator_key
                                                : ctx->responder_key,
-        .dco                    = ctx->dco,
+        .dco                    = rs ? rs->dco : ctx->dco,
         .dco_peer_id            = ctx->next_peer_id++,
-        .ifname                 = ctx->args->dev,
+        .ifname                 = rs ? rs->ifname : ctx->args->dev,
         .local_vpn_ip4          = ctx->args->local_vpn4,
         .local_vpn_ip6          = ctx->args->local_vpn6,
+        .static_peer_vpn4       = ctx->args->peer_vpn4,
         .keepalive_interval     = ctx->args->keepalive_interval,
         .keepalive_timeout      = ctx->args->keepalive_timeout,
         .reneg_sec              = ctx->args->reneg_sec,
+        .pull                   = rs != NULL,
+        .dco_p2p                = rs != NULL,
     };
     memcpy(&cfg.peer_addr, peer, plen);
 
@@ -341,7 +373,7 @@ static int remote_connect(struct app_ctx *ctx, int r)
         return -1;
 
     int slot = session_create(ctx, true,
-                               (struct sockaddr *)&addr, addrlen);
+                               (struct sockaddr *)&addr, addrlen, r);
     if (slot < 0)
         return -1;
 
@@ -354,10 +386,28 @@ static int remote_connect(struct app_ctx *ctx, int r)
 /* DCO callbacks                                                        */
 /* ------------------------------------------------------------------ */
 
-static int slot_by_peer_id(const struct app_ctx *ctx, uint32_t peer_id)
+/*
+ * Resolve a DCO event to a session slot.  Events from a pulled
+ * remote's dedicated device can only belong to that remote's session;
+ * events from the main MP device are matched by peer-id among the
+ * sessions bound to it (pulled sessions may reuse small
+ * server-assigned ids, so they must not be considered here).
+ */
+static int ep_slot(const struct dco_ep *ep, uint32_t peer_id)
 {
+    const struct app_ctx *ctx = ep->ctx;
+
+    if (ep->remote >= 0) {
+        int slot = ctx->remotes[ep->remote].slot;
+        if (slot >= 0 && ctx->slots[slot] &&
+            ctx->slots[slot]->cfg.dco_peer_id == peer_id)
+            return slot;
+        return -1;
+    }
+
     for (int i = 0; i < MAX_SESSIONS; i++)
-        if (ctx->slots[i] && ctx->slots[i]->cfg.dco_peer_id == peer_id)
+        if (ctx->slots[i] && ctx->slots[i]->cfg.dco == ctx->dco &&
+            ctx->slots[i]->cfg.dco_peer_id == peer_id)
             return i;
     return -1;
 }
@@ -365,9 +415,10 @@ static int slot_by_peer_id(const struct app_ctx *ctx, uint32_t peer_id)
 static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
                          void *user_data)
 {
-    struct app_ctx *ctx = user_data;
+    struct dco_ep *ep = user_data;
+    struct app_ctx *ctx = ep->ctx;
 
-    int slot = slot_by_peer_id(ctx, peer_id);
+    int slot = ep_slot(ep, peer_id);
     if (slot < 0)
         return; /* already torn down (e.g. our own dco_del_peer echo) */
 
@@ -382,25 +433,26 @@ static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
  * the current key is running out): renegotiate ahead of the timer. */
 static void on_key_swap_needed(uint32_t peer_id, int key_id, void *user_data)
 {
-    struct app_ctx *ctx = user_data;
+    struct dco_ep *ep = user_data;
     (void)key_id;
 
-    int slot = slot_by_peer_id(ctx, peer_id);
+    int slot = ep_slot(ep, peer_id);
     if (slot < 0)
         return;
 
     fprintf(stderr, "uovpn: kernel requests key rotation for peer %u\n",
             peer_id);
-    session_rekey_start(ctx->slots[slot]);
+    session_rekey_start(ep->ctx->slots[slot]);
 }
 
 static void on_peer_float(uint32_t peer_id,
                            const struct sockaddr *addr, socklen_t addrlen,
                            void *user_data)
 {
-    struct app_ctx *ctx = user_data;
+    struct dco_ep *ep = user_data;
+    struct app_ctx *ctx = ep->ctx;
 
-    int slot = slot_by_peer_id(ctx, peer_id);
+    int slot = ep_slot(ep, peer_id);
     if (slot < 0 || addrlen > sizeof(ctx->slots[slot]->cfg.peer_addr))
         return;
 
@@ -517,7 +569,7 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
         schedule_reconnect(ctx, addr_slot);
     }
 
-    return session_create(ctx, false, src, srclen);
+    return session_create(ctx, false, src, srclen, -1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -539,10 +591,14 @@ int main(int argc, char **argv)
     ctx.args         = &a;
     ctx.next_peer_id = 1;
     ctx.remote_count = a.remote_count;
+    ctx.main_ep      = (struct dco_ep){ .ctx = &ctx, .remote = -1 };
     for (int i = 0; i < a.remote_count; i++) {
         ctx.remotes[i].spec    = a.remotes[i];
         ctx.remotes[i].slot    = -1;
         ctx.remotes[i].backoff = BACKOFF_INITIAL;
+        ctx.remotes[i].dco     = NULL;
+        ctx.remotes[i].udp_fd  = -1;
+        ctx.remote_eps[i]      = (struct dco_ep){ .ctx = &ctx, .remote = i };
     }
 
     /* DCO callbacks */
@@ -553,7 +609,7 @@ int main(int argc, char **argv)
     };
 
     /* Create the ovpn interface in multi-peer mode */
-    ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx);
+    ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx.main_ep);
     if (!ctx.dco && errno == EEXIST) {
         /* A previous instance crashed without cleaning up: its ovpn
          * interface (with stale peers and keys) is still around.
@@ -566,7 +622,7 @@ int main(int argc, char **argv)
                  "ip -d link show dev %s | grep -qw ovpn"
                  " && ip link del dev %s", a.dev, a.dev);
         if (system(cmd) == 0)
-            ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx);
+            ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx.main_ep);
     }
     if (!ctx.dco) {
         fprintf(stderr, "uovpn: dco_new(%s) failed: %s\n",
@@ -594,6 +650,33 @@ int main(int argc, char **argv)
         goto err_udp;
     fprintf(stderr, "uovpn: tunnel %s is up\n", a.dev);
 
+    /* Pull mode: a dedicated P2P ovpn device + UDP socket per remote
+     * (see struct remote_slot for the peer-id collision rationale) */
+    for (int i = 0; a.pull && i < ctx.remote_count; i++) {
+        struct remote_slot *rs = &ctx.remotes[i];
+        char cmd[64];
+        int fam;
+
+        snprintf(rs->ifname, sizeof(rs->ifname), "%sp%d", a.dev, i);
+        rs->dco = dco_new(rs->ifname, DCO_MODE_P2P, &dco_cbs,
+                          &ctx.remote_eps[i]);
+        if (!rs->dco) {
+            fprintf(stderr, "uovpn: dco_new(%s) failed: %s\n",
+                    rs->ifname, strerror(errno));
+            goto err_pull;
+        }
+        rs->udp_fd = create_udp_socket(0, &fam); /* ephemeral port */
+        if (rs->udp_fd < 0)
+            goto err_pull;
+        snprintf(cmd, sizeof(cmd), "ip link set dev %s up", rs->ifname);
+        if (system(cmd) != 0) {
+            fprintf(stderr, "uovpn: failed: %s\n", cmd);
+            goto err_pull;
+        }
+        fprintf(stderr, "uovpn: tunnel %s is up (pull, remote %s)\n",
+                rs->ifname, rs->spec);
+    }
+
     /* Initiate a session per configured remote */
     for (int i = 0; i < ctx.remote_count; i++) {
         if (remote_connect(&ctx, i) < 0) {
@@ -604,15 +687,24 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Event loop */
-    struct pollfd fds[2];
-    fds[0].fd     = ctx.udp_fd;
-    fds[0].events = POLLIN;
-    fds[1].fd     = dco_get_fd(ctx.dco);
-    fds[1].events = POLLIN;
+    /* Event loop: main socket + main DCO fd, then per pulled remote
+     * its socket and DCO fd */
+    struct pollfd fds[2 + 2 * MAX_REMOTES];
+    int nfds = 0;
+    fds[nfds].fd     = ctx.udp_fd;
+    fds[nfds++].events = POLLIN;
+    fds[nfds].fd     = dco_get_fd(ctx.dco);
+    fds[nfds++].events = POLLIN;
+    const int rfd_base = nfds;
+    for (int i = 0; a.pull && i < ctx.remote_count; i++) {
+        fds[nfds].fd     = ctx.remotes[i].udp_fd;
+        fds[nfds++].events = POLLIN;
+        fds[nfds].fd     = dco_get_fd(ctx.remotes[i].dco);
+        fds[nfds++].events = POLLIN;
+    }
 
     while (!g_stop) {
-        int n = poll(fds, 2, 1000 /* 1-second tick */);
+        int n = poll(fds, (nfds_t)nfds, 1000 /* 1-second tick */);
 
         if (n < 0) {
             if (errno == EINTR)
@@ -643,6 +735,26 @@ int main(int argc, char **argv)
         /* DCO kernel events (may destroy slots via on_peer_del) */
         if (fds[1].revents & POLLIN)
             dco_process_events(ctx.dco);
+
+        /* Per-remote sockets and DCO events (pull mode).  No demux
+         * needed: each socket talks to exactly one server. */
+        for (int i = 0; a.pull && i < ctx.remote_count; i++) {
+            struct remote_slot *rs = &ctx.remotes[i];
+
+            if (fds[rfd_base + 2 * i].revents & POLLIN) {
+                uint8_t pkt[MAX_PKT_SIZE + 512];
+                struct sockaddr_storage src;
+                socklen_t srclen = sizeof(src);
+                ssize_t len = recvfrom(rs->udp_fd, pkt, sizeof(pkt), 0,
+                                       (struct sockaddr *)&src, &srclen);
+                if (len > 0 && rs->slot >= 0)
+                    session_recv_packet(ctx.slots[rs->slot],
+                                         pkt, (size_t)len,
+                                         (struct sockaddr *)&src, srclen);
+            }
+            if (fds[rfd_base + 2 * i + 1].revents & POLLIN)
+                dco_process_events(rs->dco);
+        }
 
         /* Per-second housekeeping */
         time_t now = time(NULL);
@@ -697,6 +809,13 @@ int main(int argc, char **argv)
         if (ctx.slots[i])
             session_destroy(&ctx, i, false);
 
+err_pull:
+    for (int i = 0; i < ctx.remote_count; i++) {
+        if (ctx.remotes[i].udp_fd >= 0)
+            close(ctx.remotes[i].udp_fd);
+        if (ctx.remotes[i].dco)
+            dco_free(ctx.remotes[i].dco);
+    }
 err_udp:
     close(ctx.udp_fd);
 err_dco:

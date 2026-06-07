@@ -20,6 +20,7 @@
 
 #define _GNU_SOURCE
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -48,11 +49,18 @@ void usage(const char *prog)
         "  cert FILE | key FILE        own certificate / private key\n"
         "  ca FILE                     CA bundle for peer verification\n"
         "  peer-fingerprint SHA256:..  acceptable peer cert (repeatable)\n"
-        "  ifconfig VPN_IPV4           local VPN IPv4 (announced in-band)\n"
+        "  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n"
+        "                              optional peer VPN IPv4 for peers\n"
+        "                              that announce none (OpenVPN p2p)\n"
         "  ifconfig-ipv6 VPN_IPV6      local VPN IPv6 (announced in-band)\n"
         "  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n"
         "  reneg-sec N                 renegotiate data keys every N\n"
         "                              seconds (default 3600, 0 = off)\n"
+        "  pull                        request and apply server-pushed\n"
+        "                              options (connect to OpenVPN\n"
+        "                              servers in --mode server); each\n"
+        "                              remote gets its own tunnel\n"
+        "                              device, named DEVpN\n"
         "\n"
         "In a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\n"
         "given inline as OpenVPN-style <tag>...</tag> blocks.\n",
@@ -180,6 +188,14 @@ static int apply_option(struct args *a, const char *opt,
     } else if (!strcmp(opt, "ifconfig")) {
         NEED(1);
         a->local_vpn4 = rest[0];
+        /* Optional second address: the peer's VPN IPv4, as in OpenVPN's
+         * p2p "--ifconfig local remote".  Static fallback for peers
+         * that announce no IV_IPV4 (e.g. stock OpenVPN). */
+        struct in_addr dummy;
+        if (nrest >= 2 && inet_pton(AF_INET, rest[1], &dummy) == 1) {
+            a->peer_vpn4 = rest[1];
+            return 2;
+        }
         return 1;
     } else if (!strcmp(opt, "ifconfig-ipv6")) {
         NEED(1);
@@ -194,6 +210,9 @@ static int apply_option(struct args *a, const char *opt,
         NEED(1);
         a->reneg_sec = atoi(rest[0]);
         return 1;
+    } else if (!strcmp(opt, "pull")) {
+        a->pull = 1;
+        return 0;
     }
 
     fprintf(stderr, "config: unknown option: %s\n", opt);
@@ -403,7 +422,7 @@ int parse_args(int argc, char **argv, struct args *a)
         fprintf(stderr, "uovpn: one of ca or peer-fingerprint is required\n");
         return -1;
     }
-    if (!a->local_vpn4 && !a->local_vpn6)
+    if (!a->local_vpn4 && !a->local_vpn6 && !a->pull)
         fprintf(stderr, "uovpn: warning: no ifconfig — peers will have no "
                         "route to this node\n");
     return 0;
