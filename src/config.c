@@ -59,8 +59,8 @@ void usage(const char *prog)
         "  pull                        request and apply server-pushed\n"
         "                              options (connect to OpenVPN\n"
         "                              servers in --mode server); each\n"
-        "                              remote gets its own tunnel\n"
-        "                              device, named DEVpN\n"
+        "                              remote talks over its own UDP\n"
+        "                              socket\n"
         "\n"
         "In a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\n"
         "given inline as OpenVPN-style <tag>...</tag> blocks.\n",

@@ -467,14 +467,23 @@ static int km2_read(struct session *sess)
  * Add or delete a host route to the peer's VPN IP via the tun device.
  * Failures are tolerated (duplicate add, already-gone delete): they are
  * logged but never fail the session.
+ *
+ * When the session has a server-pushed address, pin it as the route's
+ * source: the device may carry one address per pulled server, and
+ * without the hint the kernel would pick the first one — possibly
+ * another server's — which that server then drops as a bad source.
  */
 static void peer_route(struct session *sess, bool add,
                         const char *ip, int prefix)
 {
     char cmd[192];
+    char src[64] = "";
 
-    snprintf(cmd, sizeof(cmd), "ip route %s %s/%d dev %s",
-             add ? "add" : "del", ip, prefix, sess->cfg.ifname);
+    if (add && sess->addr_pushed)
+        snprintf(src, sizeof(src), " src %s", sess->pushed_addr);
+
+    snprintf(cmd, sizeof(cmd), "ip route %s %s/%d dev %s%s",
+             add ? "add" : "del", ip, prefix, sess->cfg.ifname, src);
     if (system(cmd) != 0)
         fprintf(stderr, "session: warning: '%s' failed\n", cmd);
 }
@@ -493,9 +502,9 @@ static int install_keys(struct session *sess)
      * mode:
      *
      * - peer-id: a stock p2p peer stamps the fixed 'vpn' id on its
-     *   DATA_V2 packets and ignores our IV_ID, so register the kernel
-     *   peer under that id (RX lookup) and stamp it on our packets too.
-     *   Only one such peer per instance (ids must be unique).
+     *   DATA_V2 packets and ignores our IV_ID, so match that id on RX
+     *   (kernel rx_id) and stamp it on our packets too.  The local
+     *   dco_peer_id stays our own unique handle.
      * - VPN IP: taken from the optional second --ifconfig argument
      *   (OpenVPN p2p "--ifconfig local remote" semantics) so that the
      *   kernel inner-IP mapping and the host route can be installed.
@@ -504,9 +513,10 @@ static int install_keys(struct session *sess)
         fprintf(stderr, "session: peer %u announced no IV_ID — assuming "
                         "stock OpenVPN p2p, using peer-id 0x%06x\n",
                 sess->cfg.dco_peer_id, OPENVPN_P2P_PEER_ID);
-        sess->cfg.dco_peer_id = OPENVPN_P2P_PEER_ID;
         sess->peer_tx_id = OPENVPN_P2P_PEER_ID;
         sess->peer_tx_id_set = true;
+        sess->peer_rx_id = OPENVPN_P2P_PEER_ID;
+        sess->peer_rx_id_set = true;
     }
     if (!sess->peer_vpn4_set && sess->cfg.static_peer_vpn4 &&
         inet_pton(AF_INET, sess->cfg.static_peer_vpn4,
@@ -540,11 +550,9 @@ static int install_keys(struct session *sess)
     key_material_split(key_mat, !sess->cfg.is_initiator,
                         enc_key, enc_nonce, dec_key, dec_nonce);
 
-    /* Register the peer with DCO if not done yet.  On a P2P device the
-     * kernel rejects peer VPN IPs (no inner-IP routing there). */
+    /* Register the peer with DCO if not done yet */
     if (!sess->dco_peer_registered) {
-        if (!sess->cfg.dco_p2p && !sess->peer_vpn4_set &&
-            !sess->peer_vpn6_set)
+        if (!sess->peer_vpn4_set && !sess->peer_vpn6_set)
             fprintf(stderr, "session: peer %u announced no VPN IP — no "
                             "data-plane reachability (MP mode routes by "
                             "inner IP)\n", sess->cfg.dco_peer_id);
@@ -552,13 +560,13 @@ static int install_keys(struct session *sess)
         int ret = dco_new_peer(sess->cfg.dco, sess->cfg.dco_peer_id,
                                 sess->peer_tx_id_set ? sess->peer_tx_id
                                                      : sess->cfg.dco_peer_id,
+                                sess->peer_rx_id_set ? sess->peer_rx_id
+                                                     : sess->cfg.dco_peer_id,
                                 sess->cfg.udp_fd,
                                 NULL, /* local addr: let kernel pick */
                                 (const struct sockaddr *)&sess->cfg.peer_addr,
-                                !sess->cfg.dco_p2p && sess->peer_vpn4_set
-                                    ? &sess->peer_vpn4 : NULL,
-                                !sess->cfg.dco_p2p && sess->peer_vpn6_set
-                                    ? &sess->peer_vpn6 : NULL);
+                                sess->peer_vpn4_set ? &sess->peer_vpn4 : NULL,
+                                sess->peer_vpn6_set ? &sess->peer_vpn6 : NULL);
         if (ret < 0) {
             fprintf(stderr, "session: dco_new_peer failed: %s\n",
                     strerror(-ret));
@@ -695,9 +703,15 @@ static int apply_push_reply(struct session *sess, char *opts)
             unsigned long id = strtoul(o + 8, &end, 10);
             if (*end != '\0' || id > 16777215)
                 return -1;
-            sess->cfg.dco_peer_id = (uint32_t)id;
+            /* The server stamps the assigned id in both directions; our
+             * local dco_peer_id stays the unique kernel handle.  Several
+             * servers may assign the same id — that is fine, each pulled
+             * session has its own socket and the kernel tells the peers
+             * apart by (rx_id, receiving socket). */
             sess->peer_tx_id = (uint32_t)id;
             sess->peer_tx_id_set = true;
+            sess->peer_rx_id = (uint32_t)id;
+            sess->peer_rx_id_set = true;
             got_peer_id = true;
         } else if (!strncmp(o, "cipher ", 7)) {
             if (strcmp(o + 7, "AES-256-GCM") != 0) {
@@ -745,7 +759,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 
     fprintf(stderr, "session: pull: ifconfig %s/%d peer-id %u gateway %s"
                     " (%s)\n",
-            sess->pushed_addr, prefix, sess->cfg.dco_peer_id,
+            sess->pushed_addr, prefix, sess->peer_rx_id,
             sess->peer_vpn4_set ? sess->peer_vpn4_str : "none",
             sess->cfg.ifname);
     return 0;

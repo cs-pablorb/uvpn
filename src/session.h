@@ -88,11 +88,6 @@ struct session_cfg {
      * server's PUSH_REPLY (ifconfig, peer-id, cipher, route-gateway,
      * keepalive) before installing keys.  Initiated sessions only. */
     bool pull;
-
-    /* The DCO device is in P2P mode (a pulled remote's dedicated
-     * device): the kernel neither needs nor accepts peer VPN IPs
-     * there (no inner-IP routing — everything goes to the one peer) */
-    bool dco_p2p;
 };
 
 /* ------------------------------------------------------------------ */
@@ -166,6 +161,14 @@ struct session {
      * data packets (kernel tx_id) */
     uint32_t peer_tx_id;
     bool     peer_tx_id_set;
+
+    /* The id the peer stamps on data packets it sends us, when it is
+     * NOT our locally-chosen dco_peer_id (kernel rx_id): a pulled
+     * server stamps the peer-id it pushed; a stock p2p peer stamps the
+     * fixed 'vpn' id.  Sharing an rx_id across sessions is fine as
+     * long as each uses its own socket. */
+    uint32_t peer_rx_id;
+    bool     peer_rx_id_set;
 
     /* Learned from the peer's IV_IPV4 / IV_IPV6 */
     struct in_addr  peer_vpn4;
