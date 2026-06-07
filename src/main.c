@@ -285,8 +285,10 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
         .ca_inline              = ctx->args->ca_inline,
         .peer_fingerprints      = ctx->args->fp_count ? ctx->args->fps : NULL,
         .peer_fingerprint_count = ctx->args->fp_count,
-        .wrap_key               = is_initiator ? ctx->initiator_key
-                                               : ctx->responder_key,
+        /* both directions; session_init selects the active one by role,
+         * and a simultaneous-open role flip reselects it */
+        .wrap_key_initiator     = ctx->initiator_key,
+        .wrap_key_responder     = ctx->responder_key,
         .dco                    = ctx->dco,
         .dco_peer_id            = ctx->next_peer_id++,
         .ifname                 = ctx->args->dev,

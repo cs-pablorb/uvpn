@@ -965,6 +965,11 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
     sess->state = SESS_INIT;
     sess->created_at = time(NULL);
 
+    /* Select the tls-crypt key matching our starting role; a later
+     * role flip (simultaneous open) reselects it. */
+    sess->cfg.wrap_key = cfg->is_initiator ? cfg->wrap_key_initiator
+                                           : cfg->wrap_key_responder;
+
     /* Generate our 8-byte session ID */
     if (RAND_bytes(sess->session_id, SESSION_ID_SIZE) != 1)
         return -1;
@@ -976,9 +981,12 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
     if (g_ssl_ctx_idx < 0)
         g_ssl_ctx_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
 
-    /* Create SSL context: the initiator is the TLS client */
-    sess->ssl_ctx = SSL_CTX_new(cfg->is_initiator ? TLS_client_method()
-                                                  : TLS_server_method());
+    /* Role-agnostic context: the client/server role is set per-SSL via
+     * SSL_set_connect_state()/SSL_set_accept_state() in session_ssl_new().
+     * Using TLS_method() (not TLS_{client,server}_method()) lets a
+     * session flip roles on a simultaneous open without recreating the
+     * context. */
+    sess->ssl_ctx = SSL_CTX_new(TLS_method());
     if (!sess->ssl_ctx) {
         ERR_print_errors_fp(stderr);
         return -1;
@@ -1388,6 +1396,74 @@ static void handle_control_payload(struct session *sess,
 }
 
 /* ------------------------------------------------------------------ */
+/* Simultaneous open (both peers configured to initiate)                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Flip an initiator session to the responder (TLS-server) role.  Used
+ * on a simultaneous open, before any TLS/key state exists (still in
+ * RESET_SENT): switch the tls-crypt key to the responder direction,
+ * recreate the SSL object in accept state, and restart the reliability
+ * streams so the session can answer the peer's HARD_RESET_CLIENT with a
+ * HARD_RESET_SERVER.  Session id, peer session id, socket, peer address
+ * and DCO peer id all carry over.
+ */
+static void session_become_responder(struct session *sess)
+{
+    sess->cfg.is_initiator = false;
+    sess->cfg.wrap_key = sess->cfg.wrap_key_responder;
+    sess->wrap_pid = 0;
+
+    reliable_init(&sess->rel_send);
+    reliable_init(&sess->rel_recv);
+
+    if (session_ssl_new(sess) < 0) {
+        sess->state = SESS_ERROR;
+        return;
+    }
+    sess->state = SESS_INIT;
+    sess->created_at = time(NULL); /* fresh handshake-age budget */
+}
+
+/*
+ * Resolve a simultaneous open: both peers were configured to initiate
+ * toward each other, so both sent HARD_RESET_CLIENT_V2 and both are TLS
+ * clients — which can neither complete a handshake nor (with tls-crypt)
+ * even decrypt each other, the static key's two halves being
+ * direction-split.  Break the tie deterministically by session id: the
+ * peer with the higher id becomes the server (responder role + tls-crypt
+ * responder key direction); the lower stays the client.
+ *
+ * Decided from the cleartext outer header (opcode + sender session-id)
+ * alone, so it is reached BEFORE tls_crypt_unwrap — which would fail on
+ * the wrong-direction key until the winner has flipped.
+ *
+ * Returns true if @sess should keep processing this packet (it is either
+ * unaffected, or it just became the responder and can now unwrap the
+ * HARD_RESET_CLIENT); false if the packet must be ignored (we remain the
+ * client and keep waiting for the peer's HARD_RESET_SERVER).
+ */
+static bool simopen_resolve(struct session *sess, uint8_t opcode,
+                            const uint8_t *sender_sid)
+{
+    if (opcode != P_CONTROL_HARD_RESET_CLIENT_V2 ||
+        !sess->cfg.is_initiator || sess->state != SESS_RESET_SENT)
+        return true; /* not a simultaneous-open situation */
+
+    if (memcmp(sess->session_id, sender_sid, SESSION_ID_SIZE) <= 0) {
+        /* our id is lower (or equal): stay the client and keep waiting
+         * for the peer — which will become the server — to reply */
+        trace("SIMOPEN: lower session id, staying client");
+        return false;
+    }
+
+    fprintf(stderr, "session: peer %u simultaneous open — becoming "
+                    "responder (higher session id)\n", sess->cfg.dco_peer_id);
+    session_become_responder(sess);
+    return sess->state != SESS_ERROR;
+}
+
+/* ------------------------------------------------------------------ */
 /* Receive a UDP packet                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -1395,39 +1471,37 @@ int session_recv_packet(struct session *sess,
                          const uint8_t *buf, size_t len,
                          const struct sockaddr *src, socklen_t srclen)
 {
-    /* tls-crypt unwrap */
     uint8_t plain[MAX_PKT_SIZE];
     size_t plain_len;
 
+    if (len < 1 + SESSION_ID_SIZE)
+        return 0;
     /* The tls-crypt wire overhead is 49 bytes; anything larger than
      * MAX_PKT_SIZE + 49 cannot be ours and would overflow plain[]. */
     if (len > MAX_PKT_SIZE + 49) {
         trace("RX DROP: oversized datagram (wire=%zu)", len);
         return 0;
     }
+
+    /* The opcode/key-id and sender session-id are cleartext in the
+     * tls-crypt wire header (as relied on by the main.c demux). */
+    uint8_t opcode, key_id;
+    pkt_header_decode(buf[0], &opcode, &key_id);
+    const uint8_t *peer_sid = buf + 1;
+
+    /* Resolve a simultaneous open before unwrapping: the role (and thus
+     * the tls-crypt key direction) may have to flip first, and the
+     * triggering HARD_RESET_CLIENT will not decrypt under our current
+     * (client-direction) key. */
+    if (!simopen_resolve(sess, opcode, peer_sid))
+        return 0;
+
     if (tls_crypt_unwrap(&sess->cfg.wrap_key, buf, len,
                           plain, &plain_len) < 0) {
         /* silent drop: invalid auth tag */
         trace("RX DROP: tls-crypt auth failure (wire=%zu)", len);
         return 0;
     }
-
-    /*
-     * Unwrapped layout:
-     *   [opcode/key_id(1)] [peer_session_id(8)] [packet_id(4)]
-     *   ... after tls_crypt_unwrap the header (opcode+sid) is still there
-     *   but the tls-crypt PID/tag are gone; plain_len is the payload only.
-     *
-     * Wait — tls_crypt_unwrap returns the plaintext payload length (without
-     * the opcode/session_id header).  We need to reconstruct the full decrypted
-     * content.  Let's re-read from the original packet's opcode+session_id:
-     */
-
-    if (len < 1 + SESSION_ID_SIZE)
-        return 0;
-
-    uint8_t opcode, key_id;
-    pkt_header_decode(buf[0], &opcode, &key_id);
 
     /* A renegotiation moves the control channel to a new key_id:
      * traffic still in flight from a previous negotiation must not
@@ -1442,8 +1516,7 @@ int session_recv_packet(struct session *sess,
         return 0;
     }
 
-    /* Extract peer session ID from the outer packet (not re-encrypted) */
-    const uint8_t *peer_sid = buf + 1;
+    /* Record the peer session ID from the outer (cleartext) header */
     if (!sess->peer_session_id_known ||
         memcmp(sess->peer_session_id, peer_sid, SESSION_ID_SIZE) != 0) {
         memcpy(sess->peer_session_id, peer_sid, SESSION_ID_SIZE);

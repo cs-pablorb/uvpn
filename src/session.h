@@ -52,8 +52,15 @@ struct session_cfg {
     const uint8_t (*peer_fingerprints)[32];
     int            peer_fingerprint_count;
 
-    /* tls-crypt key in the direction matching our role */
+    /* tls-crypt keys.  Both directional variants are provided so a
+     * session can flip its role (and thus its key direction) on a
+     * simultaneous open — two peers each configured to initiate toward
+     * the other.  @wrap_key is the active one for the current role and
+     * is selected from these by session_init() / the role flip; callers
+     * fill @wrap_key_initiator and @wrap_key_responder. */
     struct tls_wrap_key wrap_key;
+    struct tls_wrap_key wrap_key_initiator;
+    struct tls_wrap_key wrap_key_responder;
 
     /* DCO handle (must be initialised before session_init()) */
     dco_context_t *dco;
