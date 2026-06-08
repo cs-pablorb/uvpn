@@ -524,8 +524,8 @@ static int km2_read(struct session *sess)
 static void peer_route(struct session *sess, bool add, const char *ip,
 		       int prefix)
 {
-	char cmd[192];
 	char src[80] = "";
+	char cmd[192];
 
 	if (add) {
 		const char *psrc =

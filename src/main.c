@@ -69,8 +69,8 @@ static void on_signal(int sig)
 static int resolve_remote(const char *spec, int default_port, int family,
 			  struct sockaddr_storage *addr, socklen_t *addrlen)
 {
-	char host[256];
 	char port_str[8];
+	char host[256];
 
 	snprintf(port_str, sizeof(port_str), "%d", default_port);
 

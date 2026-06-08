@@ -59,9 +59,9 @@
 /* Parse static key material from memory.  Returns 0 on success. */
 static int key_data_parse(const char *data, uint8_t raw[512])
 {
-	int raw_len = 0;
 	bool in_block = false;
 	const char *p = data;
+	int raw_len = 0;
 
 	while (*p) {
 		/* Carve out one line (bounded copy; input is read-only) */
@@ -137,10 +137,10 @@ static int key_file_parse(const char *path, uint8_t raw[512])
 static void key_split(const uint8_t raw[512], bool is_server,
 		      struct tls_wrap_key *key)
 {
-	const uint8_t *k0_cipher = raw;
-	const uint8_t *k0_hmac = raw + 64;
 	const uint8_t *k1_cipher = raw + 128;
 	const uint8_t *k1_hmac = raw + 192;
+	const uint8_t *k0_hmac = raw + 64;
+	const uint8_t *k0_cipher = raw;
 
 	if (is_server) {
 		memcpy(key->ke_enc, k0_cipher, 32);
