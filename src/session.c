@@ -906,20 +906,21 @@ static int apply_push_reply(struct session *sess, char *opts)
 		pull_set_addr(sess, true, canon6, prefix6);
 	}
 
+	/* Connection summary for the screen: the local (assigned) VPN IP, the
+	 * remote (server/gateway) VPN IP and the peer-id the server handed us.
+	 */
 	if (sess->addr4_pushed)
 		fprintf(stderr,
-			"session: pull: ifconfig %s/%d peer-id %u gateway %s (%s)\n",
+			"session: pull: connected: local IP %s/%d, remote IP %s, peer-id %u (%s)\n",
 			sess->pushed_addr4, sess->pushed_prefix4,
-			sess->peer_rx_id,
 			sess->peer_vpn4_set ? sess->peer_vpn4_str : "none",
-			sess->cfg.ifname);
+			sess->peer_rx_id, sess->cfg.ifname);
 	if (sess->addr6_pushed)
 		fprintf(stderr,
-			"session: pull: ifconfig-ipv6 %s/%d peer-id %u gateway %s (%s)\n",
+			"session: pull: connected: local IP %s/%d, remote IP %s, peer-id %u (%s)\n",
 			sess->pushed_addr6, sess->pushed_prefix6,
-			sess->peer_rx_id,
 			sess->peer_vpn6_set ? sess->peer_vpn6_str : "none",
-			sess->cfg.ifname);
+			sess->peer_rx_id, sess->cfg.ifname);
 	return 0;
 }
 

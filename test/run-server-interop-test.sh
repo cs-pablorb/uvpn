@@ -276,7 +276,7 @@ push_checks() {
     echo
     echo "[srv-interop] --- Push exchange checks ---"
 
-    if ! grep -q "pull: ifconfig $CLI_VPN/24 peer-id 0 gateway $SRV_VPN" "$CLI_LOG"; then
+    if ! grep -q "pull: connected: local IP $CLI_VPN/24, remote IP $SRV_VPN, peer-id 0" "$CLI_LOG"; then
         echo "[srv-interop] ERROR: uovpn did not apply the expected pushed options"
         grep 'pull:' "$CLI_LOG" || echo "  (no pull lines at all)"
         return 1
@@ -290,7 +290,7 @@ push_checks() {
         return 1
     fi
     if [ "$SERVER_IPV6" = 1 ]; then
-        if ! grep -q "pull: ifconfig-ipv6 $CLI_VPN6/64 peer-id 0 gateway $SRV_VPN6" "$CLI_LOG"; then
+        if ! grep -q "pull: connected: local IP $CLI_VPN6/64, remote IP $SRV_VPN6, peer-id 0" "$CLI_LOG"; then
             echo "[srv-interop] ERROR: uovpn did not apply the pushed IPv6 ifconfig"
             grep 'pull:' "$CLI_LOG" || echo "  (no pull lines at all)"
             return 1
