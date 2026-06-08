@@ -33,6 +33,12 @@
 #define MAX_CONFIG_DEPTH 5 /* nested "config" includes */
 #define MAX_LINE_TOKENS 8
 
+/* apply_option()/store_inline() sentinel: the option/inline tag is not
+ * one uovpn understands.  In a config file these are skipped (so a stock
+ * OpenVPN config can be fed unmodified); on the command line they are an
+ * error. */
+#define OPT_UNKNOWN (-2)
+
 void usage(const char *prog)
 {
 	fprintf(stderr,
@@ -210,8 +216,7 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		return 0;
 	}
 
-	fprintf(stderr, "config: unknown option: %s\n", opt);
-	return -1;
+	return OPT_UNKNOWN;
 #undef NEED
 }
 
@@ -244,8 +249,7 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				return -1;
 		}
 	} else {
-		fprintf(stderr, "config: unknown inline block <%s>\n", tag);
-		return -1;
+		return OPT_UNKNOWN;
 	}
 	return 0;
 }
@@ -362,7 +366,15 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 					lineno++;
 			lineno++; /* the closing tag line */
 
-			if (store_inline(a, tag, content) < 0)
+			int r = store_inline(a, tag, content);
+
+			if (r == OPT_UNKNOWN) {
+				fprintf(stderr,
+					"%s:%d: ignoring unsupported <%s> block\n",
+					path, lineno, tag);
+				continue;
+			}
+			if (r < 0)
 				return -1;
 			continue;
 		}
@@ -379,16 +391,27 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 
 		int used =
 			apply_option(a, tokens[0], tokens + 1, ntok - 1, depth);
+		if (used == OPT_UNKNOWN) {
+			/* Unsupported by uovpn: skip the whole line so a stock
+			 * OpenVPN config can be used as-is.
+			 */
+			fprintf(stderr, "%s:%d: ignoring unsupported option '%s'\n",
+				path, lineno, tokens[0]);
+			continue;
+		}
 		if (used < 0) {
 			fprintf(stderr, "%s:%d: in option '%s'\n", path, lineno,
 				tokens[0]);
 			return -1;
 		}
 		if (used != ntok - 1) {
+			/* A known option carrying extra args we do not use (e.g.
+			 * "remote host port proto"): ignore the surplus rather
+			 * than reject the line.
+			 */
 			fprintf(stderr,
-				"%s:%d: trailing arguments after '%s'\n", path,
-				lineno, tokens[0]);
-			return -1;
+				"%s:%d: ignoring extra arguments after '%s'\n",
+				path, lineno, tokens[0]);
 		}
 	}
 
@@ -422,6 +445,13 @@ int parse_args(int argc, char **argv, struct args *a)
 		const char *opt = argv[i] + 2;
 		int used = apply_option(a, opt, argv + i + 1, argc - i - 1, 0);
 
+		/* On the command line (uovpn's own interface) an unknown
+		 * option is a typo, not a stock-config compatibility case, so
+		 * keep it strict. */
+		if (used == OPT_UNKNOWN) {
+			fprintf(stderr, "uovpn: unknown option: --%s\n", opt);
+			return -1;
+		}
 		if (used < 0)
 			return -1;
 		i += used;
