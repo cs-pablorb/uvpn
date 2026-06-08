@@ -24,6 +24,7 @@
 #include <openssl/x509.h>
 
 #include "libdco.h"
+#include "log.h"
 #include "session.h"
 
 /* Index used to attach the session pointer to the SSL_CTX */
@@ -125,7 +126,7 @@ static int send_control_pkt(struct session *sess, uint8_t opcode,
 	int out_len = tls_crypt_wrap(&sess->cfg.wrap_key, &sess->wrap_pid,
 				     plain, pos, out, sizeof(out));
 	if (out_len < 0) {
-		fprintf(stderr, "session: tls_crypt_wrap failed\n");
+		logmsg("session: tls_crypt_wrap failed\n");
 		return -1;
 	}
 
@@ -134,7 +135,7 @@ static int send_control_pkt(struct session *sess, uint8_t opcode,
 			   (const struct sockaddr *)&sess->cfg.peer_addr,
 			   sess->cfg.peer_addrlen);
 	if (n < 0) {
-		perror("session: sendto");
+		logmsg("session: sendto: %s\n", strerror(errno));
 		return -1;
 	}
 	trace("TX op=%u pid=%u payload=%zu wire=%d", opcode, packet_id,
@@ -478,7 +479,7 @@ static int km2_read(struct session *sess)
 		unsigned long id = strtoul(val, &end, 10);
 
 		if (*end != '\0' || id > 16777215) {
-			fprintf(stderr,
+			logmsg(
 				"session: peer sent invalid IV_ID '%s'\n", val);
 			return -1;
 		}
@@ -541,7 +542,7 @@ static void peer_route(struct session *sess, bool add, const char *ip,
 	snprintf(cmd, sizeof(cmd), "ip route %s %s/%d dev %s%s",
 		 add ? "add" : "del", ip, prefix, sess->cfg.ifname, src);
 	if (system(cmd) != 0)
-		fprintf(stderr, "session: warning: '%s' failed\n", cmd);
+		logmsg("session: warning: '%s' failed\n", cmd);
 }
 
 /* ------------------------------------------------------------------ */
@@ -566,7 +567,7 @@ static int install_keys(struct session *sess)
 	 *   kernel inner-IP mapping and the host route can be installed.
 	 */
 	if (!sess->dco_peer_registered && !sess->peer_tx_id_set) {
-		fprintf(stderr,
+		logmsg(
 			"session: peer %u announced no IV_ID — assuming stock OpenVPN p2p, using peer-id 0x%06x\n",
 			sess->cfg.dco_peer_id, OPENVPN_P2P_PEER_ID);
 		sess->peer_tx_id = OPENVPN_P2P_PEER_ID;
@@ -604,7 +605,7 @@ static int install_keys(struct session *sess)
 	if (key_expand(sess->pre_master, sess->client_r1, sess->server_r1,
 		       sess->client_r2, sess->server_r2, client_sid, server_sid,
 		       key_mat) < 0) {
-		fprintf(stderr, "session: key_expand failed\n");
+		logmsg("session: key_expand failed\n");
 		return -1;
 	}
 
@@ -617,7 +618,7 @@ static int install_keys(struct session *sess)
 	/* Register the peer with DCO if not done yet */
 	if (!sess->dco_peer_registered) {
 		if (!sess->peer_vpn4_set && !sess->peer_vpn6_set)
-			fprintf(stderr,
+			logmsg(
 				"session: peer %u announced no VPN IP — no data-plane reachability (MP mode routes by inner IP)\n",
 				sess->cfg.dco_peer_id);
 
@@ -633,7 +634,7 @@ static int install_keys(struct session *sess)
 			sess->peer_vpn4_set ? &sess->peer_vpn4 : NULL,
 			sess->peer_vpn6_set ? &sess->peer_vpn6 : NULL);
 		if (ret < 0) {
-			fprintf(stderr, "session: dco_new_peer failed: %s\n",
+			logmsg("session: dco_new_peer failed: %s\n",
 				strerror(-ret));
 			return -1;
 		}
@@ -654,14 +655,14 @@ static int install_keys(struct session *sess)
 			      CIPHER_KEY_LEN, enc_nonce, dec_key,
 			      CIPHER_KEY_LEN, dec_nonce);
 	if (ret < 0) {
-		fprintf(stderr, "session: dco_new_key failed: %s\n",
+		logmsg("session: dco_new_key failed: %s\n",
 			strerror(-ret));
 		return -1;
 	}
 	if (sess->rekeying) {
 		ret = dco_swap_keys(sess->cfg.dco, sess->cfg.dco_peer_id);
 		if (ret < 0) {
-			fprintf(stderr, "session: dco_swap_keys failed: %s\n",
+			logmsg("session: dco_swap_keys failed: %s\n",
 				strerror(-ret));
 			return -1;
 		}
@@ -699,11 +700,11 @@ static int session_activate(struct session *sess)
 	trace("STATE: -> ACTIVE (keys installed, key_id %u)", sess->key_id);
 	if (sess->rekeying) {
 		sess->rekeying = false;
-		fprintf(stderr,
+		logmsg(
 			"session: peer %u rekey complete (key_id %u, %s)\n",
 			sess->cfg.dco_peer_id, sess->key_id, sess->cfg.ifname);
 	} else {
-		fprintf(stderr, "session: data channel active (%s)\n",
+		logmsg("session: data channel active (%s)\n",
 			sess->cfg.ifname);
 	}
 	return 0;
@@ -766,7 +767,7 @@ static void pull_set_addr(struct session *sess, bool v6, const char *addr,
 	snprintf(cmd, sizeof(cmd), "ip addr add %s/%d dev %s", addr, prefix,
 		 sess->cfg.ifname);
 	if (system(cmd) != 0)
-		fprintf(stderr, "session: warning: '%s' failed\n", cmd);
+		logmsg("session: warning: '%s' failed\n", cmd);
 }
 
 /*
@@ -841,7 +842,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 			got_peer_id = true;
 		} else if (!strncmp(o, "cipher ", 7)) {
 			if (strcmp(o + 7, "AES-256-GCM") != 0) {
-				fprintf(stderr,
+				logmsg(
 					"session: pull: server pushed unsupported cipher '%s'\n",
 					o + 7);
 				return -1;
@@ -870,7 +871,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 	}
 
 	if (!got_peer_id || (!ip[0] && !ip6[0])) {
-		fprintf(stderr, "session: pull: PUSH_REPLY lacks %s\n",
+		logmsg("session: pull: PUSH_REPLY lacks %s\n",
 			!got_peer_id ? "peer-id" : "ifconfig");
 		return -1;
 	}
@@ -880,7 +881,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 		struct in_addr addr;
 
 		if (prefix < 0 || inet_pton(AF_INET, ip, &addr) != 1) {
-			fprintf(stderr,
+			logmsg(
 				"session: pull: unsupported ifconfig '%s %s' (only topology subnet is supported)\n",
 				ip, mask);
 			return -1;
@@ -895,7 +896,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 
 		if (prefix6 < 0 || prefix6 > 128 ||
 		    inet_pton(AF_INET6, ip6, &addr6) != 1) {
-			fprintf(stderr,
+			logmsg(
 				"session: pull: unsupported ifconfig-ipv6 '%s/%d'\n",
 				ip6, prefix6);
 			return -1;
@@ -910,13 +911,13 @@ static int apply_push_reply(struct session *sess, char *opts)
 	 * remote (server/gateway) VPN IP and the peer-id the server handed us.
 	 */
 	if (sess->addr4_pushed)
-		fprintf(stderr,
+		logmsg(
 			"session: pull: connected: local IP %s/%d, remote IP %s, peer-id %u (%s)\n",
 			sess->pushed_addr4, sess->pushed_prefix4,
 			sess->peer_vpn4_set ? sess->peer_vpn4_str : "none",
 			sess->peer_rx_id, sess->cfg.ifname);
 	if (sess->addr6_pushed)
-		fprintf(stderr,
+		logmsg(
 			"session: pull: connected: local IP %s/%d, remote IP %s, peer-id %u (%s)\n",
 			sess->pushed_addr6, sess->pushed_prefix6,
 			sess->peer_vpn6_set ? sess->peer_vpn6_str : "none",
@@ -970,7 +971,7 @@ void session_teardown(struct session *sess, bool from_kernel)
 			 sess->pushed_addr4, sess->pushed_prefix4,
 			 sess->cfg.ifname);
 		if (system(cmd) != 0)
-			fprintf(stderr, "session: warning: '%s' failed\n", cmd);
+			logmsg("session: warning: '%s' failed\n", cmd);
 		sess->addr4_pushed = false;
 	}
 	if (sess->addr6_pushed) {
@@ -980,7 +981,7 @@ void session_teardown(struct session *sess, bool from_kernel)
 			 sess->pushed_addr6, sess->pushed_prefix6,
 			 sess->cfg.ifname);
 		if (system(cmd) != 0)
-			fprintf(stderr, "session: warning: '%s' failed\n", cmd);
+			logmsg("session: warning: '%s' failed\n", cmd);
 		sess->addr6_pushed = false;
 	}
 
@@ -989,7 +990,7 @@ void session_teardown(struct session *sess, bool from_kernel)
 			int ret = dco_del_peer(sess->cfg.dco,
 					       sess->cfg.dco_peer_id);
 			if (ret < 0 && ret != -ENOENT)
-				fprintf(stderr,
+				logmsg(
 					"session: dco_del_peer(%u) failed: %s\n",
 					sess->cfg.dco_peer_id, strerror(-ret));
 		}
@@ -1030,7 +1031,7 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 			return 1;
 	}
 
-	fprintf(stderr, "session: peer certificate matches no configured fingerprint\n");
+	logmsg("session: peer certificate matches no configured fingerprint\n");
 	return 0;
 }
 
@@ -1047,7 +1048,7 @@ static int use_cert_inline(SSL_CTX *ctx, const char *pem)
 	X509_free(x);
 	BIO_free(b);
 	if (!ok) {
-		fprintf(stderr, "session: failed to load inline certificate\n");
+		logmsg("session: failed to load inline certificate\n");
 		ERR_print_errors_fp(stderr);
 		return -1;
 	}
@@ -1063,7 +1064,7 @@ static int use_key_inline(SSL_CTX *ctx, const char *pem)
 	EVP_PKEY_free(pk);
 	BIO_free(b);
 	if (!ok) {
-		fprintf(stderr, "session: failed to load inline private key\n");
+		logmsg("session: failed to load inline private key\n");
 		ERR_print_errors_fp(stderr);
 		return -1;
 	}
@@ -1090,7 +1091,7 @@ static int use_ca_inline(SSL_CTX *ctx, const char *pem)
 	BIO_free(b);
 
 	if (loaded == 0) {
-		fprintf(stderr,
+		logmsg(
 			"session: no usable certificate in inline CA\n");
 		return -1;
 	}
@@ -1373,7 +1374,7 @@ static void drive_state_machine(struct session *sess)
 			    session_activate(sess) < 0)
 				sess->state = SESS_ERROR;
 		} else if (strncmp(msg, "AUTH_FAILED", 11) == 0) {
-			fprintf(stderr,
+			logmsg(
 				"session: server rejected authentication\n");
 			sess->state = SESS_ERROR;
 		}
@@ -1395,7 +1396,7 @@ static void drive_state_machine(struct session *sess)
 
 		if (strncmp(msg, "EXIT", 4) == 0) {
 			trace("RX EXIT (control channel)");
-			fprintf(stderr, "session: peer %u announced exit\n",
+			logmsg("session: peer %u announced exit\n",
 				sess->cfg.dco_peer_id);
 			sess->state =
 				SESS_ERROR; /* reaped by main; no exit echo */
@@ -1455,7 +1456,7 @@ int session_rekey_start(struct session *sess)
 	if (sess->state != SESS_ACTIVE)
 		return 0; /* only an established session can renegotiate */
 
-	fprintf(stderr, "session: peer %u rekey: renegotiating (key_id %u)\n",
+	logmsg("session: peer %u rekey: renegotiating (key_id %u)\n",
 		sess->cfg.dco_peer_id, next_key_id(sess->key_id));
 
 	if (rekey_begin(sess) < 0)
@@ -1507,7 +1508,7 @@ static void handle_soft_reset(struct session *sess, uint8_t key_id,
 
 	if (sess->state == SESS_ACTIVE && key_id == next_key_id(sess->key_id)) {
 		trace("RX SOFT_RESET (key_id %u): joining rekey", key_id);
-		fprintf(stderr,
+		logmsg(
 			"session: peer %u rekey: peer renegotiates (key_id %u)\n",
 			sess->cfg.dco_peer_id, key_id);
 		if (rekey_begin(sess) < 0)
@@ -1661,7 +1662,7 @@ static bool simopen_resolve(struct session *sess, uint8_t opcode,
 		return false;
 	}
 
-	fprintf(stderr,
+	logmsg(
 		"session: peer %u simultaneous open — becoming responder (higher session id)\n",
 		sess->cfg.dco_peer_id);
 	session_become_responder(sess);

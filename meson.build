@@ -21,9 +21,10 @@ uovpn_sources = [
     'src/tls_wrap.c',
     'src/crypto.c',
     'src/session.c',
+    'src/log.c',
 ]
 
-uovpn_c_args = []
+uovpn_c_args = ['-DUOVPN_VERSION="@0@"'.format(meson.project_version())]
 if get_option('trace')
     uovpn_c_args += '-DUOVPN_TRACE'
 endif

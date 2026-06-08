@@ -34,7 +34,12 @@
 
 #include "libdco.h"
 #include "config.h"
+#include "log.h"
 #include "session.h"
+
+#ifndef UOVPN_VERSION
+#define UOVPN_VERSION "dev"
+#endif
 
 #define MAX_SESSIONS 32
 #define HANDSHAKE_TIMEOUT 30 /* seconds before a stalled session dies */
@@ -112,7 +117,7 @@ static int resolve_remote(const char *spec, int default_port, int family,
 	int err = getaddrinfo(host, port_str, &hints, &res);
 
 	if (err) {
-		fprintf(stderr, "uovpn: cannot resolve %s: %s\n", spec,
+		logmsg("uovpn: cannot resolve %s: %s\n", spec,
 			gai_strerror(err));
 		return -1;
 	}
@@ -153,7 +158,7 @@ static int create_udp_socket(int port, int *family)
 
 	fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (fd < 0) {
-		perror("socket");
+		logmsg("socket: %s\n", strerror(errno));
 		return -1;
 	}
 	int one = 1;
@@ -164,7 +169,7 @@ static int create_udp_socket(int port, int *family)
 		.sin_port = htons((uint16_t)port),
 	};
 	if (bind(fd, (struct sockaddr *)&any4, sizeof(any4)) < 0) {
-		perror("bind");
+		logmsg("bind: %s\n", strerror(errno));
 		close(fd);
 		return -1;
 	}
@@ -184,7 +189,7 @@ static int configure_local_tun(const struct args *a)
 		snprintf(cmd, sizeof(cmd), "ip addr add %s/32 dev %s",
 			 a->local_vpn4, a->dev);
 		if (system(cmd) != 0) {
-			fprintf(stderr, "uovpn: failed: %s\n", cmd);
+			logmsg("uovpn: failed: %s\n", cmd);
 			return -1;
 		}
 	}
@@ -192,13 +197,13 @@ static int configure_local_tun(const struct args *a)
 		snprintf(cmd, sizeof(cmd), "ip addr add %s/128 dev %s",
 			 a->local_vpn6, a->dev);
 		if (system(cmd) != 0) {
-			fprintf(stderr, "uovpn: failed: %s\n", cmd);
+			logmsg("uovpn: failed: %s\n", cmd);
 			return -1;
 		}
 	}
 	snprintf(cmd, sizeof(cmd), "ip link set dev %s up", a->dev);
 	if (system(cmd) != 0) {
-		fprintf(stderr, "uovpn: failed: %s\n", cmd);
+		logmsg("uovpn: failed: %s\n", cmd);
 		return -1;
 	}
 	return 0;
@@ -269,7 +274,7 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 	int slot = find_free_slot(ctx);
 
 	if (slot < 0) {
-		fprintf(stderr,
+		logmsg(
 			"uovpn: session table full (%d), dropping peer\n",
 			MAX_SESSIONS);
 		return -1;
@@ -362,7 +367,7 @@ static void schedule_reconnect(struct app_ctx *ctx, int slot)
 
 	rs->slot = -1;
 	rs->retry_at = time(NULL) + rs->backoff;
-	fprintf(stderr, "uovpn: will reconnect to %s in %ds\n", rs->spec,
+	logmsg("uovpn: will reconnect to %s in %ds\n", rs->spec,
 		rs->backoff);
 	rs->backoff = rs->backoff * 2 > BACKOFF_MAX ? BACKOFF_MAX :
 						      rs->backoff * 2;
@@ -411,7 +416,7 @@ static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
 	if (slot < 0)
 		return; /* already torn down (e.g. our own dco_del_peer echo) */
 
-	fprintf(stderr, "uovpn: kernel deleted peer %u (reason %d)\n", peer_id,
+	logmsg("uovpn: kernel deleted peer %u (reason %d)\n", peer_id,
 		(int)reason);
 
 	session_destroy(ctx, slot, true);
@@ -431,7 +436,7 @@ static void on_key_swap_needed(uint32_t peer_id, int key_id, void *user_data)
 	if (slot < 0)
 		return;
 
-	fprintf(stderr, "uovpn: kernel requests key rotation for peer %u\n",
+	logmsg("uovpn: kernel requests key rotation for peer %u\n",
 		peer_id);
 	session_rekey_start(ctx->slots[slot]);
 }
@@ -560,7 +565,7 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 		if (!s->peer_session_id_known)
 			return addr_slot;
 
-		fprintf(stderr,
+		logmsg(
 			"uovpn: peer restart detected, recycling session\n");
 		session_destroy(ctx, addr_slot, false);
 		schedule_reconnect(ctx, addr_slot);
@@ -576,6 +581,9 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 int main(int argc, char **argv)
 {
 	struct args a;
+
+	logmsg("uovpn %s starting up — mesh OpenVPN control channel over kernel DCO\n",
+	       UOVPN_VERSION);
 
 	if (parse_args(argc, argv, &a) < 0) {
 		usage(argv[0]);
@@ -612,7 +620,7 @@ int main(int argc, char **argv)
 		 * Delete and recreate it — but only if it really is an ovpn
 		 * link, never someone else's interface.
 		 */
-		fprintf(stderr,
+		logmsg(
 			"uovpn: stale %s interface found (previous crash?), recreating\n",
 			a.dev);
 		char cmd[192];
@@ -624,7 +632,7 @@ int main(int argc, char **argv)
 			ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx);
 	}
 	if (!ctx.dco) {
-		fprintf(stderr, "uovpn: dco_new(%s) failed: %s\n", a.dev,
+		logmsg("uovpn: dco_new(%s) failed: %s\n", a.dev,
 			strerror(errno));
 		return 1;
 	}
@@ -642,14 +650,14 @@ int main(int argc, char **argv)
 						  &ctx.initiator_key,
 						  &ctx.responder_key);
 	if (kret < 0) {
-		fprintf(stderr, "uovpn: failed to load tls-crypt key\n");
+		logmsg("uovpn: failed to load tls-crypt key\n");
 		goto err_udp;
 	}
 
 	/* Local VPN address + link up (per-peer routes come later) */
 	if (configure_local_tun(&a) < 0)
 		goto err_udp;
-	fprintf(stderr, "uovpn: tunnel %s is up\n", a.dev);
+	logmsg("uovpn: tunnel %s is up\n", a.dev);
 
 	/* Pull mode: a dedicated UDP socket per remote (see struct
 	 * remote_slot for the peer-id collision rationale)
@@ -669,7 +677,7 @@ int main(int argc, char **argv)
 			/* schedule a retry rather than aborting */
 			ctx.remotes[i].retry_at =
 				time(NULL) + ctx.remotes[i].backoff;
-			fprintf(stderr,
+			logmsg(
 				"uovpn: initial connect to %s failed, retrying\n",
 				ctx.remotes[i].spec);
 		}
@@ -698,7 +706,7 @@ int main(int argc, char **argv)
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			perror("poll");
+			logmsg("poll: %s\n", strerror(errno));
 			break;
 		}
 
@@ -768,7 +776,7 @@ int main(int argc, char **argv)
 			/* ACTIVE transition: log + reset the remote's backoff */
 			if (!ctx.was_active[i] && session_is_active(s)) {
 				ctx.was_active[i] = true;
-				fprintf(stderr, "uovpn: peer %u (%s) is up\n",
+				logmsg("uovpn: peer %u (%s) is up\n",
 					s->cfg.dco_peer_id,
 					s->peer_vpn4_set ? s->peer_vpn4_str :
 					s->peer_vpn6_set ? s->peer_vpn6_str :
@@ -784,7 +792,7 @@ int main(int argc, char **argv)
 			if (s->state == SESS_ERROR ||
 			    session_handshake_stalled(s, now,
 						      HANDSHAKE_TIMEOUT)) {
-				fprintf(stderr,
+				logmsg(
 					"uovpn: session for peer %u %s\n",
 					s->cfg.dco_peer_id,
 					s->state == SESS_ERROR ?
@@ -801,7 +809,7 @@ int main(int argc, char **argv)
 
 			if (rs->slot < 0 && rs->retry_at != 0 &&
 			    now >= rs->retry_at) {
-				fprintf(stderr, "uovpn: reconnecting to %s\n",
+				logmsg("uovpn: reconnecting to %s\n",
 					rs->spec);
 				if (remote_connect(&ctx, i) < 0) {
 					rs->retry_at = now + rs->backoff;
@@ -814,7 +822,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	fprintf(stderr, "uovpn: shutting down\n");
+	logmsg("uovpn: shutting down\n");
 	for (int i = 0; i < MAX_SESSIONS; i++)
 		if (ctx.slots[i])
 			session_destroy(&ctx, i, false);

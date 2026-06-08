@@ -24,6 +24,7 @@
 #include <openssl/evp.h>
 #include <openssl/params.h>
 
+#include "log.h"
 #include "proto.h"
 #include "tls_wrap.h"
 
@@ -90,7 +91,7 @@ static int key_data_parse(const char *data, uint8_t raw[512])
 			unsigned int byte;
 
 			if (sscanf(line + i, "%02x", &byte) != 1) {
-				fprintf(stderr,
+				logmsg(
 					"tls_wrap: invalid hex in key material\n");
 				return -1;
 			}
@@ -99,7 +100,7 @@ static int key_data_parse(const char *data, uint8_t raw[512])
 	}
 
 	if (raw_len < 256) {
-		fprintf(stderr, "tls_wrap: key material too short (%d bytes)\n",
+		logmsg("tls_wrap: key material too short (%d bytes)\n",
 			raw_len);
 		return -1;
 	}
@@ -112,7 +113,7 @@ static int key_file_parse(const char *path, uint8_t raw[512])
 	FILE *fp = fopen(path, "r");
 
 	if (!fp) {
-		perror(path);
+		logmsg("%s: %s\n", path, strerror(errno));
 		return -1;
 	}
 

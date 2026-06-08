@@ -22,6 +22,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,7 @@
 #include <strings.h>
 
 #include "config.h"
+#include "log.h"
 
 #define MAX_CONFIG_DEPTH 5 /* nested "config" includes */
 #define MAX_LINE_TOKENS 8
@@ -41,7 +43,7 @@
 
 void usage(const char *prog)
 {
-	fprintf(stderr,
+	logmsg(
 		"Usage: %s [--config FILE] [OPTIONS]\n\nOptions (as --opt on the command line, or one 'opt args' per\nline in a config file):\n  config FILE                 load options from FILE\n  port N                      UDP port to bind (default 1194)\n  dev IFACE                   ovpn interface name\n  remote HOST[:PORT]          peer to connect to (repeatable;\n                              'remote HOST PORT' also accepted)\n  tls-crypt FILE              tls-crypt static key\n  cert FILE | key FILE        own certificate / private key\n  ca FILE                     CA bundle for peer verification\n  peer-fingerprint SHA256:..  acceptable peer cert (repeatable)\n  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n                              optional peer VPN IPv4 for peers\n                              that announce none (OpenVPN p2p)\n  ifconfig-ipv6 VPN_IPV6 [PEER]  local VPN IPv6 (announced\n                              in-band); optional peer VPN IPv6\n                              for peers that announce none\n  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n  reneg-sec N                 renegotiate data keys every N\n                              seconds (default 3600, 0 = off)\n  pull                        request and apply server-pushed\n                              options (connect to OpenVPN\n                              servers in --mode server); each\n                              remote talks over its own UDP\n                              socket\n\nIn a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\ngiven inline as OpenVPN-style <tag>...</tag> blocks.\n",
 		prog);
 }
@@ -70,12 +72,12 @@ static int parse_fingerprint(const char *str, uint8_t out[32])
 static int add_fingerprint(struct args *a, const char *str)
 {
 	if (a->fp_count >= MAX_FPS) {
-		fprintf(stderr, "config: too many fingerprints (max %d)\n",
+		logmsg("config: too many fingerprints (max %d)\n",
 			MAX_FPS);
 		return -1;
 	}
 	if (parse_fingerprint(str, a->fps[a->fp_count]) < 0) {
-		fprintf(stderr, "config: invalid fingerprint: %s\n", str);
+		logmsg("config: invalid fingerprint: %s\n", str);
 		return -1;
 	}
 	a->fp_count++;
@@ -85,7 +87,7 @@ static int add_fingerprint(struct args *a, const char *str)
 static int add_remote(struct args *a, const char *spec)
 {
 	if (a->remote_count >= MAX_REMOTES) {
-		fprintf(stderr, "config: too many remotes (max %d)\n",
+		logmsg("config: too many remotes (max %d)\n",
 			MAX_REMOTES);
 		return -1;
 	}
@@ -121,7 +123,7 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 #define NEED(n)                                                                \
 	do {                                                                   \
 		if (nrest < (n)) {                                             \
-			fprintf(stderr, "config: missing argument for '%s'\n", \
+			logmsg("config: missing argument for '%s'\n", \
 				opt);                                          \
 			return -1;                                             \
 		}                                                              \
@@ -262,7 +264,7 @@ static int store_inline(struct args *a, const char *tag, char *content)
 static int config_load_depth(const char *path, struct args *a, int depth)
 {
 	if (depth >= MAX_CONFIG_DEPTH) {
-		fprintf(stderr, "config: include depth limit reached at %s\n",
+		logmsg("config: include depth limit reached at %s\n",
 			path);
 		return -1;
 	}
@@ -270,7 +272,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 	FILE *fp = fopen(path, "r");
 
 	if (!fp) {
-		perror(path);
+		logmsg("%s: %s\n", path, strerror(errno));
 		return -1;
 	}
 
@@ -283,7 +285,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 
 	fseek(fp, 0, SEEK_SET);
 	if (size < 0 || size > 1024 * 1024) {
-		fprintf(stderr, "config: %s: unreasonable file size\n", path);
+		logmsg("config: %s: unreasonable file size\n", path);
 		fclose(fp);
 		return -1;
 	}
@@ -291,7 +293,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 	char *buf = malloc((size_t)size + 1);
 
 	if (!buf || fread(buf, 1, (size_t)size, fp) != (size_t)size) {
-		fprintf(stderr, "config: failed to read %s\n", path);
+		logmsg("config: failed to read %s\n", path);
 		free(buf);
 		fclose(fp);
 		return -1;
@@ -332,7 +334,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 			char tag[32];
 
 			if (llen - 2 >= sizeof(tag)) {
-				fprintf(stderr, "%s:%d: bad tag\n", path,
+				logmsg("%s:%d: bad tag\n", path,
 					lineno);
 				return -1;
 			}
@@ -355,7 +357,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 				}
 			}
 			if (!end) {
-				fprintf(stderr,
+				logmsg(
 					"%s:%d: unterminated <%s> block\n",
 					path, lineno, tag);
 				return -1;
@@ -374,7 +376,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 			int r = store_inline(a, tag, content);
 
 			if (r == OPT_UNKNOWN) {
-				fprintf(stderr,
+				logmsg(
 					"%s:%d: ignoring unsupported <%s> block\n",
 					path, lineno, tag);
 				continue;
@@ -400,12 +402,12 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 			/* Unsupported by uovpn: skip the whole line so a stock
 			 * OpenVPN config can be used as-is.
 			 */
-			fprintf(stderr, "%s:%d: ignoring unsupported option '%s'\n",
+			logmsg("%s:%d: ignoring unsupported option '%s'\n",
 				path, lineno, tokens[0]);
 			continue;
 		}
 		if (used < 0) {
-			fprintf(stderr, "%s:%d: in option '%s'\n", path, lineno,
+			logmsg("%s:%d: in option '%s'\n", path, lineno,
 				tokens[0]);
 			return -1;
 		}
@@ -414,7 +416,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 			 * "remote host port proto"): ignore the surplus rather
 			 * than reject the line.
 			 */
-			fprintf(stderr,
+			logmsg(
 				"%s:%d: ignoring extra arguments after '%s'\n",
 				path, lineno, tokens[0]);
 		}
@@ -442,7 +444,7 @@ int parse_args(int argc, char **argv, struct args *a)
 
 	for (int i = 1; i < argc; i++) {
 		if (strncmp(argv[i], "--", 2) != 0) {
-			fprintf(stderr, "uovpn: unexpected argument: %s\n",
+			logmsg("uovpn: unexpected argument: %s\n",
 				argv[i]);
 			return -1;
 		}
@@ -454,7 +456,7 @@ int parse_args(int argc, char **argv, struct args *a)
 		 * option is a typo, not a stock-config compatibility case, so
 		 * keep it strict. */
 		if (used == OPT_UNKNOWN) {
-			fprintf(stderr, "uovpn: unknown option: --%s\n", opt);
+			logmsg("uovpn: unknown option: --%s\n", opt);
 			return -1;
 		}
 		if (used < 0)
@@ -465,17 +467,17 @@ int parse_args(int argc, char **argv, struct args *a)
 	if (!a->dev || (!a->tls_crypt_file && !a->tls_crypt_inline) ||
 	    (!a->cert_file && !a->cert_inline) ||
 	    (!a->key_file && !a->key_inline)) {
-		fprintf(stderr,
+		logmsg(
 			"uovpn: dev, tls-crypt, cert and key are required\n");
 		return -1;
 	}
 	if (!a->ca_file && !a->ca_inline && a->fp_count == 0) {
-		fprintf(stderr,
+		logmsg(
 			"uovpn: one of ca or peer-fingerprint is required\n");
 		return -1;
 	}
 	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull)
-		fprintf(stderr,
+		logmsg(
 			"uovpn: warning: no ifconfig — peers will have no route to this node\n");
 	return 0;
 }
