@@ -298,8 +298,8 @@ push_checks() {
     # Both servers assigned their first-client peer-id 0: the collision
     # the kernel rx-id attribute resolves (per-remote sockets + rx-id 0
     # on unique local peer ids, all on the one MP device).
-    if ! grep -q "pull: ifconfig $C1_VPN/24 peer-id 0 gateway $S1_VPN (tun0)" "$CLI_LOG" \
-       || ! grep -q "pull: ifconfig $C2_VPN/24 peer-id 0 gateway $S2_VPN (tun0)" "$CLI_LOG"; then
+    if ! grep -q "pull: connected: local IP $C1_VPN/24, remote IP $S1_VPN, peer-id 0 (tun0)" "$CLI_LOG" \
+       || ! grep -q "pull: connected: local IP $C2_VPN/24, remote IP $S2_VPN, peer-id 0 (tun0)" "$CLI_LOG"; then
         echo "[multi-srv] ERROR: pushed options not applied as expected"
         grep 'pull:' "$CLI_LOG" || echo "  (no pull lines at all)"
         return 1
