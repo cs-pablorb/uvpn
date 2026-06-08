@@ -30,73 +30,81 @@ typedef struct dco_context dco_context_t;
 /* ------------------------------------------------------------------ */
 
 struct session_cfg {
-    /* True when we initiate the connection (send HARD_RESET_CLIENT).
-     * The initiator is OpenVPN's "client" for all protocol and crypto
-     * purposes; the responder is the "server". */
-    bool is_initiator;
+	/* True when we initiate the connection (send HARD_RESET_CLIENT).
+	 * The initiator is OpenVPN's "client" for all protocol and crypto
+	 * purposes; the responder is the "server".
+	 */
+	bool is_initiator;
 
-    /* Network */
-    int  udp_fd;
-    struct sockaddr_storage peer_addr;
-    socklen_t               peer_addrlen;
+	/* Network */
+	int udp_fd;
+	struct sockaddr_storage peer_addr;
+	socklen_t peer_addrlen;
 
-    /* TLS credentials: either a file path or inline PEM material
-     * (the *_inline variant wins when both are set) */
-    const char *cert_file, *cert_inline;
-    const char *key_file,  *key_inline;
-    const char *ca_file,   *ca_inline;  /* unused when fingerprints set */
+	/* TLS credentials: either a file path or inline PEM material
+	 * (the *_inline variant wins when both are set)
+	 */
+	const char *cert_file, *cert_inline;
+	const char *key_file, *key_inline;
+	const char *ca_file, *ca_inline; /* unused when fingerprints set */
 
-    /* Table of acceptable peer certificate fingerprints (SHA-256).
-     * Shared by all sessions; any match is accepted.
-     * NULL / 0 means "use CA instead". */
-    const uint8_t (*peer_fingerprints)[32];
-    int            peer_fingerprint_count;
+	/* Table of acceptable peer certificate fingerprints (SHA-256).
+	 * Shared by all sessions; any match is accepted.
+	 * NULL / 0 means "use CA instead".
+	 */
+	const uint8_t (*peer_fingerprints)[32];
+	int peer_fingerprint_count;
 
-    /* tls-crypt keys.  Both directional variants are provided so a
-     * session can flip its role (and thus its key direction) on a
-     * simultaneous open — two peers each configured to initiate toward
-     * the other.  @wrap_key is the active one for the current role and
-     * is selected from these by session_init() / the role flip; callers
-     * fill @wrap_key_initiator and @wrap_key_responder. */
-    struct tls_wrap_key wrap_key;
-    struct tls_wrap_key wrap_key_initiator;
-    struct tls_wrap_key wrap_key_responder;
+	/* tls-crypt keys.  Both directional variants are provided so a
+	 * session can flip its role (and thus its key direction) on a
+	 * simultaneous open — two peers each configured to initiate toward
+	 * the other.  @wrap_key is the active one for the current role and
+	 * is selected from these by session_init() / the role flip; callers
+	 * fill @wrap_key_initiator and @wrap_key_responder.
+	 */
+	struct tls_wrap_key wrap_key;
+	struct tls_wrap_key wrap_key_initiator;
+	struct tls_wrap_key wrap_key_responder;
 
-    /* DCO handle (must be initialised before session_init()) */
-    dco_context_t *dco;
+	/* DCO handle (must be initialised before session_init()) */
+	dco_context_t *dco;
 
-    /* Peer ID this session registers with DCO (locally unique).
-     * Announced to the peer via IV_ID: it must stamp this id on the
-     * data packets it sends to us. */
-    uint32_t dco_peer_id;
+	/* Peer ID this session registers with DCO (locally unique).
+	 * Announced to the peer via IV_ID: it must stamp this id on the
+	 * data packets it sends to us.
+	 */
+	uint32_t dco_peer_id;
 
-    /* tun interface name, for per-peer host route management */
-    const char *ifname;
+	/* tun interface name, for per-peer host route management */
+	const char *ifname;
 
-    /* Local VPN IPs announced to the peer via IV_IPV4 / IV_IPV6
-     * (either may be NULL: nothing is announced then) */
-    const char *local_vpn_ip4;
-    const char *local_vpn_ip6;
+	/* Local VPN IPs announced to the peer via IV_IPV4 / IV_IPV6
+	 * (either may be NULL: nothing is announced then)
+	 */
+	const char *local_vpn_ip4;
+	const char *local_vpn_ip6;
 
-    /* Static fallback for the peer's VPN IP (the optional second
-     * --ifconfig / --ifconfig-ipv6 argument, OpenVPN p2p style): used
-     * when the peer announces no IV_IPV4 / IV_IPV6, e.g. stock OpenVPN.
-     * NULL = none. */
-    const char *static_peer_vpn4;
-    const char *static_peer_vpn6;
+	/* Static fallback for the peer's VPN IP (the optional second
+	 * --ifconfig / --ifconfig-ipv6 argument, OpenVPN p2p style): used
+	 * when the peer announces no IV_IPV4 / IV_IPV6, e.g. stock OpenVPN.
+	 * NULL = none.
+	 */
+	const char *static_peer_vpn4;
+	const char *static_peer_vpn6;
 
-    /* Keepalive (seconds; 0 = disabled) */
-    int keepalive_interval;
-    int keepalive_timeout;
+	/* Keepalive (seconds; 0 = disabled) */
+	int keepalive_interval;
+	int keepalive_timeout;
 
-    /* Periodic data-channel key renegotiation (seconds; 0 = disabled) */
-    int reneg_sec;
+	/* Periodic data-channel key renegotiation (seconds; 0 = disabled) */
+	int reneg_sec;
 
-    /* Pull mode (--pull), for connecting to an OpenVPN server in
-     * --mode server: after key_method_2 send PUSH_REQUEST and apply the
-     * server's PUSH_REPLY (ifconfig, peer-id, cipher, route-gateway,
-     * keepalive) before installing keys.  Initiated sessions only. */
-    bool pull;
+	/* Pull mode (--pull), for connecting to an OpenVPN server in
+	 * --mode server: after key_method_2 send PUSH_REQUEST and apply the
+	 * server's PUSH_REPLY (ifconfig, peer-id, cipher, route-gateway,
+	 * keepalive) before installing keys.  Initiated sessions only.
+	 */
+	bool pull;
 };
 
 /* ------------------------------------------------------------------ */
@@ -104,99 +112,104 @@ struct session_cfg {
 /* ------------------------------------------------------------------ */
 
 typedef enum {
-    SESS_INIT = 0,
-    SESS_RESET_SENT,    /* initiator: sent HARD_RESET, awaiting reply     */
-    SESS_RESET_RCVD,    /* responder: received HARD_RESET, sent our reset */
-    SESS_TLS_HANDSHAKE, /* TLS handshake in progress                      */
-    SESS_KEY_EXCHANGE,  /* TLS up; exchanging key_method_2 material       */
-    SESS_PULL,          /* pull mode: waiting for the server's PUSH_REPLY */
-    SESS_ACTIVE,        /* data-channel keys installed in DCO             */
-    SESS_ERROR,
+	SESS_INIT = 0,
+	SESS_RESET_SENT, /* initiator: sent HARD_RESET, awaiting reply     */
+	SESS_RESET_RCVD, /* responder: received HARD_RESET, sent our reset */
+	SESS_TLS_HANDSHAKE, /* TLS handshake in progress                      */
+	SESS_KEY_EXCHANGE, /* TLS up; exchanging key_method_2 material       */
+	SESS_PULL, /* pull mode: waiting for the server's PUSH_REPLY */
+	SESS_ACTIVE, /* data-channel keys installed in DCO             */
+	SESS_ERROR,
 } sess_state_t;
 
 struct session {
-    sess_state_t state;
-    struct session_cfg cfg;
+	sess_state_t state;
+	struct session_cfg cfg;
 
-    /* Our session ID and the peer's */
-    uint8_t session_id[SESSION_ID_SIZE];
-    uint8_t peer_session_id[SESSION_ID_SIZE];
-    bool    peer_session_id_known;
+	/* Our session ID and the peer's */
+	uint8_t session_id[SESSION_ID_SIZE];
+	uint8_t peer_session_id[SESSION_ID_SIZE];
+	bool peer_session_id_known;
 
-    /* OpenSSL context */
-    SSL_CTX *ssl_ctx;
-    SSL     *ssl;
-    BIO     *bio_in;  /* we write peer data here; SSL reads from here  */
-    BIO     *bio_out; /* SSL writes here; we read and send over network */
+	/* OpenSSL context */
+	SSL_CTX *ssl_ctx;
+	SSL *ssl;
+	BIO *bio_in; /* we write peer data here; SSL reads from here  */
+	BIO *bio_out; /* SSL writes here; we read and send over network */
 
-    /* Reliability layer (one per direction) */
-    struct reliable rel_send;
-    struct reliable rel_recv;
+	/* Reliability layer (one per direction) */
+	struct reliable rel_send;
+	struct reliable rel_recv;
 
-    /* tls-crypt send-side packet ID */
-    uint64_t wrap_pid;
+	/* tls-crypt send-side packet ID */
+	uint64_t wrap_pid;
 
-    /* key_method_2 random material */
-    uint8_t pre_master[48];  /* generated by initiator, zeroed on responder */
-    uint8_t client_r1[32];
-    uint8_t client_r2[32];
-    uint8_t server_r1[32];
-    uint8_t server_r2[32];
+	/* key_method_2 random material */
+	uint8_t pre_master[48]; /* generated by initiator, zeroed on responder */
+	uint8_t client_r1[32];
+	uint8_t client_r2[32];
+	uint8_t server_r1[32];
+	uint8_t server_r2[32];
 
-    /* Current key-exchange key_id (0-7) */
-    uint8_t key_id;
+	/* Current key-exchange key_id (0-7) */
+	uint8_t key_id;
 
-    /* Soft-reset renegotiation in progress: the control channel runs a
-     * fresh handshake while the data plane stays on the old key */
-    bool rekeying;
+	/* Soft-reset renegotiation in progress: the control channel runs a
+	 * fresh handshake while the data plane stays on the old key
+	 */
+	bool rekeying;
 
-    /* When the current data-channel keys were installed (reneg timer) */
-    time_t keys_installed_at;
+	/* When the current data-channel keys were installed (reneg timer) */
+	time_t keys_installed_at;
 
-    /* Pull mode: when the last PUSH_REQUEST went out (resend timer) */
-    time_t last_push_req;
+	/* Pull mode: when the last PUSH_REQUEST went out (resend timer) */
+	time_t last_push_req;
 
-    /* Pull mode: the local VPN address(es) installed on the tun from
-     * the server's PUSH_REPLY — one per family (ifconfig /
-     * ifconfig-ipv6).  Removed again at teardown (a reconnect may be
-     * assigned different ones).  The string also serves as the route
-     * source hint (see peer_route). */
-    char pushed_addr4[INET_ADDRSTRLEN];
-    int  pushed_prefix4;
-    bool addr4_pushed;
-    char pushed_addr6[INET6_ADDRSTRLEN];
-    int  pushed_prefix6;
-    bool addr6_pushed;
+	/* Pull mode: the local VPN address(es) installed on the tun from
+	 * the server's PUSH_REPLY — one per family (ifconfig /
+	 * ifconfig-ipv6).  Removed again at teardown (a reconnect may be
+	 * assigned different ones).  The string also serves as the route
+	 * source hint (see peer_route).
+	 */
+	char pushed_addr4[INET_ADDRSTRLEN];
+	int pushed_prefix4;
+	bool addr4_pushed;
+	char pushed_addr6[INET6_ADDRSTRLEN];
+	int pushed_prefix6;
+	bool addr6_pushed;
 
-    /* Peer registration state with DCO */
-    bool dco_peer_registered;
+	/* Peer registration state with DCO */
+	bool dco_peer_registered;
 
-    /* Learned from the peer's IV_ID: the id we must stamp on outgoing
-     * data packets (kernel tx_id) */
-    uint32_t peer_tx_id;
-    bool     peer_tx_id_set;
+	/* Learned from the peer's IV_ID: the id we must stamp on outgoing
+	 * data packets (kernel tx_id)
+	 */
+	uint32_t peer_tx_id;
+	bool peer_tx_id_set;
 
-    /* The id the peer stamps on data packets it sends us, when it is
-     * NOT our locally-chosen dco_peer_id (kernel rx_id): a pulled
-     * server stamps the peer-id it pushed; a stock p2p peer stamps the
-     * fixed 'vpn' id.  Sharing an rx_id across sessions is fine as
-     * long as each uses its own socket. */
-    uint32_t peer_rx_id;
-    bool     peer_rx_id_set;
+	/* The id the peer stamps on data packets it sends us, when it is
+	 * NOT our locally-chosen dco_peer_id (kernel rx_id): a pulled
+	 * server stamps the peer-id it pushed; a stock p2p peer stamps the
+	 * fixed 'vpn' id.  Sharing an rx_id across sessions is fine as
+	 * long as each uses its own socket.
+	 */
+	uint32_t peer_rx_id;
+	bool peer_rx_id_set;
 
-    /* Learned from the peer's IV_IPV4 / IV_IPV6 */
-    struct in_addr  peer_vpn4;
-    bool            peer_vpn4_set;
-    struct in6_addr peer_vpn6;
-    bool            peer_vpn6_set;
-    char            peer_vpn4_str[INET_ADDRSTRLEN];
-    char            peer_vpn6_str[INET6_ADDRSTRLEN];
-    bool            route4_installed;
-    bool            route6_installed;
+	/* Learned from the peer's IV_IPV4 / IV_IPV6 */
+	struct in_addr peer_vpn4;
+	bool peer_vpn4_set;
+	struct in6_addr peer_vpn6;
+	bool peer_vpn6_set;
+	char peer_vpn4_str[INET_ADDRSTRLEN];
+	char peer_vpn6_str[INET6_ADDRSTRLEN];
+	bool route4_installed;
+	bool route6_installed;
 
-    /* Start of the current negotiation (session creation or rekey),
-     * for handshake-age timeouts */
-    time_t created_at;
+	/* Start of the current negotiation (session creation or rekey),
+	 * for handshake-age timeouts
+	 */
+	time_t created_at;
 };
 
 /* ------------------------------------------------------------------ */
@@ -247,9 +260,8 @@ int session_rekey_start(struct session *sess);
  *
  * Returns 0 on success, -1 on error.
  */
-int session_recv_packet(struct session *sess,
-                         const uint8_t *buf, size_t len,
-                         const struct sockaddr *src, socklen_t srclen);
+int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
+			const struct sockaddr *src, socklen_t srclen);
 
 /*
  * session_tick - drive retransmission timers and flush pending TLS output.
@@ -262,7 +274,7 @@ void session_tick(struct session *sess);
  */
 static inline bool session_is_active(const struct session *sess)
 {
-    return sess->state == SESS_ACTIVE;
+	return sess->state == SESS_ACTIVE;
 }
 
 /*
@@ -270,10 +282,9 @@ static inline bool session_is_active(const struct session *sess)
  * ACTIVE within @max_secs of its creation.
  */
 static inline bool session_handshake_stalled(const struct session *sess,
-                                              time_t now, int max_secs)
+					     time_t now, int max_secs)
 {
-    return sess->state != SESS_ACTIVE &&
-           now - sess->created_at >= max_secs;
+	return sess->state != SESS_ACTIVE && now - sess->created_at >= max_secs;
 }
 
 #endif /* UOVPN_SESSION_H */

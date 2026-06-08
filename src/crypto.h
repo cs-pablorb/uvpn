@@ -13,8 +13,8 @@
 /*
  * Key sizes for AES-256-GCM + 8-byte nonce tail (DCO requirement)
  */
-#define CIPHER_KEY_LEN  32
-#define NONCE_TAIL_LEN   8
+#define CIPHER_KEY_LEN 32
+#define NONCE_TAIL_LEN 8
 
 /*
  * Total key material: OpenVPN's "struct key2" — two keys (one per
@@ -37,11 +37,9 @@
  *
  * Returns 0 on success, -1 on error.
  */
-int openvpn_prf(const uint8_t *secret, size_t secret_len,
-                const char *label,
-                const uint8_t *seed1, size_t seed1_len,
-                const uint8_t *seed2, size_t seed2_len,
-                uint8_t *out, size_t out_len);
+int openvpn_prf(const uint8_t *secret, size_t secret_len, const char *label,
+		const uint8_t *seed1, size_t seed1_len, const uint8_t *seed2,
+		size_t seed2_len, uint8_t *out, size_t out_len);
 
 /*
  * key_expand - derive bidirectional data-channel key material.
@@ -62,11 +60,10 @@ int openvpn_prf(const uint8_t *secret, size_t secret_len,
  *
  * Returns 0 on success, -1 on error.
  */
-int key_expand(const uint8_t *pre_master,
-               const uint8_t *client_r1, const uint8_t *server_r1,
-               const uint8_t *client_r2, const uint8_t *server_r2,
-               const uint8_t *client_sid, const uint8_t *server_sid,
-               uint8_t *key_mat);
+int key_expand(const uint8_t *pre_master, const uint8_t *client_r1,
+	       const uint8_t *server_r1, const uint8_t *client_r2,
+	       const uint8_t *server_r2, const uint8_t *client_sid,
+	       const uint8_t *server_sid, uint8_t *key_mat);
 
 /*
  * key_material_split - extract per-direction keys from the raw key material.
@@ -87,8 +84,8 @@ int key_expand(const uint8_t *pre_master,
  * @dec_key:       output: CIPHER_KEY_LEN bytes — our decryption key
  * @dec_nonce:     output: NONCE_TAIL_LEN  bytes — our decryption nonce tail
  */
-void key_material_split(const uint8_t *key_mat, int is_server,
-                         uint8_t *enc_key,   uint8_t *enc_nonce,
-                         uint8_t *dec_key,   uint8_t *dec_nonce);
+void key_material_split(const uint8_t *key_mat, int is_server, uint8_t *enc_key,
+			uint8_t *enc_nonce, uint8_t *dec_key,
+			uint8_t *dec_nonce);
 
 #endif /* UOVPN_CRYPTO_H */

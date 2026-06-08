@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define MAX_REMOTES 16
-#define MAX_FPS     16
+#define MAX_FPS 16
 
 /*
  * Parsed configuration.
@@ -21,24 +21,24 @@
  * the config-file buffer, which stays alive for the process lifetime.
  */
 struct args {
-    const char *remotes[MAX_REMOTES];   /* "<host>[:<port>]" */
-    int         remote_count;
-    int         port;
-    const char *dev;
-    const char *tls_crypt_file, *tls_crypt_inline;
-    const char *cert_file,      *cert_inline;
-    const char *key_file,       *key_inline;
-    const char *ca_file,        *ca_inline;
-    uint8_t     fps[MAX_FPS][32];
-    int         fp_count;
-    const char *local_vpn4;
-    const char *peer_vpn4;      /* optional 2nd ifconfig arg (p2p peer) */
-    const char *local_vpn6;
-    const char *peer_vpn6;      /* optional 2nd ifconfig-ipv6 arg (p2p peer) */
-    int         keepalive_interval;
-    int         keepalive_timeout;
-    int         reneg_sec;
-    int         pull;           /* request/apply server-pushed options */
+	const char *remotes[MAX_REMOTES]; /* "<host>[:<port>]" */
+	int remote_count;
+	int port;
+	const char *dev;
+	const char *tls_crypt_file, *tls_crypt_inline;
+	const char *cert_file, *cert_inline;
+	const char *key_file, *key_inline;
+	const char *ca_file, *ca_inline;
+	uint8_t fps[MAX_FPS][32];
+	int fp_count;
+	const char *local_vpn4;
+	const char *peer_vpn4; /* optional 2nd ifconfig arg (p2p peer) */
+	const char *local_vpn6;
+	const char *peer_vpn6; /* optional 2nd ifconfig-ipv6 arg (p2p peer) */
+	int keepalive_interval;
+	int keepalive_timeout;
+	int reneg_sec;
+	int pull; /* request/apply server-pushed options */
 };
 
 /*

@@ -26,10 +26,10 @@
  * use the correct key without needing to know the direction at call time.
  */
 struct tls_wrap_key {
-    uint8_t ka_enc[32]; /* HMAC key for outgoing (wrapping)   */
-    uint8_t ke_enc[32]; /* cipher key for outgoing            */
-    uint8_t ka_dec[32]; /* HMAC key for incoming (unwrapping) */
-    uint8_t ke_dec[32]; /* cipher key for incoming            */
+	uint8_t ka_enc[32]; /* HMAC key for outgoing (wrapping)   */
+	uint8_t ke_enc[32]; /* cipher key for outgoing            */
+	uint8_t ka_dec[32]; /* HMAC key for incoming (unwrapping) */
+	uint8_t ke_dec[32]; /* cipher key for incoming            */
 };
 
 /*
@@ -42,7 +42,7 @@ struct tls_wrap_key {
  * Returns 0 on success, -1 on error.
  */
 int tls_wrap_key_load(const char *path, bool is_server,
-                       struct tls_wrap_key *key);
+		      struct tls_wrap_key *key);
 
 /*
  * tls_wrap_key_load_both - load the static key in both directional variants.
@@ -53,9 +53,8 @@ int tls_wrap_key_load(const char *path, bool is_server,
  *
  * Returns 0 on success, -1 on error.
  */
-int tls_wrap_key_load_both(const char *path,
-                            struct tls_wrap_key *initiator_key,
-                            struct tls_wrap_key *responder_key);
+int tls_wrap_key_load_both(const char *path, struct tls_wrap_key *initiator_key,
+			   struct tls_wrap_key *responder_key);
 
 /*
  * tls_wrap_key_load_both_mem - like tls_wrap_key_load_both, but parses
@@ -63,8 +62,8 @@ int tls_wrap_key_load_both(const char *path,
  * inline <tls-crypt> config block).
  */
 int tls_wrap_key_load_both_mem(const char *data,
-                                struct tls_wrap_key *initiator_key,
-                                struct tls_wrap_key *responder_key);
+			       struct tls_wrap_key *initiator_key,
+			       struct tls_wrap_key *responder_key);
 
 /*
  * tls_crypt_wrap - encrypt and authenticate a control packet.
@@ -81,8 +80,8 @@ int tls_wrap_key_load_both_mem(const char *data,
  * Returns number of bytes written to @out, or -1 on error.
  */
 int tls_crypt_wrap(struct tls_wrap_key *key, uint64_t *pid,
-                   const uint8_t *plain, size_t plain_len,
-                   uint8_t *out, size_t out_max);
+		   const uint8_t *plain, size_t plain_len, uint8_t *out,
+		   size_t out_max);
 
 /*
  * tls_crypt_unwrap - verify and decrypt an incoming tls-crypt packet.
@@ -94,8 +93,7 @@ int tls_crypt_wrap(struct tls_wrap_key *key, uint64_t *pid,
  *
  * Returns 0 on success, -1 on authentication or decryption failure.
  */
-int tls_crypt_unwrap(struct tls_wrap_key *key,
-                     const uint8_t *pkt, size_t pkt_len,
-                     uint8_t *plain_out, size_t *plain_len);
+int tls_crypt_unwrap(struct tls_wrap_key *key, const uint8_t *pkt,
+		     size_t pkt_len, uint8_t *plain_out, size_t *plain_len);
 
 #endif /* UOVPN_TLS_WRAP_H */
