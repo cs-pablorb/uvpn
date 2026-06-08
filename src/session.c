@@ -468,19 +468,26 @@ static int km2_read(struct session *sess)
  * Failures are tolerated (duplicate add, already-gone delete): they are
  * logged but never fail the session.
  *
- * When the session has a server-pushed address, pin it as the route's
- * source: the device may carry one address per pulled server, and
- * without the hint the kernel would pick the first one — possibly
- * another server's — which that server then drops as a bad source.
+ * When the session has a server-pushed address (pull mode), pin the
+ * same-family one as the route's source: the device may carry one
+ * address per pulled server, and without the hint the kernel would
+ * pick the first one — possibly another server's — which that server
+ * then drops as a bad source.  `ip` auto-detects the family from the
+ * address, so the one command serves both v4 (prefix 32) and v6 (128).
  */
 static void peer_route(struct session *sess, bool add,
                         const char *ip, int prefix)
 {
     char cmd[192];
-    char src[64] = "";
+    char src[80] = "";
 
-    if (add && sess->addr_pushed)
-        snprintf(src, sizeof(src), " src %s", sess->pushed_addr);
+    if (add) {
+        const char *psrc = (prefix == 128) ?
+            (sess->addr6_pushed ? sess->pushed_addr6 : NULL) :
+            (sess->addr4_pushed ? sess->pushed_addr4 : NULL);
+        if (psrc)
+            snprintf(src, sizeof(src), " src %s", psrc);
+    }
 
     snprintf(cmd, sizeof(cmd), "ip route %s %s/%d dev %s%s",
              add ? "add" : "del", ip, prefix, sess->cfg.ifname, src);
@@ -524,6 +531,13 @@ static int install_keys(struct session *sess)
         inet_ntop(AF_INET, &sess->peer_vpn4,
                   sess->peer_vpn4_str, sizeof(sess->peer_vpn4_str));
         sess->peer_vpn4_set = true;
+    }
+    if (!sess->peer_vpn6_set && sess->cfg.static_peer_vpn6 &&
+        inet_pton(AF_INET6, sess->cfg.static_peer_vpn6,
+                  &sess->peer_vpn6) == 1) {
+        inet_ntop(AF_INET6, &sess->peer_vpn6,
+                  sess->peer_vpn6_str, sizeof(sess->peer_vpn6_str));
+        sess->peer_vpn6_set = true;
     }
 
     /*
@@ -671,25 +685,54 @@ static int netmask_to_prefix(const char *mask)
     return m == 0 ? p : -1;
 }
 
+/* Install a pulled local VPN address on the tun device and record it
+ * so it is removed at teardown.  @v6 selects the family slot (a server
+ * may push both an IPv4 and an IPv6 address).  `ip` auto-detects the
+ * family from @addr. */
+static void pull_set_addr(struct session *sess, bool v6,
+                          const char *addr, int prefix)
+{
+    char cmd[160];
+
+    if (v6) {
+        snprintf(sess->pushed_addr6, sizeof(sess->pushed_addr6), "%s", addr);
+        sess->pushed_prefix6 = prefix;
+        sess->addr6_pushed = true;
+    } else {
+        snprintf(sess->pushed_addr4, sizeof(sess->pushed_addr4), "%s", addr);
+        sess->pushed_prefix4 = prefix;
+        sess->addr4_pushed = true;
+    }
+
+    snprintf(cmd, sizeof(cmd), "ip addr add %s/%d dev %s",
+             addr, prefix, sess->cfg.ifname);
+    if (system(cmd) != 0)
+        fprintf(stderr, "session: warning: '%s' failed\n", cmd);
+}
+
 /*
  * Apply the option list of a PUSH_REPLY (the part after "PUSH_REPLY,",
  * comma-separated).  Only what uovpn needs is understood — everything
  * else is ignored:
  *
- *   ifconfig IP NETMASK   our assigned VPN address (topology subnet)
- *   peer-id N             the DATA_V2 peer-id, stamped in both
- *                         directions (RX lookup id and TX id)
- *   cipher NAME           must be AES-256-GCM (all DCO offers here)
- *   route-gateway IP      the server's VPN IP: kernel inner route +
- *                         host route target
- *   ping N / ping-restart N  server keepalive; overrides ours
+ *   ifconfig IP NETMASK            our assigned VPN IPv4 (subnet topology)
+ *   ifconfig-ipv6 ADDR/PLEN [PEER] our assigned VPN IPv6 (+ server's)
+ *   peer-id N                      the DATA_V2 peer-id, stamped in both
+ *                                  directions (RX lookup id and TX id)
+ *   cipher NAME                    must be AES-256-GCM (all DCO offers here)
+ *   route-gateway IP               the server's VPN IPv4: kernel inner
+ *                                  route + host route target
+ *   route-ipv6-gateway IP          the server's VPN IPv6 (same purpose)
+ *   ping N / ping-restart N        server keepalive; overrides ours
  *
- * ifconfig and peer-id are required: without them there is no data
- * plane.  Returns 0 on success, -1 on a fatal problem.
+ * peer-id and at least one ifconfig (v4 or v6) are required: without
+ * them there is no data plane.  Returns 0 on success, -1 on a fatal
+ * problem.
  */
 static int apply_push_reply(struct session *sess, char *opts)
 {
-    char ip[64] = "", mask[64] = "";
+    char ip[64] = "", mask[64] = "";          /* IPv4 ifconfig */
+    char ip6[80] = ""; int prefix6 = -1;       /* IPv6 ifconfig-ipv6 */
     bool got_peer_id = false;
     char *save = NULL;
 
@@ -698,6 +741,24 @@ static int apply_push_reply(struct session *sess, char *opts)
         if (!strncmp(o, "ifconfig ", 9)) {
             if (sscanf(o + 9, "%63s %63s", ip, mask) != 2)
                 return -1;
+        } else if (!strncmp(o, "ifconfig-ipv6 ", 14)) {
+            /* "ifconfig-ipv6 <local>/<plen> [<remote>]" */
+            char local[80] = "", remote[80] = "";
+            if (sscanf(o + 14, "%79s %79s", local, remote) < 1)
+                return -1;
+            char *slash = strchr(local, '/');
+            if (slash) {
+                *slash = '\0';
+                prefix6 = atoi(slash + 1);
+            }
+            snprintf(ip6, sizeof(ip6), "%s", local);
+            /* the remote (if any) is the server's VPN IPv6 (gateway) */
+            if (remote[0] && inet_pton(AF_INET6, remote,
+                                       &sess->peer_vpn6) == 1) {
+                inet_ntop(AF_INET6, &sess->peer_vpn6, sess->peer_vpn6_str,
+                          sizeof(sess->peer_vpn6_str));
+                sess->peer_vpn6_set = true;
+            }
         } else if (!strncmp(o, "peer-id ", 8)) {
             char *end;
             unsigned long id = strtoul(o + 8, &end, 10);
@@ -725,6 +786,12 @@ static int apply_push_reply(struct session *sess, char *opts)
                           sizeof(sess->peer_vpn4_str));
                 sess->peer_vpn4_set = true;
             }
+        } else if (!strncmp(o, "route-ipv6-gateway ", 19)) {
+            if (inet_pton(AF_INET6, o + 19, &sess->peer_vpn6) == 1) {
+                inet_ntop(AF_INET6, &sess->peer_vpn6, sess->peer_vpn6_str,
+                          sizeof(sess->peer_vpn6_str));
+                sess->peer_vpn6_set = true;
+            }
         } else if (!strncmp(o, "ping-restart ", 13)) {
             sess->cfg.keepalive_timeout = atoi(o + 13);
         } else if (!strncmp(o, "ping ", 5)) {
@@ -733,35 +800,49 @@ static int apply_push_reply(struct session *sess, char *opts)
         /* anything else: ignored */
     }
 
-    if (!ip[0] || !got_peer_id) {
+    if (!got_peer_id || (!ip[0] && !ip6[0])) {
         fprintf(stderr, "session: pull: PUSH_REPLY lacks %s\n",
-                !ip[0] ? "ifconfig" : "peer-id");
+                !got_peer_id ? "peer-id" : "ifconfig");
         return -1;
     }
 
-    int prefix = netmask_to_prefix(mask);
-    struct in_addr addr;
-    if (prefix < 0 || inet_pton(AF_INET, ip, &addr) != 1) {
-        fprintf(stderr, "session: pull: unsupported ifconfig '%s %s' "
-                        "(only topology subnet is supported)\n", ip, mask);
-        return -1;
+    if (ip[0]) {
+        int prefix = netmask_to_prefix(mask);
+        struct in_addr addr;
+        if (prefix < 0 || inet_pton(AF_INET, ip, &addr) != 1) {
+            fprintf(stderr, "session: pull: unsupported ifconfig '%s %s' "
+                            "(only topology subnet is supported)\n", ip, mask);
+            return -1;
+        }
+        char canon[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &addr, canon, sizeof(canon));
+        pull_set_addr(sess, false, canon, prefix);
     }
-    /* canonical spelling, also bounds the string to INET_ADDRSTRLEN */
-    inet_ntop(AF_INET, &addr, sess->pushed_addr, sizeof(sess->pushed_addr));
-    sess->pushed_prefix = prefix;
-    sess->addr_pushed = true;
+    if (ip6[0]) {
+        struct in6_addr addr6;
+        if (prefix6 < 0 || prefix6 > 128 ||
+            inet_pton(AF_INET6, ip6, &addr6) != 1) {
+            fprintf(stderr, "session: pull: unsupported ifconfig-ipv6 "
+                            "'%s/%d'\n", ip6, prefix6);
+            return -1;
+        }
+        char canon6[INET6_ADDRSTRLEN];
+        inet_ntop(AF_INET6, &addr6, canon6, sizeof(canon6));
+        pull_set_addr(sess, true, canon6, prefix6);
+    }
 
-    char cmd[160];
-    snprintf(cmd, sizeof(cmd), "ip addr add %s/%d dev %s",
-             sess->pushed_addr, prefix, sess->cfg.ifname);
-    if (system(cmd) != 0)
-        fprintf(stderr, "session: warning: '%s' failed\n", cmd);
-
-    fprintf(stderr, "session: pull: ifconfig %s/%d peer-id %u gateway %s"
-                    " (%s)\n",
-            sess->pushed_addr, prefix, sess->peer_rx_id,
-            sess->peer_vpn4_set ? sess->peer_vpn4_str : "none",
-            sess->cfg.ifname);
+    if (sess->addr4_pushed)
+        fprintf(stderr, "session: pull: ifconfig %s/%d peer-id %u "
+                        "gateway %s (%s)\n",
+                sess->pushed_addr4, sess->pushed_prefix4, sess->peer_rx_id,
+                sess->peer_vpn4_set ? sess->peer_vpn4_str : "none",
+                sess->cfg.ifname);
+    if (sess->addr6_pushed)
+        fprintf(stderr, "session: pull: ifconfig-ipv6 %s/%d peer-id %u "
+                        "gateway %s (%s)\n",
+                sess->pushed_addr6, sess->pushed_prefix6, sess->peer_rx_id,
+                sess->peer_vpn6_set ? sess->peer_vpn6_str : "none",
+                sess->cfg.ifname);
     return 0;
 }
 
@@ -799,15 +880,23 @@ void session_teardown(struct session *sess, bool from_kernel)
         sess->route6_installed = false;
     }
 
-    /* Remove the address installed from a PUSH_REPLY: a reconnect may
-     * be assigned a different one */
-    if (sess->addr_pushed) {
+    /* Remove the address(es) installed from a PUSH_REPLY: a reconnect
+     * may be assigned different ones */
+    if (sess->addr4_pushed) {
         char cmd[160];
         snprintf(cmd, sizeof(cmd), "ip addr del %s/%d dev %s",
-                 sess->pushed_addr, sess->pushed_prefix, sess->cfg.ifname);
+                 sess->pushed_addr4, sess->pushed_prefix4, sess->cfg.ifname);
         if (system(cmd) != 0)
             fprintf(stderr, "session: warning: '%s' failed\n", cmd);
-        sess->addr_pushed = false;
+        sess->addr4_pushed = false;
+    }
+    if (sess->addr6_pushed) {
+        char cmd[160];
+        snprintf(cmd, sizeof(cmd), "ip addr del %s/%d dev %s",
+                 sess->pushed_addr6, sess->pushed_prefix6, sess->cfg.ifname);
+        if (system(cmd) != 0)
+            fprintf(stderr, "session: warning: '%s' failed\n", cmd);
+        sess->addr6_pushed = false;
     }
 
     if (sess->dco_peer_registered) {

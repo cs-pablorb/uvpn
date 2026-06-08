@@ -28,7 +28,11 @@
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
 #
+# Set UOVPN_SERVER_IPV6=1 to also enable --server-ipv6 on the server and
+# verify uovpn pulls and uses the assigned IPv6 address.
+#
 # Usage:  bash test/run-server-interop-test.sh
+#         UOVPN_SERVER_IPV6=1 bash test/run-server-interop-test.sh
 
 set -euo pipefail
 
@@ -78,6 +82,13 @@ VPN_NET=10.96.0.0
 VPN_MASK=255.255.255.0
 SRV_VPN=10.96.0.1               # --server always takes the first address
 CLI_VPN=10.96.0.2               # first (only) pool client
+
+# Set UOVPN_SERVER_IPV6=1 to also run --server-ipv6 and verify the pulled
+# IPv6 address / data plane (the server's first v6 pool addr is ::1000).
+SERVER_IPV6="${UOVPN_SERVER_IPV6:-0}"
+VPN6_NET=2001:db8:96::/64
+SRV_VPN6=2001:db8:96::1
+CLI_VPN6=2001:db8:96::1000
 
 SRV_RENEG=15                    # server drives the soft resets
 
@@ -184,11 +195,14 @@ setup_namespaces() {
 # ------------------------------------------------------------------ #
 
 start_server() {
-    echo "[srv-interop] Starting openvpn --server (reneg-sec $SRV_RENEG)..."
+    local v6=()
+    [ "$SERVER_IPV6" = 1 ] && v6=(--server-ipv6 "$VPN6_NET")
+    echo "[srv-interop] Starting openvpn --server (reneg-sec $SRV_RENEG${SERVER_IPV6:+, server-ipv6=$SERVER_IPV6})..."
     ip netns exec "$SRV_NS" "$OPENVPN_BIN" \
         --dev tun0 --dev-type tun \
         --proto udp --lport "$VPN_PORT" \
         --server "$VPN_NET" "$VPN_MASK" \
+        "${v6[@]}" \
         --topology subnet \
         --dh none \
         --cert "$CERTS_DIR/nodeB.crt" \
@@ -271,7 +285,16 @@ push_checks() {
         echo "[srv-interop] ERROR: server never reported the connection"
         return 1
     fi
-    echo "[srv-interop] Push exchange OK (ifconfig $CLI_VPN/24, peer-id 0, gateway $SRV_VPN)."
+    if [ "$SERVER_IPV6" = 1 ]; then
+        if ! grep -q "pull: ifconfig-ipv6 $CLI_VPN6/64 peer-id 0 gateway $SRV_VPN6" "$CLI_LOG"; then
+            echo "[srv-interop] ERROR: uovpn did not apply the pushed IPv6 ifconfig"
+            grep 'pull:' "$CLI_LOG" || echo "  (no pull lines at all)"
+            return 1
+        fi
+        echo "[srv-interop] Push exchange OK (ifconfig $CLI_VPN/24 + ifconfig-ipv6 $CLI_VPN6/64)."
+    else
+        echo "[srv-interop] Push exchange OK (ifconfig $CLI_VPN/24, peer-id 0, gateway $SRV_VPN)."
+    fi
 }
 
 data_plane_check() {
@@ -281,6 +304,12 @@ data_plane_check() {
     ip netns exec "$CLI_NS" ping -c3 -W3 -i0.3 "$SRV_VPN" >/dev/null
     echo "[srv-interop] ping server -> uovpn ($CLI_VPN)"
     ip netns exec "$SRV_NS" ping -c3 -W3 -i0.3 "$CLI_VPN" >/dev/null
+    if [ "$SERVER_IPV6" = 1 ]; then
+        echo "[srv-interop] ping uovpn -> server IPv6 ($SRV_VPN6)"
+        ip netns exec "$CLI_NS" ping -6 -c3 -W3 -i0.3 "$SRV_VPN6" >/dev/null
+        echo "[srv-interop] ping server -> uovpn IPv6 ($CLI_VPN6)"
+        ip netns exec "$SRV_NS" ping -6 -c3 -W3 -i0.3 "$CLI_VPN6" >/dev/null
+    fi
     echo "[srv-interop] Data plane OK in both directions."
 }
 

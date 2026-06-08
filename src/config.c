@@ -52,7 +52,9 @@ void usage(const char *prog)
         "  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n"
         "                              optional peer VPN IPv4 for peers\n"
         "                              that announce none (OpenVPN p2p)\n"
-        "  ifconfig-ipv6 VPN_IPV6      local VPN IPv6 (announced in-band)\n"
+        "  ifconfig-ipv6 VPN_IPV6 [PEER]  local VPN IPv6 (announced\n"
+        "                              in-band); optional peer VPN IPv6\n"
+        "                              for peers that announce none\n"
         "  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n"
         "  reneg-sec N                 renegotiate data keys every N\n"
         "                              seconds (default 3600, 0 = off)\n"
@@ -200,6 +202,14 @@ static int apply_option(struct args *a, const char *opt,
     } else if (!strcmp(opt, "ifconfig-ipv6")) {
         NEED(1);
         a->local_vpn6 = rest[0];
+        /* Optional second address: the peer's VPN IPv6 (OpenVPN p2p
+         * "--ifconfig-ipv6 local remote").  Static fallback for peers
+         * that announce no IV_IPV6. */
+        struct in6_addr dummy6;
+        if (nrest >= 2 && inet_pton(AF_INET6, rest[1], &dummy6) == 1) {
+            a->peer_vpn6 = rest[1];
+            return 2;
+        }
         return 1;
     } else if (!strcmp(opt, "keepalive")) {
         NEED(2);

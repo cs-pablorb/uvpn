@@ -78,10 +78,12 @@ struct session_cfg {
     const char *local_vpn_ip4;
     const char *local_vpn_ip6;
 
-    /* Static fallback for the peer's VPN IPv4 (the optional second
-     * --ifconfig argument, OpenVPN p2p style): used when the peer
-     * announces no IV_IPV4, e.g. stock OpenVPN.  NULL = none. */
+    /* Static fallback for the peer's VPN IP (the optional second
+     * --ifconfig / --ifconfig-ipv6 argument, OpenVPN p2p style): used
+     * when the peer announces no IV_IPV4 / IV_IPV6, e.g. stock OpenVPN.
+     * NULL = none. */
     const char *static_peer_vpn4;
+    const char *static_peer_vpn6;
 
     /* Keepalive (seconds; 0 = disabled) */
     int keepalive_interval;
@@ -154,12 +156,17 @@ struct session {
     /* Pull mode: when the last PUSH_REQUEST went out (resend timer) */
     time_t last_push_req;
 
-    /* Pull mode: the address installed from the server's PUSH_REPLY
-     * (removed again at teardown — a reconnect may be assigned a
-     * different address) */
-    char pushed_addr[INET_ADDRSTRLEN];
-    int  pushed_prefix;
-    bool addr_pushed;
+    /* Pull mode: the local VPN address(es) installed on the tun from
+     * the server's PUSH_REPLY — one per family (ifconfig /
+     * ifconfig-ipv6).  Removed again at teardown (a reconnect may be
+     * assigned different ones).  The string also serves as the route
+     * source hint (see peer_route). */
+    char pushed_addr4[INET_ADDRSTRLEN];
+    int  pushed_prefix4;
+    bool addr4_pushed;
+    char pushed_addr6[INET6_ADDRSTRLEN];
+    int  pushed_prefix6;
+    bool addr6_pushed;
 
     /* Peer registration state with DCO */
     bool dco_peer_registered;
