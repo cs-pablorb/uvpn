@@ -60,10 +60,9 @@ BUILD_DIR="$SCRIPT_DIR/../build"
 UOVPN="$BUILD_DIR/uovpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
-# A 2.7+ openvpn: default to the sibling development tree's build,
-# fall back to the system binary.
-OPENVPN_BIN="${OPENVPN_BIN:-/home/ordex/exp/openvpn_dev/openvpn/src/openvpn/openvpn}"
-[ -x "$OPENVPN_BIN" ] || OPENVPN_BIN="$(command -v openvpn || true)"
+source "$SCRIPT_DIR/lib-openvpn.sh"
+# Interop must be validated against stock OpenVPN >= 2.7.0.
+OPENVPN_BIN="$(openvpn_pick "${OPENVPN_BIN:-}" || true)"
 
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
 if [ -d "$LIBDCO_BUILD" ]; then
@@ -138,8 +137,8 @@ check_prereqs() {
         echo "[srv-interop] ERROR: $UOVPN not found — run 'ninja -C build' first"
         ok=0
     fi
-    if [ -z "$OPENVPN_BIN" ] || [ ! -x "$OPENVPN_BIN" ]; then
-        echo "[srv-interop] ERROR: no openvpn binary (set OPENVPN_BIN)"
+    if [ -z "$OPENVPN_BIN" ]; then
+        echo "[srv-interop] ERROR: no stock OpenVPN >= 2.7.0 found (set OPENVPN_BIN)"
         ok=0
     fi
     for cmd in ip ping; do

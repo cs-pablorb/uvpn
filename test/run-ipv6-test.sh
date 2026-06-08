@@ -1,20 +1,21 @@
 #!/bin/bash
-# run-ipv6-test.sh — uovpn over IPv6 transport with dual-stack VPN IPs
+# run-ipv6-test.sh — uovpn IPv6-only (no IPv4 anywhere)
 #
-# Topology: two uovpn nodes on a veth pair using an IPv6 (ULA) transport
-# segment.  Node A initiates to node B via an IPv6 literal --remote.
-# Each node announces BOTH an IPv4 and an IPv6 VPN address in-band
-# (IV_IPV4 / IV_IPV6), so the peer installs /32 and /128 host routes and
-# the kernel DCO inner-IP maps for both families.
+# Topology: two uovpn nodes on a veth pair with an IPv6-only (ULA)
+# transport segment — there is NO IPv4 address on any interface.  Node A
+# initiates to node B via an IPv6 literal --remote.  Each node announces
+# only an IPv6 VPN address in-band (IV_IPV6, --ifconfig-ipv6), so the
+# peer installs a /128 host route and the kernel DCO inner-IP map for
+# IPv6.  This exercises IPv6 as a first-class, standalone transport and
+# data-plane family.
 #
-#   [uovpn-v6a] transport fd00:0:0:1::1  VPN 10.9.0.1 / fd00:0:0:9::1
-#   [uovpn-v6b] transport fd00:0:0:1::2  VPN 10.9.0.2 / fd00:0:0:9::2
+#   [uovpn-v6a] transport fd00:0:0:1::1  VPN fd00:0:0:9::1
+#   [uovpn-v6b] transport fd00:0:0:1::2  VPN fd00:0:0:9::2
 #
 # Checks performed:
-#   1. the tunnel comes up over the IPv6 transport ("[addr]:port" remote)
-#   2. both /128 (IPv6) and /32 (IPv4) host routes are learned in-band
+#   1. the tunnel comes up over the IPv6-only transport ("[addr]:port")
+#   2. the /128 IPv6 host routes are learned in-band, both nodes
 #   3. data plane works for the IPv6 VPN IPs, both directions
-#   4. data plane works for the IPv4 VPN IPs (over the IPv6 transport too)
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
 #
@@ -49,7 +50,6 @@ CONNECT_TIMEOUT=30
 
 A_XPORT=fd00:0:0:1::1
 B_XPORT=fd00:0:0:1::2
-A_VPN4=10.9.0.1;       B_VPN4=10.9.0.2
 A_VPN6=fd00:0:0:9::1;  B_VPN6=fd00:0:0:9::2
 
 A_LOG="/tmp/uovpn-ipv6-a-$$.log"
@@ -117,14 +117,14 @@ setup_namespaces() {
     echo "[ipv6] IPv6 transport link OK."
 }
 
-# start_node <ns> <vpn4> <vpn6> <remote-xport|-> <cert-node> <peer-fp-node> <log>
+# start_node <ns> <vpn6> <remote-xport|-> <cert-node> <peer-fp-node> <log>
 start_node() {
-    local ns=$1 v4=$2 v6=$3 raddr=$4 node=$5 fp=$6 log=$7
+    local ns=$1 v6=$2 raddr=$3 node=$4 fp=$5 log=$6
     local remote=()
     [ "$raddr" != "-" ] && remote=(--remote "[$raddr]:$VPN_PORT")
     ip netns exec "$ns" "$UOVPN" \
         --port "$VPN_PORT" --dev tun0 \
-        --ifconfig "$v4" --ifconfig-ipv6 "$v6" \
+        --ifconfig-ipv6 "$v6" \
         "${remote[@]}" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/node$node.crt" \
@@ -135,9 +135,9 @@ start_node() {
 }
 
 start_both() {
-    echo "[ipv6] Starting both nodes (A initiates to B over IPv6)..."
-    start_node "$A_NS" "$A_VPN4" "$A_VPN6" "$B_XPORT" A B "$A_LOG"; A_PID=$!
-    start_node "$B_NS" "$B_VPN4" "$B_VPN6" "-"       B A "$B_LOG"; B_PID=$!
+    echo "[ipv6] Starting both nodes (A initiates to B over IPv6-only)..."
+    start_node "$A_NS" "$A_VPN6" "$B_XPORT" A B "$A_LOG"; A_PID=$!
+    start_node "$B_NS" "$B_VPN6" "-"       B A "$B_LOG"; B_PID=$!
     echo "[ipv6] PIDs: A=$A_PID B=$B_PID"
 }
 
@@ -168,21 +168,21 @@ route_checks() {
         || { echo "[ipv6] ERROR: A missing /128 route to $B_VPN6"; return 1; }
     ip netns exec "$B_NS" ip -6 route show dev tun0 | grep -q "^$A_VPN6 " \
         || { echo "[ipv6] ERROR: B missing /128 route to $A_VPN6"; return 1; }
-    ip netns exec "$A_NS" ip route show dev tun0 | grep -q "^$B_VPN4 " \
-        || { echo "[ipv6] ERROR: A missing /32 route to $B_VPN4"; return 1; }
-    echo "[ipv6] /128 and /32 host routes present."
+    # Sanity: there must be no IPv4 anywhere in this IPv6-only setup
+    if ip netns exec "$A_NS" ip -4 addr show dev tun0 | grep -q "inet "; then
+        echo "[ipv6] ERROR: unexpected IPv4 address on tun0 (should be v6-only)"
+        return 1
+    fi
+    echo "[ipv6] /128 host routes present; no IPv4 on the tun (v6-only)."
 }
 
 data_plane() {
     echo
-    echo "[ipv6] --- Data plane over the IPv6 transport ---"
+    echo "[ipv6] --- Data plane over the IPv6-only transport ---"
     echo "[ipv6] IPv6 VPN: A->B ($B_VPN6) and B->A ($A_VPN6)"
     ip netns exec "$A_NS" ping -6 -c3 -W3 -i0.3 "$B_VPN6" >/dev/null
     ip netns exec "$B_NS" ping -6 -c3 -W3 -i0.3 "$A_VPN6" >/dev/null
-    echo "[ipv6] IPv4 VPN: A->B ($B_VPN4) and B->A ($A_VPN4)"
-    ip netns exec "$A_NS" ping -c3 -W3 -i0.3 "$B_VPN4" >/dev/null
-    ip netns exec "$B_NS" ping -c3 -W3 -i0.3 "$A_VPN4" >/dev/null
-    echo "[ipv6] Data plane OK for both families."
+    echo "[ipv6] Data plane OK over IPv6."
 }
 
 echo "=================================================="

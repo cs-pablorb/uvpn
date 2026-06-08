@@ -2,8 +2,9 @@
 # run-multi-server-test.sh — uovpn connected to TWO OpenVPN servers
 #
 # Topology: one uovpn client namespace with a dedicated veth link to
-# each of two independent stock OpenVPN --server instances (different
-# binaries on purpose: a 2.7+/git build and the system openvpn):
+# each of two independent stock OpenVPN --server instances (each a
+# stock OpenVPN >= 2.7.0; OPENVPN_BIN / OPENVPN_BIN2 may point them at
+# different builds):
 #
 #   [uovpn-ms1] openvpn --server 10.95.0.0/24   transport 192.168.95.1
 #   [uovpn-ms2] openvpn --server 10.94.0.0/24   transport 192.168.94.1
@@ -59,12 +60,12 @@ BUILD_DIR="$SCRIPT_DIR/../build"
 UOVPN="$BUILD_DIR/uovpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
-# Two different stock binaries when available: the development tree's
-# build for S1 and the system openvpn for S2.
-OPENVPN_BIN="${OPENVPN_BIN:-/home/ordex/exp/openvpn_dev/openvpn/src/openvpn/openvpn}"
-[ -x "$OPENVPN_BIN" ] || OPENVPN_BIN="$(command -v openvpn || true)"
-OPENVPN_BIN2="${OPENVPN_BIN2:-$(command -v openvpn || true)}"
-[ -x "$OPENVPN_BIN2" ] || OPENVPN_BIN2="$OPENVPN_BIN"
+source "$SCRIPT_DIR/lib-openvpn.sh"
+# Both servers must be stock OpenVPN >= 2.7.0.  S1 and S2 may be
+# different binaries (set OPENVPN_BIN / OPENVPN_BIN2); each defaults to
+# the first available >= 2.7.0 binary.
+OPENVPN_BIN="$(openvpn_pick "${OPENVPN_BIN:-}" || true)"
+OPENVPN_BIN2="$(openvpn_pick "${OPENVPN_BIN2:-}" || true)"
 
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
 if [ -d "$LIBDCO_BUILD" ]; then
@@ -139,8 +140,8 @@ check_prereqs() {
 
     [ -x "$UOVPN" ] \
         || { echo "[multi-srv] ERROR: $UOVPN not found — run 'ninja -C build' first"; ok=0; }
-    [ -n "$OPENVPN_BIN" ] && [ -x "$OPENVPN_BIN" ] \
-        || { echo "[multi-srv] ERROR: no openvpn binary (set OPENVPN_BIN)"; ok=0; }
+    [ -n "$OPENVPN_BIN" ] && [ -n "$OPENVPN_BIN2" ] \
+        || { echo "[multi-srv] ERROR: need stock OpenVPN >= 2.7.0 (set OPENVPN_BIN/OPENVPN_BIN2)"; ok=0; }
     for cmd in ip ping; do
         command -v "$cmd" >/dev/null 2>&1 \
             || { echo "[multi-srv] ERROR: '$cmd' not found"; ok=0; }

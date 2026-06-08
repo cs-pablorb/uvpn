@@ -65,6 +65,10 @@ BUILD_DIR="$SCRIPT_DIR/../build"
 UOVPN="$BUILD_DIR/uovpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
+source "$SCRIPT_DIR/lib-openvpn.sh"
+# Interop must be validated against stock OpenVPN >= 2.7.0.
+OPENVPN_BIN="$(openvpn_pick "${OPENVPN_BIN:-}" || true)"
+
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
 if [ -d "$LIBDCO_BUILD" ]; then
     export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -134,7 +138,11 @@ check_prereqs() {
         echo "[interop] ERROR: $UOVPN not found — run 'ninja -C build' first"
         ok=0
     fi
-    for cmd in openvpn ip ping; do
+    if [ -z "$OPENVPN_BIN" ]; then
+        echo "[interop] ERROR: no stock OpenVPN >= 2.7.0 found (set OPENVPN_BIN)"
+        ok=0
+    fi
+    for cmd in ip ping; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             echo "[interop] ERROR: '$cmd' not found"
             ok=0
@@ -145,7 +153,7 @@ check_prereqs() {
         ok=0
     fi
 
-    [ "$ok" -eq 1 ] && echo "[interop] Using $(openvpn --version | head -1)"
+    [ "$ok" -eq 1 ] && echo "[interop] Using $("$OPENVPN_BIN" --version | head -1)"
 }
 
 ensure_certs() {
@@ -202,7 +210,7 @@ setup_namespaces() {
 #    family than the ovpn-dco ABI 2.6 knows; force userspace tun
 start_server() {
     echo "[interop] Starting stock openvpn (p2p tls-server, reneg-sec $SRV_RENEG)..."
-    ip netns exec "$SRV_NS" openvpn \
+    ip netns exec "$SRV_NS" "$OPENVPN_BIN" \
         --dev tun0 --dev-type tun \
         --proto udp --lport "$VPN_PORT" \
         --tls-server --dh none \
