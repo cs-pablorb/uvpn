@@ -102,7 +102,9 @@ setup_namespaces() {
 write_stock_config() {
 	{
 		echo "# a perfectly ordinary OpenVPN client config"
-		echo "client"
+		# NB: no "client" here — this is a mesh peer, not a pull client,
+		# and uovpn now maps "client" to "pull" (see run-server-interop).
+		echo "tls-client"
 		echo "dev tun0"
 		echo "proto udp"
 		echo "remote $B_XPORT $VPN_PORT udp"   # trailing proto token

@@ -93,6 +93,7 @@ SRV_RENEG=15                    # server drives the soft resets
 
 SRV_LOG="/tmp/uovpn-srvinterop-srv-$$.log"
 CLI_LOG="/tmp/uovpn-srvinterop-cli-$$.log"
+CLI_CONF="/tmp/uovpn-srvinterop-cli-$$.conf"
 SRV_PID=""
 CLI_PID=""
 
@@ -121,7 +122,7 @@ cleanup() {
         echo "=== uovpn log ==="
         cat "$CLI_LOG" 2>/dev/null || echo "  (empty)"
     fi
-    rm -f "$SRV_LOG" "$CLI_LOG"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$CLI_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -219,9 +220,14 @@ start_server() {
 }
 
 start_client() {
-    echo "[srv-interop] Starting uovpn (--pull, address from the server pool)..."
+    echo "[srv-interop] Starting uovpn (pull via a stock \"client\" config line)..."
+    # Enable pull through the config file's "client" directive (the stock
+    # OpenVPN spelling) rather than --pull, to exercise that alias against
+    # a real --server.  Everything else still comes from the command line.
+    echo "client" > "$CLI_CONF"
     ip netns exec "$CLI_NS" \
         "$UOVPN" \
+            --config    "$CLI_CONF" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
             --remote    "$SRV_TRANSPORT:$VPN_PORT" \
@@ -229,7 +235,6 @@ start_client() {
             --cert      "$CERTS_DIR/nodeA.crt" \
             --key       "$CERTS_DIR/nodeA.key" \
             --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
-            --pull \
             --keepalive 2 10 \
             --reneg-sec 0 \
         >>"$CLI_LOG" 2>&1 &

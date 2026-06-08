@@ -211,7 +211,12 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		NEED(1);
 		a->reneg_sec = atoi(rest[0]);
 		return 1;
-	} else if (!strcmp(opt, "pull")) {
+	} else if (!strcmp(opt, "pull") || !strcmp(opt, "client")) {
+		/* Stock OpenVPN's "client" expands to "tls-client" + "pull".
+		 * uovpn has no client/server split (see is_initiator), so the
+		 * pull half is the only part that matters here — accepting the
+		 * alias lets a stock client config be used unmodified.
+		 */
 		a->pull = 1;
 		return 0;
 	}
