@@ -30,7 +30,7 @@
 struct rel_entry {
     bool      active;
     uint32_t  packet_id;
-    uint8_t   opcode;           /* only used in send window */
+    uint8_t   opcode;           /* control opcode of the (send or recv) packet */
     uint8_t   buf[MAX_PKT_SIZE];
     size_t    len;
     time_t    next_retx;        /* only used in send window */
@@ -80,7 +80,7 @@ void reliable_process_acks(struct reliable *rel, const uint32_t *ack_ids, int n)
  * The caller must process in-order delivery: call repeatedly with
  * reliable_next_inorder() until it returns NULL.
  */
-bool reliable_recv(struct reliable *rel, uint32_t packet_id,
+bool reliable_recv(struct reliable *rel, uint32_t packet_id, uint8_t opcode,
                    const uint8_t *buf, size_t len);
 
 /*

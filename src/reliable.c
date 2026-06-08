@@ -26,6 +26,9 @@ bool reliable_send_window_full(const struct reliable *rel)
 int reliable_enqueue(struct reliable *rel, const uint8_t *buf, size_t len,
                       uint8_t opcode)
 {
+    if (len > MAX_PKT_SIZE)
+        return -1; /* would not fit a slot buffer */
+
     for (int i = 0; i < REL_SEND_CAPACITY; i++) {
         struct rel_entry *e = &rel->send[i];
         if (e->active)
@@ -57,9 +60,14 @@ void reliable_process_acks(struct reliable *rel, const uint32_t *ack_ids,
     }
 }
 
-bool reliable_recv(struct reliable *rel, uint32_t packet_id,
+bool reliable_recv(struct reliable *rel, uint32_t packet_id, uint8_t opcode,
                    const uint8_t *buf, size_t len)
 {
+    /* Defensive: never copy more than a slot holds (callers already cap
+     * to MAX_PKT_SIZE, but keep the primitive self-contained). */
+    if (len > MAX_PKT_SIZE)
+        return false;
+
     /* Already delivered (duplicate) */
     if (packet_id < rel->recv_next_id)
         return false;
@@ -76,6 +84,7 @@ bool reliable_recv(struct reliable *rel, uint32_t packet_id,
             continue;
         e->active    = true;
         e->packet_id = packet_id;
+        e->opcode    = opcode;
         e->len       = len;
         memcpy(e->buf, buf, len);
         return true;
@@ -90,7 +99,7 @@ const uint8_t *reliable_next_inorder(struct reliable *rel, size_t *len_out,
         struct rel_entry *e = &rel->recv[i];
         if (e->active && e->packet_id == rel->recv_next_id) {
             *len_out    = e->len;
-            *opcode_out = e->opcode; /* opcode not stored in recv — caller fills */
+            *opcode_out = e->opcode;
             rel->recv_next_id++;
             e->active = false;
             return e->buf;

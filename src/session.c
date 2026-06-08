@@ -357,19 +357,31 @@ static bool peerinfo_get(const uint8_t *pi, size_t pi_len,
     return false;
 }
 
+/* km2_read() return codes */
+#define KM2_OK         0   /* parsed successfully                       */
+#define KM2_ERR       -1   /* fatal: malformed payload or TLS error     */
+#define KM2_WANT_MORE -2   /* no/partial data yet — retry later         */
+
 /*
  * Read and parse the key_method_2 payload from the peer (the stock
  * OpenVPN wire format documented at km2_write()).
  *
  * Extracts the peer's pre_master (responder only) and random1/2 for key
  * expansion, plus the IV_ID / IV_IPV4 / IV_IPV6 peer-info variables.
+ *
+ * Returns KM2_OK, KM2_WANT_MORE (the peer's km2 hasn't arrived yet), or
+ * KM2_ERR.  WANT_MORE is decided here, at the SSL_read() call, with that
+ * call's own return value (the only correct input to SSL_get_error()).
  */
 static int km2_read(struct session *sess)
 {
     uint8_t buf[1024];
     int ret = SSL_read(sess->ssl, buf, sizeof(buf));
-    if (ret <= 0)
-        return -1;
+    if (ret <= 0) {
+        int err = SSL_get_error(sess->ssl, ret);
+        return (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+               ? KM2_WANT_MORE : KM2_ERR;
+    }
     size_t n = (size_t)ret;
 
     /* introducer + (pre_master when the peer is the TLS client) + r1/r2 */
@@ -1224,10 +1236,10 @@ static void drive_state_machine(struct session *sess)
     case SESS_KEY_EXCHANGE: {
         /* Try to read key material from the peer */
         ssl_ret = km2_read(sess);
-        if (ssl_ret < 0) {
-            int err = SSL_get_error(sess->ssl, ssl_ret);
-            if (err != SSL_ERROR_WANT_READ)
-                sess->state = SESS_ERROR;
+        if (ssl_ret == KM2_WANT_MORE)
+            return;                 /* not here yet; stay in KEY_EXCHANGE */
+        if (ssl_ret != KM2_OK) {
+            sess->state = SESS_ERROR;
             return;
         }
 
@@ -1671,8 +1683,10 @@ int session_recv_packet(struct session *sess,
     /* Queue ACK for this packet */
     reliable_queue_ack(&sess->rel_recv, pkt_id);
 
-    /* Feed into receive window */
-    if (!reliable_recv(&sess->rel_recv, pkt_id, p, remaining)) {
+    /* Feed into receive window (the per-packet opcode is stored with it,
+     * so out-of-order delivery keeps each payload's own opcode rather
+     * than the opcode of whichever datagram happened to flush it). */
+    if (!reliable_recv(&sess->rel_recv, pkt_id, opcode, p, remaining)) {
         trace("RX DROP: pid=%u duplicate or recv window full", pkt_id);
         return 0; /* duplicate or buffer full */
     }
@@ -1683,7 +1697,7 @@ int session_recv_packet(struct session *sess,
     const uint8_t *payload;
     while ((payload = reliable_next_inorder(&sess->rel_recv,
                                              &plen, &pop_opcode)) != NULL) {
-        handle_control_payload(sess, payload, plen, opcode);
+        handle_control_payload(sess, payload, plen, pop_opcode);
     }
 
     /* Send any pending ACKs */
