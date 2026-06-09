@@ -230,7 +230,7 @@ start_client() {
             --config    "$CLI_CONF" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
-            --remote    "$SRV_TRANSPORT:$VPN_PORT" \
+            --remote    "$SRV_TRANSPORT" "$VPN_PORT" \
             --tls-crypt "$CERTS_DIR/tc.key" \
             --cert      "$CERTS_DIR/nodeA.crt" \
             --key       "$CERTS_DIR/nodeA.key" \

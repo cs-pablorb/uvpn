@@ -44,7 +44,7 @@
 void usage(const char *prog)
 {
 	logmsg(
-		"Usage: %s [--config FILE] [OPTIONS]\n\nOptions (as --opt on the command line, or one 'opt args' per\nline in a config file):\n  config FILE                 load options from FILE\n  port N                      UDP port to bind (default 1194)\n  dev IFACE                   ovpn interface name\n  remote HOST[:PORT]          peer to connect to (repeatable;\n                              'remote HOST PORT' also accepted)\n  tls-crypt FILE              tls-crypt static key\n  cert FILE | key FILE        own certificate / private key\n  ca FILE                     CA bundle for peer verification\n  peer-fingerprint SHA256:..  acceptable peer cert (repeatable)\n  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n                              optional peer VPN IPv4 for peers\n                              that announce none (OpenVPN p2p)\n  ifconfig-ipv6 VPN_IPV6 [PEER]  local VPN IPv6 (announced\n                              in-band); optional peer VPN IPv6\n                              for peers that announce none\n  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n  reneg-sec N                 renegotiate data keys every N\n                              seconds (default 3600, 0 = off)\n  pull                        request and apply server-pushed\n                              options (connect to OpenVPN\n                              servers in --mode server); each\n                              remote talks over its own UDP\n                              socket\n\nIn a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\ngiven inline as OpenVPN-style <tag>...</tag> blocks.\n",
+		"Usage: %s [--config FILE] [OPTIONS]\n\nOptions (as --opt on the command line, or one 'opt args' per\nline in a config file):\n  config FILE                 load options from FILE\n  port N                      UDP port to bind (default 1194)\n  dev IFACE                   ovpn interface name\n  remote HOST [PORT]          peer to connect to, OpenVPN style\n                              (repeatable; PORT space-separated,\n                              defaults to --port; IPv6 host bare)\n  tls-crypt FILE              tls-crypt static key\n  cert FILE | key FILE        own certificate / private key\n  ca FILE                     CA bundle for peer verification\n  peer-fingerprint SHA256:..  acceptable peer cert (repeatable)\n  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n                              optional peer VPN IPv4 for peers\n                              that announce none (OpenVPN p2p)\n  ifconfig-ipv6 VPN_IPV6 [PEER]  local VPN IPv6 (announced\n                              in-band); optional peer VPN IPv6\n                              for peers that announce none\n  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n  reneg-sec N                 renegotiate data keys every N\n                              seconds (default 3600, 0 = off)\n  pull                        request and apply server-pushed\n                              options (connect to OpenVPN\n                              servers in --mode server); each\n                              remote talks over its own UDP\n                              socket\n\nIn a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\ngiven inline as OpenVPN-style <tag>...</tag> blocks.\n",
 		prog);
 }
 
@@ -84,14 +84,16 @@ static int add_fingerprint(struct args *a, const char *str)
 	return 0;
 }
 
-static int add_remote(struct args *a, const char *spec)
+static int add_remote(struct args *a, const char *host, int port)
 {
 	if (a->remote_count >= MAX_REMOTES) {
 		logmsg("config: too many remotes (max %d)\n",
 			MAX_REMOTES);
 		return -1;
 	}
-	a->remotes[a->remote_count++] = spec;
+	a->remotes[a->remote_count] = host;
+	a->remote_ports[a->remote_count] = port;
+	a->remote_count++;
 	return 0;
 }
 
@@ -136,19 +138,18 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		return 1;
 	} else if (!strcmp(opt, "remote")) {
 		NEED(1);
-		/* "remote HOST PORT" (OpenVPN style): merge into HOST:PORT */
+		/* OpenVPN style: "remote HOST [PORT]", space-separated.  The
+		 * port is a separate token (not "HOST:PORT"); when omitted the
+		 * --port default applies.  An IPv6 host is given bare (no
+		 * brackets).  A trailing proto token is left for the caller to
+		 * ignore.
+		 */
 		if (nrest >= 2 && is_number(rest[1])) {
-			char *spec;
-			int r = strchr(rest[0], ':') ?
-					asprintf(&spec, "[%s]:%s", rest[0],
-						 rest[1]) :
-					asprintf(&spec, "%s:%s", rest[0],
-						 rest[1]);
-			if (r < 0 || add_remote(a, spec) < 0)
+			if (add_remote(a, rest[0], atoi(rest[1])) < 0)
 				return -1;
 			return 2;
 		}
-		return add_remote(a, rest[0]) < 0 ? -1 : 1;
+		return add_remote(a, rest[0], 0) < 0 ? -1 : 1;
 	} else if (!strcmp(opt, "port")) {
 		NEED(1);
 		a->port = atoi(rest[0]);

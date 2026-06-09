@@ -242,8 +242,8 @@ start_client() {
         "$UOVPN" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
-            --remote    "$S1_TRANSPORT:$VPN_PORT" \
-            --remote    "$S2_TRANSPORT:$VPN_PORT" \
+            --remote    "$S1_TRANSPORT" "$VPN_PORT" \
+            --remote    "$S2_TRANSPORT" "$VPN_PORT" \
             --tls-crypt "$CERTS_DIR/tc.key" \
             --cert      "$CERTS_DIR/nodeA.crt" \
             --key       "$CERTS_DIR/nodeA.key" \

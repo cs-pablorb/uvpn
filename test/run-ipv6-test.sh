@@ -121,7 +121,7 @@ setup_namespaces() {
 start_node() {
     local ns=$1 v6=$2 raddr=$3 node=$4 fp=$5 log=$6
     local remote=()
-    [ "$raddr" != "-" ] && remote=(--remote "[$raddr]:$VPN_PORT")
+    [ "$raddr" != "-" ] && remote=(--remote "$raddr" "$VPN_PORT")
     ip netns exec "$ns" "$UOVPN" \
         --port "$VPN_PORT" --dev tun0 \
         --ifconfig-ipv6 "$v6" \

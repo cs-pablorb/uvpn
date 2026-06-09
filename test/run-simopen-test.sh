@@ -123,7 +123,7 @@ start_node() {
     ip netns exec "$ns" "$UOVPN" \
         --port "$VPN_PORT" --dev tun0 \
         --ifconfig "$vpn" \
-        --remote "$raddr:$VPN_PORT" \
+        --remote "$raddr" "$VPN_PORT" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/node$node.crt" \
         --key  "$CERTS_DIR/node$node.key" \

@@ -171,7 +171,7 @@ start_all() {
     echo "client" > "$CLI_CONF"
     echo "[reorder] Starting uovpn (--pull through the relay)..."
     ip netns exec "$CLI_NS" "$UOVPN" --config "$CLI_CONF" \
-        --port "$VPN_PORT" --dev tun0 --remote "127.0.0.1:$RELAY_PORT" \
+        --port "$VPN_PORT" --dev tun0 --remote "127.0.0.1" "$RELAY_PORT" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
         --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \

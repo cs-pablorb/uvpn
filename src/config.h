@@ -21,7 +21,12 @@
  * the config-file buffer, which stays alive for the process lifetime.
  */
 struct args {
-	const char *remotes[MAX_REMOTES]; /* "<host>[:<port>]" */
+	/* Remotes: host (IP literal or hostname) and port are kept separate,
+	 * as in OpenVPN's space-separated "remote HOST [PORT]".  A 0 port
+	 * means "use --port" (@port below).
+	 */
+	const char *remotes[MAX_REMOTES];
+	int remote_ports[MAX_REMOTES];
 	int remote_count;
 	int port;
 	const char *dev;

@@ -67,50 +67,20 @@ static void on_signal(int sig)
 /* ------------------------------------------------------------------ */
 
 /*
- * Resolve "<host>[:<port>]" into a sockaddr.  IPv6 literals use the
- * bracket form "[::1]:1194"; a bare colon-containing token without
- * brackets is treated as an IPv6 literal only if it has more than one
- * colon, otherwise as host:port.
+ * Resolve a remote into a sockaddr.  @host is a bare IP literal or
+ * hostname (no brackets, no embedded port) and @port is the UDP port —
+ * exactly as OpenVPN's space-separated "remote HOST PORT" provides them,
+ * so an IPv6 literal like "2001:db8::1" is passed through verbatim.
  *
  * @family is the bound socket's family: on a dual-stack AF_INET6
  * socket, IPv4 destinations must resolve to v4-mapped IPv6 addresses.
  */
-static int resolve_remote(const char *spec, int default_port, int family,
+static int resolve_remote(const char *host, int port, int family,
 			  struct sockaddr_storage *addr, socklen_t *addrlen)
 {
 	char port_str[8];
-	char host[256];
 
-	snprintf(port_str, sizeof(port_str), "%d", default_port);
-
-	if (spec[0] == '[') {
-		/* [v6]:port or [v6] */
-		const char *end = strchr(spec, ']');
-
-		if (!end || (size_t)(end - spec - 1) >= sizeof(host))
-			return -1;
-		memcpy(host, spec + 1, (size_t)(end - spec - 1));
-		host[end - spec - 1] = '\0';
-		if (end[1] == ':' && end[2] != '\0')
-			snprintf(port_str, sizeof(port_str), "%s", end + 2);
-	} else {
-		const char *first = strchr(spec, ':');
-		const char *last = strrchr(spec, ':');
-
-		if (first && first == last) {
-			/* exactly one colon: host:port */
-			size_t hlen = (size_t)(first - spec);
-
-			if (hlen >= sizeof(host))
-				return -1;
-			memcpy(host, spec, hlen);
-			host[hlen] = '\0';
-			snprintf(port_str, sizeof(port_str), "%s", first + 1);
-		} else {
-			/* no colon (v4/hostname) or 2+ colons (bare v6 literal) */
-			snprintf(host, sizeof(host), "%s", spec);
-		}
-	}
+	snprintf(port_str, sizeof(port_str), "%d", port);
 
 	struct addrinfo hints = {
 		.ai_socktype = SOCK_DGRAM,
@@ -121,7 +91,7 @@ static int resolve_remote(const char *spec, int default_port, int family,
 	int err = getaddrinfo(host, port_str, &hints, &res);
 
 	if (err) {
-		plogmsg(spec, "cannot resolve: %s\n", gai_strerror(err));
+		plogmsg(host, "cannot resolve: %s\n", gai_strerror(err));
 		return -1;
 	}
 
@@ -217,7 +187,9 @@ static int configure_local_tun(const struct args *a)
 /* ------------------------------------------------------------------ */
 
 struct remote_slot {
-	const char *spec; /* "<host>[:<port>]" from the CLI */
+	const char *host; /* remote host (IP literal or hostname) */
+	int port; /* remote UDP port */
+	char label[80]; /* "host:port" / "[host]:port", for log messages */
 	int slot; /* index into slots[], -1 when down */
 	int backoff; /* current reconnect backoff, seconds */
 	time_t retry_at; /* 0 = no retry scheduled */
@@ -301,7 +273,7 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		/* an initiated remote logs under its configured host[:port]; a
 		 * responder (remote < 0) logs under its source address
 		 */
-		.peer_spec = remote >= 0 ? ctx->remotes[remote].spec : NULL,
+		.peer_spec = remote >= 0 ? ctx->remotes[remote].label : NULL,
 		.cert_file = ctx->args->cert_file,
 		.cert_inline = ctx->args->cert_inline,
 		.key_file = ctx->args->key_file,
@@ -374,7 +346,7 @@ static void schedule_reconnect(struct app_ctx *ctx, int slot)
 
 	rs->slot = -1;
 	rs->retry_at = time(NULL) + rs->backoff;
-	plogmsg(rs->spec, "will reconnect in %ds\n", rs->backoff);
+	plogmsg(rs->label, "will reconnect in %ds\n", rs->backoff);
 	rs->backoff = rs->backoff * 2 > BACKOFF_MAX ? BACKOFF_MAX :
 						      rs->backoff * 2;
 }
@@ -386,9 +358,9 @@ static int remote_connect(struct app_ctx *ctx, int r)
 	struct sockaddr_storage addr;
 	socklen_t addrlen;
 
-	plogmsg(rs->spec, "connecting\n");
+	plogmsg(rs->label, "connecting\n");
 
-	if (resolve_remote(rs->spec, ctx->args->port, ctx->udp_family, &addr,
+	if (resolve_remote(rs->host, rs->port, ctx->udp_family, &addr,
 			   &addrlen) < 0)
 		return -1;
 
@@ -607,10 +579,19 @@ int main(int argc, char **argv)
 	ctx.next_peer_id = 1;
 	ctx.remote_count = a.remote_count;
 	for (int i = 0; i < a.remote_count; i++) {
-		ctx.remotes[i].spec = a.remotes[i];
-		ctx.remotes[i].slot = -1;
-		ctx.remotes[i].backoff = BACKOFF_INITIAL;
-		ctx.remotes[i].udp_fd = -1;
+		struct remote_slot *rs = &ctx.remotes[i];
+
+		rs->host = a.remotes[i];
+		rs->port = a.remote_ports[i] ? a.remote_ports[i] : a.port;
+		/* "[host]:port" for an IPv6 literal, "host:port" otherwise —
+		 * a compact label for this remote's log lines.
+		 */
+		snprintf(rs->label, sizeof(rs->label),
+			 strchr(rs->host, ':') ? "[%s]:%d" : "%s:%d", rs->host,
+			 rs->port);
+		rs->slot = -1;
+		rs->backoff = BACKOFF_INITIAL;
+		rs->udp_fd = -1;
 	}
 
 	/* DCO callbacks */
@@ -685,7 +666,7 @@ int main(int argc, char **argv)
 			/* schedule a retry rather than aborting */
 			ctx.remotes[i].retry_at =
 				time(NULL) + ctx.remotes[i].backoff;
-			plogmsg(ctx.remotes[i].spec,
+			plogmsg(ctx.remotes[i].label,
 				"initial connect failed, retrying\n");
 		}
 	}
