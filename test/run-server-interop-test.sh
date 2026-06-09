@@ -349,53 +349,6 @@ rekey_check() {
     echo "[srv-interop] Rekey interop OK: session stable, tunnel works on new keys."
 }
 
-# A reconnect must come from a FRESH source port.  A stock OpenVPN server
-# keys each client session on the source address:port; if uovpn reconnected
-# from the same port it could collide with the server's previous,
-# not-yet-reaped session for that port and have its control packets
-# rejected ("TLS Error: Unroutable control packet ... op=P_CONTROL_V1").
-# Stock OpenVPN reopens its socket on every reconnect — uovpn now does the
-# same.  Restart the server to force a reconnect and check the client comes
-# back from a new port, recovers, and triggers no unroutable packets.
-reconnect_port_check() {
-    echo
-    echo "[srv-interop] --- Reconnect uses a fresh source port ---"
-    local before after n
-    before=$(grep "Peer Connection Initiated with" "$SRV_LOG" \
-             | sed -E 's/.*\]//' | sort -u)
-    echo "[srv-interop] client endpoint(s) before restart: $(echo $before)"
-
-    echo "[srv-interop] restarting the server to force a reconnect..."
-    kill "$SRV_PID" 2>/dev/null; wait "$SRV_PID" 2>/dev/null || true
-    start_server
-
-    local start=$SECONDS
-    while :; do
-        kill -0 "$CLI_PID" 2>/dev/null \
-            || { echo "[srv-interop] ERROR: uovpn died during reconnect"; return 1; }
-        ping_both 1 1 && break
-        if [ $((SECONDS - start)) -ge "$CONNECT_TIMEOUT" ]; then
-            echo "[srv-interop] ERROR: tunnel did not recover after server restart"
-            return 1
-        fi
-        sleep 1
-    done
-
-    after=$(grep "Peer Connection Initiated with" "$SRV_LOG" \
-            | sed -E 's/.*\]//' | sort -u)
-    echo "[srv-interop] client endpoint(s) after restart:  $(echo $after)"
-    n=$(printf '%s\n' "$after" | grep -c .)
-    if [ "$n" -lt 2 ]; then
-        echo "[srv-interop] ERROR: reconnect reused the source port (stale-session collision risk)"
-        return 1
-    fi
-    if grep -q "Unroutable control packet" "$SRV_LOG"; then
-        echo "[srv-interop] ERROR: server logged an 'Unroutable control packet'"
-        return 1
-    fi
-    echo "[srv-interop] Reconnect used a fresh source port; clean recovery, no unroutable packets."
-}
-
 # ------------------------------------------------------------------ #
 # Main                                                                 #
 # ------------------------------------------------------------------ #
@@ -414,4 +367,3 @@ wait_for_tunnel
 push_checks
 data_plane_check
 rekey_check
-reconnect_port_check

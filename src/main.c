@@ -373,41 +373,12 @@ static void schedule_reconnect(struct app_ctx *ctx, int slot)
 						      rs->backoff * 2;
 }
 
-/*
- * (Re)open remote @r's dedicated UDP socket with a fresh ephemeral source
- * port.  A stock OpenVPN server keys each client session on the client's
- * source address+port, so a client that reconnects from the SAME port may
- * collide with the server's previous, not-yet-reaped session on that port
- * and have its control packets rejected ("Unroutable control packet").
- * Stock OpenVPN reopens its socket on every reconnect; we do the same for
- * pull remotes (the only ones with a dedicated socket — mesh peers share
- * the main socket and are demultiplexed by session id, not source port).
- */
-static int remote_socket_open(struct app_ctx *ctx, int r)
-{
-	struct remote_slot *rs = &ctx->remotes[r];
-	int fam;
-
-	if (rs->udp_fd >= 0)
-		close(rs->udp_fd);
-	rs->udp_fd = create_udp_socket(0, &fam);
-	return rs->udp_fd < 0 ? -1 : 0;
-}
-
-/*
- * Connect (or reconnect) remote @r; returns 0 on success.  @fresh_socket
- * asks for a brand-new source port (see remote_socket_open) — set on a
- * reconnect, cleared for the initial connect (which already has the socket
- * created at startup).
- */
-static int remote_connect(struct app_ctx *ctx, int r, bool fresh_socket)
+/* Connect (or reconnect) remote @r; returns 0 on success */
+static int remote_connect(struct app_ctx *ctx, int r)
 {
 	struct remote_slot *rs = &ctx->remotes[r];
 	struct sockaddr_storage addr;
 	socklen_t addrlen;
-
-	if (fresh_socket && ctx->args->pull && remote_socket_open(ctx, r) < 0)
-		return -1;
 
 	if (resolve_remote(rs->spec, ctx->args->port, ctx->udp_family, &addr,
 			   &addrlen) < 0)
@@ -702,7 +673,7 @@ int main(int argc, char **argv)
 
 	/* Initiate a session per configured remote */
 	for (int i = 0; i < ctx.remote_count; i++) {
-		if (remote_connect(&ctx, i, false) < 0) {
+		if (remote_connect(&ctx, i) < 0) {
 			/* schedule a retry rather than aborting */
 			ctx.remotes[i].retry_at =
 				time(NULL) + ctx.remotes[i].backoff;
@@ -840,19 +811,13 @@ int main(int argc, char **argv)
 			    now >= rs->retry_at) {
 				logmsg("uovpn: reconnecting to %s\n",
 					rs->spec);
-				if (remote_connect(&ctx, i, true) < 0) {
+				if (remote_connect(&ctx, i) < 0) {
 					rs->retry_at = now + rs->backoff;
 					rs->backoff =
 						rs->backoff * 2 > BACKOFF_MAX ?
 							BACKOFF_MAX :
 							rs->backoff * 2;
 				}
-				/* The reconnect moved to a fresh per-remote
-				 * socket; keep poll() pointed at it.
-				 */
-				if (a.pull)
-					fds[rfd_base + i].fd =
-						ctx.remotes[i].udp_fd;
 			}
 		}
 	}
