@@ -36,9 +36,13 @@
 #include "config.h"
 #include "log.h"
 #include "session.h"
+#include "version.h" /* UOVPN_GIT, generated at build time */
 
 #ifndef UOVPN_VERSION
 #define UOVPN_VERSION "dev"
+#endif
+#ifndef UOVPN_GIT
+#define UOVPN_GIT "unknown"
 #endif
 
 #define MAX_SESSIONS 32
@@ -586,8 +590,8 @@ int main(int argc, char **argv)
 {
 	struct args a;
 
-	logmsg("uovpn %s starting up — mesh OpenVPN control channel over kernel DCO\n",
-	       UOVPN_VERSION);
+	logmsg("uovpn " UOVPN_VERSION "+" UOVPN_GIT
+	       " starting up — mesh OpenVPN control channel over kernel DCO\n");
 
 	if (parse_args(argc, argv, &a) < 0) {
 		usage(argv[0]);

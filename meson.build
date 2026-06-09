@@ -29,8 +29,19 @@ if get_option('trace')
     uovpn_c_args += '-DUOVPN_TRACE'
 endif
 
+# Stamp the running binary with the current git commit id.  vcs_tag()
+# re-runs the command on every build and only rewrites version.h when the
+# id changes, so the binary always identifies the commit it was built from.
+version_h = vcs_tag(
+    command  : ['git', 'describe', '--always', '--dirty', '--abbrev=12'],
+    fallback : 'unknown',
+    input    : 'src/version.h.in',
+    output   : 'version.h',
+)
+
 executable('uovpn',
-    sources      : uovpn_sources,
-    c_args       : uovpn_c_args,
-    dependencies : [libdco, libssl, libcrypto],
-    install      : true)
+    sources              : uovpn_sources + [version_h],
+    c_args               : uovpn_c_args,
+    include_directories  : include_directories('.'),
+    dependencies         : [libdco, libssl, libcrypto],
+    install              : true)
