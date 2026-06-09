@@ -98,6 +98,25 @@ static int send_control_pkt(struct session *sess, uint8_t opcode,
 	memcpy(plain + pos, sess->session_id, SESSION_ID_SIZE);
 	pos += SESSION_ID_SIZE;
 
+	/*
+	 * A stateless server (OpenVPN 2.6's HMAC-cookie three-way handshake)
+	 * creates session state only from a control packet whose ACK block
+	 * echoes the server's session-id "cookie".  The ACK block (and the
+	 * remote session id it carries) is only emitted when an ACK is
+	 * pending, and we drain that after the first packet — so when the TLS
+	 * ClientHello is split across several control packets, only the first
+	 * carries the cookie.  If the wire reorders them and an ACK-less chunk
+	 * arrives first, the server builds a half-open session and rejects
+	 * every subsequent packet ("TLS Error: Unroutable control packet").
+	 * Until the session is established, re-ACK the peer's last in-order
+	 * packet on every control packet, so the cookie is present whatever
+	 * the arrival order.
+	 */
+	if (sess->state != SESS_ACTIVE && sess->peer_session_id_known &&
+	    sess->rel_recv.pending_acks.n == 0 && sess->rel_recv.recv_next_id > 0)
+		reliable_queue_ack(&sess->rel_recv,
+				   sess->rel_recv.recv_next_id - 1);
+
 	/* ACK block: piggyback any pending ACKs */
 	size_t ack_bytes = reliable_write_ack_block(
 		&sess->rel_recv,
