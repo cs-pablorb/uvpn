@@ -117,8 +117,7 @@ static int resolve_remote(const char *spec, int default_port, int family,
 	int err = getaddrinfo(host, port_str, &hints, &res);
 
 	if (err) {
-		logmsg("uovpn: cannot resolve %s: %s\n", spec,
-			gai_strerror(err));
+		plogmsg(spec, "cannot resolve: %s\n", gai_strerror(err));
 		return -1;
 	}
 
@@ -295,6 +294,10 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.is_initiator = is_initiator,
 		.udp_fd = rs ? rs->udp_fd : ctx->udp_fd,
 		.peer_addrlen = plen,
+		/* an initiated remote logs under its configured host[:port]; a
+		 * responder (remote < 0) logs under its source address
+		 */
+		.peer_spec = remote >= 0 ? ctx->remotes[remote].spec : NULL,
 		.cert_file = ctx->args->cert_file,
 		.cert_inline = ctx->args->cert_inline,
 		.key_file = ctx->args->key_file,
@@ -367,8 +370,7 @@ static void schedule_reconnect(struct app_ctx *ctx, int slot)
 
 	rs->slot = -1;
 	rs->retry_at = time(NULL) + rs->backoff;
-	logmsg("uovpn: will reconnect to %s in %ds\n", rs->spec,
-		rs->backoff);
+	plogmsg(rs->spec, "will reconnect in %ds\n", rs->backoff);
 	rs->backoff = rs->backoff * 2 > BACKOFF_MAX ? BACKOFF_MAX :
 						      rs->backoff * 2;
 }
@@ -379,6 +381,8 @@ static int remote_connect(struct app_ctx *ctx, int r)
 	struct remote_slot *rs = &ctx->remotes[r];
 	struct sockaddr_storage addr;
 	socklen_t addrlen;
+
+	plogmsg(rs->spec, "connecting\n");
 
 	if (resolve_remote(rs->spec, ctx->args->port, ctx->udp_family, &addr,
 			   &addrlen) < 0)
@@ -416,8 +420,8 @@ static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
 	if (slot < 0)
 		return; /* already torn down (e.g. our own dco_del_peer echo) */
 
-	logmsg("uovpn: kernel deleted peer %u (reason %d)\n", peer_id,
-		(int)reason);
+	plogmsg(ctx->slots[slot]->peer_name,
+		"kernel deleted peer %u (reason %d)\n", peer_id, (int)reason);
 
 	session_destroy(ctx, slot, true);
 	schedule_reconnect(ctx, slot);
@@ -436,8 +440,8 @@ static void on_key_swap_needed(uint32_t peer_id, int key_id, void *user_data)
 	if (slot < 0)
 		return;
 
-	logmsg("uovpn: kernel requests key rotation for peer %u\n",
-		peer_id);
+	plogmsg(ctx->slots[slot]->peer_name,
+		"kernel requests key rotation for peer %u\n", peer_id);
 	session_rekey_start(ctx->slots[slot]);
 }
 
@@ -677,9 +681,8 @@ int main(int argc, char **argv)
 			/* schedule a retry rather than aborting */
 			ctx.remotes[i].retry_at =
 				time(NULL) + ctx.remotes[i].backoff;
-			logmsg(
-				"uovpn: initial connect to %s failed, retrying\n",
-				ctx.remotes[i].spec);
+			plogmsg(ctx.remotes[i].spec,
+				"initial connect failed, retrying\n");
 		}
 	}
 
@@ -776,7 +779,7 @@ int main(int argc, char **argv)
 			/* ACTIVE transition: log + reset the remote's backoff */
 			if (!ctx.was_active[i] && session_is_active(s)) {
 				ctx.was_active[i] = true;
-				logmsg("uovpn: peer %u (%s) is up\n",
+				plogmsg(s->peer_name, "peer %u (%s) is up\n",
 					s->cfg.dco_peer_id,
 					s->peer_vpn4_set ? s->peer_vpn4_str :
 					s->peer_vpn6_set ? s->peer_vpn6_str :
@@ -792,8 +795,8 @@ int main(int argc, char **argv)
 			if (s->state == SESS_ERROR ||
 			    session_handshake_stalled(s, now,
 						      HANDSHAKE_TIMEOUT)) {
-				logmsg(
-					"uovpn: session for peer %u %s\n",
+				plogmsg(s->peer_name,
+					"session for peer %u %s\n",
 					s->cfg.dco_peer_id,
 					s->state == SESS_ERROR ?
 						"failed" :
@@ -809,8 +812,6 @@ int main(int argc, char **argv)
 
 			if (rs->slot < 0 && rs->retry_at != 0 &&
 			    now >= rs->retry_at) {
-				logmsg("uovpn: reconnecting to %s\n",
-					rs->spec);
 				if (remote_connect(&ctx, i) < 0) {
 					rs->retry_at = now + rs->backoff;
 					rs->backoff =

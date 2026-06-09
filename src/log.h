@@ -14,4 +14,12 @@
 
 void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/*
+ * Like logmsg(), but for a message about a specific remote: the line is
+ * prefixed (after the timestamp) with @peer, the remote's IP/hostname, as
+ * in "<ts> <peer>: <message>".
+ */
+void plogmsg(const char *peer, const char *fmt, ...)
+	__attribute__((format(printf, 2, 3)));
+
 #endif /* UOVPN_LOG_H */

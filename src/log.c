@@ -13,19 +13,36 @@
 
 #include "log.h"
 
-void logmsg(const char *fmt, ...)
+static void vlogmsg(const char *peer, const char *fmt, va_list ap)
 {
 	struct timespec ts;
 	struct tm tm;
 	char buf[24];
-	va_list ap;
 
 	clock_gettime(CLOCK_REALTIME, &ts);
 	localtime_r(&ts.tv_sec, &tm);
 	strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
 	fprintf(stderr, "%s.%03ld ", buf, ts.tv_nsec / 1000000);
+	if (peer)
+		fprintf(stderr, "%s: ", peer);
+
+	vfprintf(stderr, fmt, ap);
+}
+
+void logmsg(const char *fmt, ...)
+{
+	va_list ap;
 
 	va_start(ap, fmt);
-	vfprintf(stderr, fmt, ap);
+	vlogmsg(NULL, fmt, ap);
+	va_end(ap);
+}
+
+void plogmsg(const char *peer, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vlogmsg(peer, fmt, ap);
 	va_end(ap);
 }

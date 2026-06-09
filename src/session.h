@@ -41,6 +41,12 @@ struct session_cfg {
 	struct sockaddr_storage peer_addr;
 	socklen_t peer_addrlen;
 
+	/* Configured "host[:port]" of an initiated remote, used as the log
+	 * prefix for this session; NULL for a responder, where the transport
+	 * peer_addr is formatted instead.
+	 */
+	const char *peer_spec;
+
 	/* TLS credentials: either a file path or inline PEM material
 	 * (the *_inline variant wins when both are set)
 	 */
@@ -130,6 +136,9 @@ struct session {
 	uint8_t session_id[SESSION_ID_SIZE];
 	uint8_t peer_session_id[SESSION_ID_SIZE];
 	bool peer_session_id_known;
+
+	/* Remote's IP/hostname, prefixed to this session's log messages */
+	char peer_name[64];
 
 	/* OpenSSL context */
 	SSL_CTX *ssl_ctx;
