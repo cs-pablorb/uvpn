@@ -2,4 +2,4 @@
 /* Generated at build time from this template by meson's vcs_tag(); the
  * token below is replaced with the current git commit id (see meson.build).
  */
-#define UOVPN_GIT "@VCS_TAG@"
+#define UVPN_GIT "@VCS_TAG@"

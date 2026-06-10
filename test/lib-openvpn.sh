@@ -1,7 +1,7 @@
 # lib-openvpn.sh — shared helpers for the OpenVPN interop tests
 #
 # Sourced by run-interop-test.sh / run-server-interop-test.sh /
-# run-multi-server-test.sh.  The interop tests MUST validate uovpn
+# run-multi-server-test.sh.  The interop tests MUST validate uvpn
 # against stock OpenVPN 2.7.0 and up; these helpers locate such a binary
 # and reject anything older.
 #

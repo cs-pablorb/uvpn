@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * uovpn — key derivation (OpenVPN PRF and key material expansion)
+ * uvpn — key derivation (OpenVPN PRF and key material expansion)
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */
-#ifndef UOVPN_CRYPTO_H
-#define UOVPN_CRYPTO_H
+#ifndef UVPN_CRYPTO_H
+#define UVPN_CRYPTO_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -88,4 +88,4 @@ void key_material_split(const uint8_t *key_mat, int is_server, uint8_t *enc_key,
 			uint8_t *enc_nonce, uint8_t *dec_key,
 			uint8_t *dec_nonce);
 
-#endif /* UOVPN_CRYPTO_H */
+#endif /* UVPN_CRYPTO_H */

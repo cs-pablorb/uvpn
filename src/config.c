@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uovpn — configuration parsing (command line and config file)
+ * uvpn — configuration parsing (command line and config file)
  *
  * The config file uses OpenVPN's format: one option per line (without
  * the "--" prefix), whitespace-separated arguments, '#' or ';' comments,
@@ -36,7 +36,7 @@
 #define MAX_LINE_TOKENS 8
 
 /* apply_option()/store_inline() sentinel: the option/inline tag is not
- * one uovpn understands.  In a config file these are skipped (so a stock
+ * one uvpn understands.  In a config file these are skipped (so a stock
  * OpenVPN config can be fed unmodified); on the command line they are an
  * error. */
 #define OPT_UNKNOWN (-2)
@@ -216,7 +216,7 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		return 1;
 	} else if (!strcmp(opt, "pull") || !strcmp(opt, "client")) {
 		/* Stock OpenVPN's "client" expands to "tls-client" + "pull".
-		 * uovpn has no client/server split (see is_initiator), so the
+		 * uvpn has no client/server split (see is_initiator), so the
 		 * pull half is the only part that matters here — accepting the
 		 * alias lets a stock client config be used unmodified.
 		 */
@@ -400,7 +400,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 		int used =
 			apply_option(a, tokens[0], tokens + 1, ntok - 1, depth);
 		if (used == OPT_UNKNOWN) {
-			/* Unsupported by uovpn: skip the whole line so a stock
+			/* Unsupported by uvpn: skip the whole line so a stock
 			 * OpenVPN config can be used as-is.
 			 */
 			logmsg("%s:%d: ignoring unsupported option '%s'\n",
@@ -445,7 +445,7 @@ int parse_args(int argc, char **argv, struct args *a)
 
 	for (int i = 1; i < argc; i++) {
 		if (strncmp(argv[i], "--", 2) != 0) {
-			logmsg("uovpn: unexpected argument: %s\n",
+			logmsg("uvpn: unexpected argument: %s\n",
 				argv[i]);
 			return -1;
 		}
@@ -453,11 +453,11 @@ int parse_args(int argc, char **argv, struct args *a)
 		const char *opt = argv[i] + 2;
 		int used = apply_option(a, opt, argv + i + 1, argc - i - 1, 0);
 
-		/* On the command line (uovpn's own interface) an unknown
+		/* On the command line (uvpn's own interface) an unknown
 		 * option is a typo, not a stock-config compatibility case, so
 		 * keep it strict. */
 		if (used == OPT_UNKNOWN) {
-			logmsg("uovpn: unknown option: --%s\n", opt);
+			logmsg("uvpn: unknown option: --%s\n", opt);
 			return -1;
 		}
 		if (used < 0)
@@ -469,16 +469,16 @@ int parse_args(int argc, char **argv, struct args *a)
 	    (!a->cert_file && !a->cert_inline) ||
 	    (!a->key_file && !a->key_inline)) {
 		logmsg(
-			"uovpn: dev, tls-crypt, cert and key are required\n");
+			"uvpn: dev, tls-crypt, cert and key are required\n");
 		return -1;
 	}
 	if (!a->ca_file && !a->ca_inline && a->fp_count == 0) {
 		logmsg(
-			"uovpn: one of ca or peer-fingerprint is required\n");
+			"uvpn: one of ca or peer-fingerprint is required\n");
 		return -1;
 	}
 	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull)
 		logmsg(
-			"uovpn: warning: no ifconfig — peers will have no route to this node\n");
+			"uvpn: warning: no ifconfig — peers will have no route to this node\n");
 	return 0;
 }

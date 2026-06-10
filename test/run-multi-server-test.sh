@@ -1,14 +1,14 @@
 #!/bin/bash
-# run-multi-server-test.sh — uovpn connected to TWO OpenVPN servers
+# run-multi-server-test.sh — uvpn connected to TWO OpenVPN servers
 #
-# Topology: one uovpn client namespace with a dedicated veth link to
+# Topology: one uvpn client namespace with a dedicated veth link to
 # each of two independent stock OpenVPN --server instances (each a
 # stock OpenVPN >= 2.7.0; OPENVPN_BIN / OPENVPN_BIN2 may point them at
 # different builds):
 #
-#   [uovpn-ms1] openvpn --server 10.95.0.0/24   transport 192.168.95.1
-#   [uovpn-ms2] openvpn --server 10.94.0.0/24   transport 192.168.94.1
-#   [uovpn-msc] uovpn --pull, remotes: S1 S2
+#   [uvpn-ms1] openvpn --server 10.95.0.0/24   transport 192.168.95.1
+#   [uvpn-ms2] openvpn --server 10.94.0.0/24   transport 192.168.94.1
+#   [uvpn-msc] uvpn --pull, remotes: S1 S2
 #
 # Both servers assign their first client peer-id 0 and stamp it on the
 # data packets they send.  Both sessions live on the ONE MP ovpn device
@@ -40,12 +40,12 @@ set -euo pipefail
 # Privilege setup: re-exec inside an unprivileged user namespace       #
 # ------------------------------------------------------------------ #
 
-if [ -z "${UOVPN_TEST_UNSHARED:-}" ]; then
+if [ -z "${UVPN_TEST_UNSHARED:-}" ]; then
     if ! unshare -r -m -n true 2>/dev/null; then
         echo "[multi-srv] ERROR: cannot create user namespaces (unshare -r -m -n failed)"
         exit 1
     fi
-    export UOVPN_TEST_UNSHARED=1
+    export UVPN_TEST_UNSHARED=1
     exec unshare -r -m -n bash "$0" "$@"
 fi
 
@@ -57,7 +57,7 @@ mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$SCRIPT_DIR/../build"
-UOVPN="$BUILD_DIR/uovpn"
+UVPN="$BUILD_DIR/uvpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 source "$SCRIPT_DIR/lib-openvpn.sh"
@@ -72,9 +72,9 @@ if [ -d "$LIBDCO_BUILD" ]; then
     export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-S1_NS="uovpn-ms1"
-S2_NS="uovpn-ms2"
-CLI_NS="uovpn-msc"
+S1_NS="uvpn-ms1"
+S2_NS="uvpn-ms2"
+CLI_NS="uvpn-msc"
 VPN_PORT=1194
 CONNECT_TIMEOUT=30
 REKEY_TIMEOUT=60
@@ -93,9 +93,9 @@ C2_VPN=10.94.0.2                # first pool client of S2 (tun0p1)
 S1_RENEG=15
 S2_RENEG=18
 
-S1_LOG="/tmp/uovpn-msrv-s1-$$.log"
-S2_LOG="/tmp/uovpn-msrv-s2-$$.log"
-CLI_LOG="/tmp/uovpn-msrv-cli-$$.log"
+S1_LOG="/tmp/uvpn-msrv-s1-$$.log"
+S2_LOG="/tmp/uvpn-msrv-s2-$$.log"
+CLI_LOG="/tmp/uvpn-msrv-cli-$$.log"
 S1_PID=""
 S2_PID=""
 CLI_PID=""
@@ -138,8 +138,8 @@ trap cleanup EXIT
 check_prereqs() {
     local ok=1
 
-    [ -x "$UOVPN" ] \
-        || { echo "[multi-srv] ERROR: $UOVPN not found — run 'ninja -C build' first"; ok=0; }
+    [ -x "$UVPN" ] \
+        || { echo "[multi-srv] ERROR: $UVPN not found — run 'ninja -C build' first"; ok=0; }
     [ -n "$OPENVPN_BIN" ] && [ -n "$OPENVPN_BIN2" ] \
         || { echo "[multi-srv] ERROR: need stock OpenVPN >= 2.7.0 (set OPENVPN_BIN/OPENVPN_BIN2)"; ok=0; }
     for cmd in ip ping; do
@@ -237,9 +237,9 @@ start_servers() {
 }
 
 start_client() {
-    echo "[multi-srv] Starting uovpn (--pull, remotes: S1 S2)..."
+    echo "[multi-srv] Starting uvpn (--pull, remotes: S1 S2)..."
     ip netns exec "$CLI_NS" \
-        "$UOVPN" \
+        "$UVPN" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
             --remote    "$S1_TRANSPORT" "$VPN_PORT" \
@@ -254,7 +254,7 @@ start_client() {
             --reneg-sec 0 \
         >>"$CLI_LOG" 2>&1 &
     CLI_PID=$!
-    echo "[multi-srv] uovpn PID: $CLI_PID"
+    echo "[multi-srv] uvpn PID: $CLI_PID"
 }
 
 # ------------------------------------------------------------------ #
@@ -262,7 +262,7 @@ start_client() {
 # ------------------------------------------------------------------ #
 
 all_alive() {
-    kill -0 "$CLI_PID" 2>/dev/null || { echo "[multi-srv] ERROR: uovpn died"; return 1; }
+    kill -0 "$CLI_PID" 2>/dev/null || { echo "[multi-srv] ERROR: uvpn died"; return 1; }
     kill -0 "$S1_PID"  2>/dev/null || { echo "[multi-srv] ERROR: S1 died"; return 1; }
     kill -0 "$S2_PID"  2>/dev/null || { echo "[multi-srv] ERROR: S2 died"; return 1; }
 }
@@ -326,10 +326,10 @@ push_checks() {
 data_plane_check() {
     echo
     echo "[multi-srv] --- Data plane (both tunnels, both directions) ---"
-    echo "[multi-srv] ping uovpn -> S1 ($S1_VPN) and S1 -> uovpn ($C1_VPN)"
+    echo "[multi-srv] ping uvpn -> S1 ($S1_VPN) and S1 -> uvpn ($C1_VPN)"
     ping_tunnel "$CLI_NS" "$S1_VPN" 3 && ping_tunnel "$S1_NS" "$C1_VPN" 3 \
         || { echo "[multi-srv] ERROR: S1 tunnel broken"; return 1; }
-    echo "[multi-srv] ping uovpn -> S2 ($S2_VPN) and S2 -> uovpn ($C2_VPN)"
+    echo "[multi-srv] ping uvpn -> S2 ($S2_VPN) and S2 -> uvpn ($C2_VPN)"
     ping_tunnel "$CLI_NS" "$S2_VPN" 3 && ping_tunnel "$S2_NS" "$C2_VPN" 3 \
         || { echo "[multi-srv] ERROR: S2 tunnel broken"; return 1; }
     echo "[multi-srv] Data plane OK on both tunnels."
@@ -425,7 +425,7 @@ independence_check() {
 # ------------------------------------------------------------------ #
 
 echo "========================================================"
-echo " uovpn multi-server test (two stock OpenVPN --server)"
+echo " uvpn multi-server test (two stock OpenVPN --server)"
 echo "========================================================"
 echo
 

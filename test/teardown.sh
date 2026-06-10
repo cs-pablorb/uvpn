@@ -1,5 +1,5 @@
 #!/bin/bash
-# teardown.sh — kill any leftover uovpn test processes
+# teardown.sh — kill any leftover uvpn test processes
 #
 # run-test.sh cleans up automatically on exit, but if it was killed
 # ungracefully this script can clean up the stragglers.
@@ -8,8 +8,8 @@
 # namespaces; they disappear automatically once the processes holding
 # them are gone, so killing the stragglers is all that is needed.
 
-pkill -f 'uovpn.*--config'    2>/dev/null || true
-pkill -f 'uovpn.*--tls-crypt' 2>/dev/null || true
+pkill -f 'uvpn.*--config'    2>/dev/null || true
+pkill -f 'uvpn.*--tls-crypt' 2>/dev/null || true
 
-echo "Remaining uovpn processes (if any):"
-pgrep -a uovpn 2>/dev/null || echo "  none"
+echo "Remaining uvpn processes (if any):"
+pgrep -a uvpn 2>/dev/null || echo "  none"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uovpn — P2P connection state machine
+ * uvpn — P2P connection state machine
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */
@@ -10,7 +10,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
-#ifdef UOVPN_TRACE
+#ifdef UVPN_TRACE
 #include <stdarg.h>
 #endif
 #include <stdio.h>
@@ -34,11 +34,11 @@ static int g_ssl_ctx_idx = -1;
 /* ------------------------------------------------------------------ */
 /* Timestamped trace logging (ms since first call)                      */
 /*                                                                      */
-/* Compiled in only with -DUOVPN_TRACE (meson: -Dtrace=true); otherwise */
+/* Compiled in only with -DUVPN_TRACE (meson: -Dtrace=true); otherwise */
 /* every trace() call is a no-op and generates no code.                 */
 /* ------------------------------------------------------------------ */
 
-#ifdef UOVPN_TRACE
+#ifdef UVPN_TRACE
 static void trace(const char *fmt, ...)
 {
 	static struct timespec t0;
@@ -314,7 +314,7 @@ static int km2_write(struct session *sess)
 	 *                understand control-channel EXIT.
 	 *   IV_ID        the peer-id the remote must stamp on data packets
 	 *                sent to us (our locally-chosen DCO peer id);
-	 *                uovpn extension, ignored by stock OpenVPN
+	 *                uvpn extension, ignored by stock OpenVPN
 	 *   IV_IPV4/6    our VPN IP, so the remote can install a host route
 	 *                and the kernel inner-IP mapping (optional)
 	 */
@@ -574,7 +574,7 @@ static int install_keys(struct session *sess)
 	uint8_t key_mat[KEY_MATERIAL_LEN];
 
 	/*
-	 * Interop fallbacks for peers that are not uovpn — i.e. announce no
+	 * Interop fallbacks for peers that are not uvpn — i.e. announce no
 	 * IV_ID / IV_IPV4 in their peer-info, like stock OpenVPN in p2p
 	 * mode:
 	 *
@@ -792,7 +792,7 @@ static void pull_set_addr(struct session *sess, bool v6, const char *addr,
 
 /*
  * Apply the option list of a PUSH_REPLY (the part after "PUSH_REPLY,",
- * comma-separated).  Only what uovpn needs is understood — everything
+ * comma-separated).  Only what uvpn needs is understood — everything
  * else is ignored:
  *
  *   ifconfig IP NETMASK            our assigned VPN IPv4 (subnet topology)

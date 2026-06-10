@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * uovpn — per-peer connection state machine
+ * uvpn — per-peer connection state machine
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */
-#ifndef UOVPN_SESSION_H
-#define UOVPN_SESSION_H
+#ifndef UVPN_SESSION_H
+#define UVPN_SESSION_H
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -296,4 +296,4 @@ static inline bool session_handshake_stalled(const struct session *sess,
 	return sess->state != SESS_ACTIVE && now - sess->created_at >= max_secs;
 }
 
-#endif /* UOVPN_SESSION_H */
+#endif /* UVPN_SESSION_H */

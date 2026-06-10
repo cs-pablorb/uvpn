@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uovpn — tls-crypt control-channel packet wrapping
+ * uvpn — tls-crypt control-channel packet wrapping
  *
  * Wire format (tls-crypt):
  *   [opcode/key_id (1)] [session_id (8)] [packet_id (8)] [auth_tag (32)]

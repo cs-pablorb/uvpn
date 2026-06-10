@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uovpn — key derivation (OpenVPN PRF and key material expansion)
+ * uvpn — key derivation (OpenVPN PRF and key material expansion)
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */

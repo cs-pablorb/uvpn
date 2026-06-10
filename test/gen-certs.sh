@@ -1,5 +1,5 @@
 #!/bin/bash
-# gen-certs.sh — generate test credentials for the uovpn mesh test
+# gen-certs.sh — generate test credentials for the uvpn mesh test
 #
 # Creates, for each node N in A B C R (R = "rogue", trusted by nobody):
 #   certs/nodeN.{key,crt}   self-signed certificate (EC P-256)
@@ -19,7 +19,7 @@ for node in A B C R; do
         -keyout "$CERTS_DIR/node$node.key" \
         -out    "$CERTS_DIR/node$node.crt" \
         -days   3650 -nodes \
-        -subj   "/CN=uovpn-$node" \
+        -subj   "/CN=uvpn-$node" \
         2>/dev/null
     chmod 600 "$CERTS_DIR/node$node.key"
 

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * uovpn — minimal P2P OpenVPN implementation
+ * uvpn — minimal P2P OpenVPN implementation
  * Protocol constants and packet header helpers
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */
-#ifndef UOVPN_PROTO_H
-#define UOVPN_PROTO_H
+#ifndef UVPN_PROTO_H
+#define UVPN_PROTO_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -59,4 +59,4 @@ static inline void pkt_header_decode(uint8_t byte, uint8_t *opcode,
 	*key_id = byte & P_KEY_ID_MASK;
 }
 
-#endif /* UOVPN_PROTO_H */
+#endif /* UVPN_PROTO_H */

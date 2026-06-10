@@ -1,31 +1,31 @@
 #!/bin/bash
-# run-interop-test.sh — interoperability test: uovpn vs stock OpenVPN
+# run-interop-test.sh — interoperability test: uvpn vs stock OpenVPN
 #
 # Topology: two namespaces connected by a veth pair.  Stock OpenVPN
 # (assumed installed on the system) plays the "server": a p2p TLS
 # listener (--tls-server without --mode server, so no push/pull), the
-# configuration stock supports that matches uovpn's feature set:
+# configuration stock supports that matches uvpn's feature set:
 #
-#   [uovpn-osrv] stock openvpn   transport 192.168.97.1, VPN 10.97.0.1
-#   [uovpn-ocli] uovpn           transport 192.168.97.2, VPN 10.97.0.2
+#   [uvpn-osrv] stock openvpn   transport 192.168.97.1, VPN 10.97.0.1
+#   [uvpn-ocli] uvpn           transport 192.168.97.2, VPN 10.97.0.2
 #                                (initiates the connection)
 #
-# Since stock announces no IV_ID / IV_IPV4, this exercises uovpn's
+# Since stock announces no IV_ID / IV_IPV4, this exercises uvpn's
 # interop fallbacks: the fixed OpenVPN p2p DATA_V2 peer-id (0x76706e)
 # and the static peer VPN IP from "ifconfig LOCAL PEER".  Addressing is
 # configured statically and compatibly on both sides (stock p2p
-# "--ifconfig local remote", mirrored on uovpn).
+# "--ifconfig local remote", mirrored on uvpn).
 #
 # Checks performed:
 #   1. handshake completes on both sides (TLS + key_method_2 interop)
-#   2. bidirectional data plane: ping uovpn -> stock and stock -> uovpn
-#      (kernel DCO on the uovpn side, userspace tun on the stock side)
-#   3. uovpn applied the stock-p2p fallbacks (peer-id, host route)
-#   4. rekey interop, uovpn-initiated: uovpn runs with the shorter
+#   2. bidirectional data plane: ping uvpn -> stock and stock -> uvpn
+#      (kernel DCO on the uvpn side, userspace tun on the stock side)
+#   3. uvpn applied the stock-p2p fallbacks (peer-id, host route)
+#   4. rekey interop, uvpn-initiated: uvpn runs with the shorter
 #      reneg-sec, so it starts the soft resets and stock joins.  (The
 #      faster side always wins: a completed rekey resets both timers,
 #      so only one direction can be observed per session.)
-#   5. rekey interop, stock-initiated: uovpn is restarted with
+#   5. rekey interop, stock-initiated: uvpn is restarted with
 #      reneg-sec 0 — which also exercises session takeover by a
 #      restarted peer — and stock then starts the soft resets.
 #   In both phases the session must never bounce and the tunnel must
@@ -44,12 +44,12 @@ set -euo pipefail
 # Privilege setup: re-exec inside an unprivileged user namespace       #
 # ------------------------------------------------------------------ #
 
-if [ -z "${UOVPN_TEST_UNSHARED:-}" ]; then
+if [ -z "${UVPN_TEST_UNSHARED:-}" ]; then
     if ! unshare -r -m -n true 2>/dev/null; then
         echo "[interop] ERROR: cannot create user namespaces (unshare -r -m -n failed)"
         exit 1
     fi
-    export UOVPN_TEST_UNSHARED=1
+    export UVPN_TEST_UNSHARED=1
     exec unshare -r -m -n bash "$0" "$@"
 fi
 
@@ -62,7 +62,7 @@ mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$SCRIPT_DIR/../build"
-UOVPN="$BUILD_DIR/uovpn"
+UVPN="$BUILD_DIR/uvpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 source "$SCRIPT_DIR/lib-openvpn.sh"
@@ -74,8 +74,8 @@ if [ -d "$LIBDCO_BUILD" ]; then
     export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-SRV_NS="uovpn-osrv"             # stock openvpn
-CLI_NS="uovpn-ocli"             # uovpn
+SRV_NS="uvpn-osrv"             # stock openvpn
+CLI_NS="uvpn-ocli"             # uvpn
 VPN_PORT=1194
 CONNECT_TIMEOUT=30
 REKEY_TIMEOUT=60
@@ -86,11 +86,11 @@ SRV_VPN=10.97.0.1
 CLI_VPN=10.97.0.2
 
 SRV_RENEG=20                    # stock's timer; fires only in phase 2
-CLI_RENEG=12                    # uovpn's timer; the faster side wins
+CLI_RENEG=12                    # uvpn's timer; the faster side wins
 
-SRV_LOG="/tmp/uovpn-interop-srv-$$.log"
-CLI_LOG="/tmp/uovpn-interop-cli1-$$.log"
-CLI_LOG2="/tmp/uovpn-interop-cli2-$$.log"
+SRV_LOG="/tmp/uvpn-interop-srv-$$.log"
+CLI_LOG="/tmp/uvpn-interop-cli1-$$.log"
+CLI_LOG2="/tmp/uvpn-interop-cli2-$$.log"
 SRV_PID=""
 CLI_PID=""
 
@@ -116,10 +116,10 @@ cleanup() {
         echo "=== stock openvpn log ==="
         cat "$SRV_LOG" 2>/dev/null || echo "  (empty)"
         echo
-        echo "=== uovpn log (phase 1) ==="
+        echo "=== uvpn log (phase 1) ==="
         cat "$CLI_LOG" 2>/dev/null || echo "  (empty)"
         echo
-        echo "=== uovpn log (phase 2) ==="
+        echo "=== uvpn log (phase 2) ==="
         cat "$CLI_LOG2" 2>/dev/null || echo "  (empty)"
     fi
     rm -f "$SRV_LOG" "$CLI_LOG" "$CLI_LOG2"
@@ -134,8 +134,8 @@ trap cleanup EXIT
 check_prereqs() {
     local ok=1
 
-    if [ ! -x "$UOVPN" ]; then
-        echo "[interop] ERROR: $UOVPN not found — run 'ninja -C build' first"
+    if [ ! -x "$UVPN" ]; then
+        echo "[interop] ERROR: $UVPN not found — run 'ninja -C build' first"
         ok=0
     fi
     if [ -z "$OPENVPN_BIN" ]; then
@@ -198,14 +198,14 @@ setup_namespaces() {
 # ------------------------------------------------------------------ #
 
 # Stock OpenVPN as a p2p TLS listener ("server"):
-#  - tls-server + static p2p --ifconfig (no --mode server: uovpn does
+#  - tls-server + static p2p --ifconfig (no --mode server: uvpn does
 #    not implement push/pull, and in p2p mode data keys are derived
-#    right after the key_method_2 exchange, as uovpn expects)
-#  - tls-crypt + peer-fingerprint, matching uovpn's security model
+#    right after the key_method_2 exchange, as uvpn expects)
+#  - tls-crypt + peer-fingerprint, matching uvpn's security model
 #    (stock wants the bare hex fingerprint, without the SHA256: prefix)
 #  - AES-256-GCM, the cipher DCO requires (negotiated via P2P NCP from
-#    uovpn's IV_CIPHERS)
-#  - disable-occ: uovpn does not answer OCC data-channel probes
+#    uvpn's IV_CIPHERS)
+#  - disable-occ: uvpn does not answer OCC data-channel probes
 #  - disable-dco: the in-tree ovpn module speaks a different netlink
 #    family than the ovpn-dco ABI 2.6 knows; force userspace tun
 start_server() {
@@ -235,9 +235,9 @@ start_server() {
 start_client() {
     local reneg=$1 log=$2
 
-    echo "[interop] Starting uovpn (initiator, reneg-sec $reneg)..."
+    echo "[interop] Starting uvpn (initiator, reneg-sec $reneg)..."
     ip netns exec "$CLI_NS" \
-        "$UOVPN" \
+        "$UVPN" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
             --remote    "$SRV_TRANSPORT" "$VPN_PORT" \
@@ -250,7 +250,7 @@ start_client() {
             --reneg-sec "$reneg" \
         >>"$log" 2>&1 &
     CLI_PID=$!
-    echo "[interop] uovpn PID: $CLI_PID"
+    echo "[interop] uvpn PID: $CLI_PID"
 }
 
 # ------------------------------------------------------------------ #
@@ -259,10 +259,10 @@ start_client() {
 
 both_alive() {
     kill -0 "$SRV_PID" 2>/dev/null || { echo "[interop] ERROR: stock openvpn died"; return 1; }
-    kill -0 "$CLI_PID" 2>/dev/null || { echo "[interop] ERROR: uovpn died"; return 1; }
+    kill -0 "$CLI_PID" 2>/dev/null || { echo "[interop] ERROR: uvpn died"; return 1; }
 }
 
-# ping_both <count> <timeout>: uovpn -> stock and stock -> uovpn
+# ping_both <count> <timeout>: uvpn -> stock and stock -> uvpn
 ping_both() {
     local count=$1 wait=$2
     ip netns exec "$CLI_NS" ping -c"$count" -W"$wait" -i0.3 "$SRV_VPN" >/dev/null 2>&1 \
@@ -293,15 +293,15 @@ handshake_checks() {
         return 1
     fi
     if ! grep -q "data channel active" "$CLI_LOG"; then
-        echo "[interop] ERROR: uovpn never activated the data channel"
+        echo "[interop] ERROR: uvpn never activated the data channel"
         return 1
     fi
     if ! grep -q "assuming stock OpenVPN p2p" "$CLI_LOG"; then
-        echo "[interop] ERROR: uovpn did not detect the stock peer (IV_ID fallback)"
+        echo "[interop] ERROR: uvpn did not detect the stock peer (IV_ID fallback)"
         return 1
     fi
     if ! ip netns exec "$CLI_NS" ip route show dev tun0 | grep -q "^$SRV_VPN "; then
-        echo "[interop] ERROR: uovpn did not install the host route to $SRV_VPN"
+        echo "[interop] ERROR: uvpn did not install the host route to $SRV_VPN"
         return 1
     fi
     echo "[interop] Handshake interop OK (stock-p2p peer-id + static peer IP applied)."
@@ -310,9 +310,9 @@ handshake_checks() {
 data_plane_check() {
     echo
     echo "[interop] --- Data plane (bidirectional) ---"
-    echo "[interop] ping uovpn -> stock ($SRV_VPN)"
+    echo "[interop] ping uvpn -> stock ($SRV_VPN)"
     ip netns exec "$CLI_NS" ping -c3 -W3 -i0.3 "$SRV_VPN" >/dev/null
-    echo "[interop] ping stock -> uovpn ($CLI_VPN)"
+    echo "[interop] ping stock -> uvpn ($CLI_VPN)"
     ip netns exec "$SRV_NS" ping -c3 -W3 -i0.3 "$CLI_VPN" >/dev/null
     echo "[interop] Data plane OK in both directions."
 }
@@ -358,20 +358,20 @@ wait_for_rekeys() {
     echo "[interop] $label rekey interop OK: session stable, tunnel works on new keys."
 }
 
-# Phase 1: uovpn has the shorter reneg-sec, so it initiates the soft
+# Phase 1: uvpn has the shorter reneg-sec, so it initiates the soft
 # resets and stock joins them.
-rekey_uovpn_initiated_check() {
+rekey_uvpn_initiated_check() {
     echo
-    echo "[interop] --- Rekey interop, uovpn-initiated (uovpn reneg-sec $CLI_RENEG < stock $SRV_RENEG) ---"
-    wait_for_rekeys "$CLI_LOG" 'rekey: renegotiating' 2 "uovpn-initiated"
+    echo "[interop] --- Rekey interop, uvpn-initiated (uvpn reneg-sec $CLI_RENEG < stock $SRV_RENEG) ---"
+    wait_for_rekeys "$CLI_LOG" 'rekey: renegotiating' 2 "uvpn-initiated"
 }
 
-# Phase 2: restart uovpn with reneg-sec 0.  The restarted instance
+# Phase 2: restart uvpn with reneg-sec 0.  The restarted instance
 # takes over the session on the stock side (new hard reset), and from
 # then on only stock's timer runs, so stock initiates the soft resets.
 rekey_stock_initiated_check() {
     echo
-    echo "[interop] --- Rekey interop, stock-initiated (uovpn restarted with reneg-sec 0) ---"
+    echo "[interop] --- Rekey interop, stock-initiated (uvpn restarted with reneg-sec 0) ---"
 
     kill "$CLI_PID"
     wait "$CLI_PID" 2>/dev/null || true
@@ -394,9 +394,9 @@ rekey_stock_initiated_check() {
 
     wait_for_rekeys "$CLI_LOG2" 'rekey: peer renegotiates' 1 "stock-initiated"
 
-    # With reneg-sec 0 uovpn must never have initiated on its own
+    # With reneg-sec 0 uvpn must never have initiated on its own
     if grep -q 'rekey: renegotiating' "$CLI_LOG2"; then
-        echo "[interop] ERROR: uovpn initiated a rekey despite reneg-sec 0"
+        echo "[interop] ERROR: uvpn initiated a rekey despite reneg-sec 0"
         return 1
     fi
 }
@@ -406,7 +406,7 @@ rekey_stock_initiated_check() {
 # ------------------------------------------------------------------ #
 
 echo "==============================================="
-echo " uovpn <-> stock OpenVPN interoperability test"
+echo " uvpn <-> stock OpenVPN interoperability test"
 echo "==============================================="
 echo
 
@@ -418,5 +418,5 @@ start_client "$CLI_RENEG" "$CLI_LOG"
 wait_for_tunnel
 handshake_checks
 data_plane_check
-rekey_uovpn_initiated_check
+rekey_uvpn_initiated_check
 rekey_stock_initiated_check

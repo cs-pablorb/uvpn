@@ -1,7 +1,7 @@
 #!/bin/bash
-# run-ipv6-test.sh — uovpn IPv6-only (no IPv4 anywhere)
+# run-ipv6-test.sh — uvpn IPv6-only (no IPv4 anywhere)
 #
-# Topology: two uovpn nodes on a veth pair with an IPv6-only (ULA)
+# Topology: two uvpn nodes on a veth pair with an IPv6-only (ULA)
 # transport segment — there is NO IPv4 address on any interface.  Node A
 # initiates to node B via an IPv6 literal --remote.  Each node announces
 # only an IPv6 VPN address in-band (IV_IPV6, --ifconfig-ipv6), so the
@@ -9,8 +9,8 @@
 # IPv6.  This exercises IPv6 as a first-class, standalone transport and
 # data-plane family.
 #
-#   [uovpn-v6a] transport fd00:0:0:1::1  VPN fd00:0:0:9::1
-#   [uovpn-v6b] transport fd00:0:0:1::2  VPN fd00:0:0:9::2
+#   [uvpn-v6a] transport fd00:0:0:1::1  VPN fd00:0:0:9::1
+#   [uvpn-v6b] transport fd00:0:0:1::2  VPN fd00:0:0:9::2
 #
 # Checks performed:
 #   1. the tunnel comes up over the IPv6-only transport ("[addr]:port")
@@ -23,19 +23,19 @@
 
 set -euo pipefail
 
-if [ -z "${UOVPN_TEST_UNSHARED:-}" ]; then
+if [ -z "${UVPN_TEST_UNSHARED:-}" ]; then
     if ! unshare -r -m -n true 2>/dev/null; then
         echo "[ipv6] ERROR: cannot create user namespaces (unshare -r -m -n failed)"
         exit 1
     fi
-    export UOVPN_TEST_UNSHARED=1
+    export UVPN_TEST_UNSHARED=1
     exec unshare -r -m -n bash "$0" "$@"
 fi
 
 mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-UOVPN="$SCRIPT_DIR/../build/uovpn"
+UVPN="$SCRIPT_DIR/../build/uvpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
@@ -43,8 +43,8 @@ if [ -d "$LIBDCO_BUILD" ]; then
     export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-A_NS="uovpn-v6a"
-B_NS="uovpn-v6b"
+A_NS="uvpn-v6a"
+B_NS="uvpn-v6b"
 VPN_PORT=1194
 CONNECT_TIMEOUT=30
 
@@ -52,8 +52,8 @@ A_XPORT=fd00:0:0:1::1
 B_XPORT=fd00:0:0:1::2
 A_VPN6=fd00:0:0:9::1;  B_VPN6=fd00:0:0:9::2
 
-A_LOG="/tmp/uovpn-ipv6-a-$$.log"
-B_LOG="/tmp/uovpn-ipv6-b-$$.log"
+A_LOG="/tmp/uvpn-ipv6-a-$$.log"
+B_LOG="/tmp/uvpn-ipv6-b-$$.log"
 A_PID=""
 B_PID=""
 
@@ -78,7 +78,7 @@ trap cleanup EXIT
 
 check_prereqs() {
     local ok=1
-    [ -x "$UOVPN" ] || { echo "[ipv6] ERROR: $UOVPN not found — run 'ninja -C build' first"; ok=0; }
+    [ -x "$UVPN" ] || { echo "[ipv6] ERROR: $UVPN not found — run 'ninja -C build' first"; ok=0; }
     for cmd in ip ping; do
         command -v "$cmd" >/dev/null 2>&1 || { echo "[ipv6] ERROR: '$cmd' not found"; ok=0; }
     done
@@ -122,7 +122,7 @@ start_node() {
     local ns=$1 v6=$2 raddr=$3 node=$4 fp=$5 log=$6
     local remote=()
     [ "$raddr" != "-" ] && remote=(--remote "$raddr" "$VPN_PORT")
-    ip netns exec "$ns" "$UOVPN" \
+    ip netns exec "$ns" "$UVPN" \
         --port "$VPN_PORT" --dev tun0 \
         --ifconfig-ipv6 "$v6" \
         "${remote[@]}" \
@@ -186,7 +186,7 @@ data_plane() {
 }
 
 echo "=================================================="
-echo " uovpn IPv6 test (IPv6 transport + dual-stack VPN)"
+echo " uvpn IPv6 test (IPv6 transport + dual-stack VPN)"
 echo "=================================================="
 echo
 

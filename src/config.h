@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * uovpn — configuration parsing (command line and config file)
+ * uvpn — configuration parsing (command line and config file)
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */
-#ifndef UOVPN_CONFIG_H
-#define UOVPN_CONFIG_H
+#ifndef UVPN_CONFIG_H
+#define UVPN_CONFIG_H
 
 #include <stdint.h>
 
@@ -67,4 +67,4 @@ int config_load(const char *path, struct args *a);
 
 void usage(const char *prog);
 
-#endif /* UOVPN_CONFIG_H */
+#endif /* UVPN_CONFIG_H */

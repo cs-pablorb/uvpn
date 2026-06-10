@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * uovpn — reliability layer (ARQ) for the control channel
+ * uvpn — reliability layer (ARQ) for the control channel
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */
-#ifndef UOVPN_RELIABLE_H
-#define UOVPN_RELIABLE_H
+#ifndef UVPN_RELIABLE_H
+#define UVPN_RELIABLE_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -126,4 +126,4 @@ size_t reliable_write_ack_block(struct reliable *rel, const uint8_t *remote_sid,
 bool reliable_parse_ack_block(struct reliable *rel, const uint8_t **buf,
 			      size_t *len);
 
-#endif /* UOVPN_RELIABLE_H */
+#endif /* UVPN_RELIABLE_H */

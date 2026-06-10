@@ -1,19 +1,19 @@
 #!/bin/bash
-# run-reorder-test.sh — uovpn --pull to a stock --server across a link
+# run-reorder-test.sh — uvpn --pull to a stock --server across a link
 # that REORDERS packets.
 #
 # A stock OpenVPN server (>= 2.6) defends its control channel with the
 # stateless HMAC three-way handshake: it creates no per-client state on
 # the first HARD_RESET_CLIENT, only on a later control packet whose ACK
-# echoes the server's session-id "cookie".  uovpn splits the TLS
+# echoes the server's session-id "cookie".  uvpn splits the TLS
 # ClientHello across several control packets and piggybacks that ACK on
 # the first one only.  If the wire reorders the chunks so an ACK-less one
 # arrives first, the server builds a half-open session and rejects every
 # packet ("TLS Error: Unroutable control packet ... op=P_CONTROL_V1"), and
-# the tunnel never comes up.  uovpn must re-ACK the server's reset on every
+# the tunnel never comes up.  uvpn must re-ACK the server's reset on every
 # control packet until the session is established.
 #
-# This test puts a tiny userspace UDP relay between uovpn and the server
+# This test puts a tiny userspace UDP relay between uvpn and the server
 # that delays larger datagrams more than small ones, so the second (small,
 # ACK-less) ClientHello chunk overtakes the first — reproducing the
 # reordering deterministically without netem/tc.
@@ -23,32 +23,32 @@
 # such a server accepts the ACK-less chunk and builds a half-open session.
 # A fixed server (>= 2.6.15 / 2.7+, which lib-openvpn requires) rejects the
 # ACK-less chunk and waits for the cookie-carrying one, so it tolerates the
-# reordering with or without uovpn's fix.  Against such a server this test
-# therefore guards uovpn's general handshake-over-reordering behaviour
+# reordering with or without uvpn's fix.  Against such a server this test
+# therefore guards uvpn's general handshake-over-reordering behaviour
 # rather than the specific fix (which was verified by hand against a
 # locally built 2.6.14).
 #
-#   [uovpn-rosrv] openvpn --server   192.168.97.1:1194
-#   [uovpn-rocli] uovpn --pull --remote 127.0.0.1:1195
+#   [uvpn-rosrv] openvpn --server   192.168.97.1:1194
+#   [uvpn-rocli] uvpn --pull --remote 127.0.0.1:1195
 #                 reorder-relay 127.0.0.1:1195 -> 192.168.97.1:1194
 #
 # Runs UNPRIVILEGED (unshare -r -m -n).  Usage: bash test/run-reorder-test.sh
 
 set -euo pipefail
 
-if [ -z "${UOVPN_TEST_UNSHARED:-}" ]; then
+if [ -z "${UVPN_TEST_UNSHARED:-}" ]; then
     if ! unshare -r -m -n true 2>/dev/null; then
         echo "[reorder] ERROR: cannot create user namespaces"
         exit 1
     fi
-    export UOVPN_TEST_UNSHARED=1
+    export UVPN_TEST_UNSHARED=1
     exec unshare -r -m -n bash "$0" "$@"
 fi
 
 mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-UOVPN="$SCRIPT_DIR/../build/uovpn"
+UVPN="$SCRIPT_DIR/../build/uvpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 source "$SCRIPT_DIR/lib-openvpn.sh"
@@ -59,8 +59,8 @@ if [ -d "$LIBDCO_BUILD" ]; then
     export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-SRV_NS="uovpn-rosrv"
-CLI_NS="uovpn-rocli"
+SRV_NS="uvpn-rosrv"
+CLI_NS="uvpn-rocli"
 VPN_PORT=1194
 RELAY_PORT=1195
 CONNECT_TIMEOUT=40
@@ -71,11 +71,11 @@ VPN_MASK=255.255.255.0
 SRV_VPN=10.97.0.1
 CLI_VPN=10.97.0.2
 
-SRV_LOG="/tmp/uovpn-reorder-srv-$$.log"
-CLI_LOG="/tmp/uovpn-reorder-cli-$$.log"
-RELAY_LOG="/tmp/uovpn-reorder-relay-$$.log"
-RELAY_PY="/tmp/uovpn-reorder-relay-$$.py"
-CLI_CONF="/tmp/uovpn-reorder-cli-$$.conf"
+SRV_LOG="/tmp/uvpn-reorder-srv-$$.log"
+CLI_LOG="/tmp/uvpn-reorder-cli-$$.log"
+RELAY_LOG="/tmp/uvpn-reorder-relay-$$.log"
+RELAY_PY="/tmp/uvpn-reorder-relay-$$.py"
+CLI_CONF="/tmp/uvpn-reorder-cli-$$.conf"
 SRV_PID=""; CLI_PID=""; RELAY_PID=""
 
 cleanup() {
@@ -92,7 +92,7 @@ cleanup() {
         echo "[reorder] ✗ FAILED (exit code $rc)"
         echo "=== server (Unroutable means the reordering bug) ==="
         grep -E "Unroutable|Peer Connection Initiated" "$SRV_LOG" 2>/dev/null | tail -8
-        echo "=== uovpn ==="; tail -8 "$CLI_LOG" 2>/dev/null || echo "  (empty)"
+        echo "=== uvpn ==="; tail -8 "$CLI_LOG" 2>/dev/null || echo "  (empty)"
     fi
     rm -f "$SRV_LOG" "$CLI_LOG" "$RELAY_LOG" "$RELAY_PY" "$CLI_CONF"
     exit $rc
@@ -100,7 +100,7 @@ cleanup() {
 trap cleanup EXIT
 
 check_prereqs() {
-    [ -x "$UOVPN" ] || { echo "[reorder] ERROR: $UOVPN not found"; return 1; }
+    [ -x "$UVPN" ] || { echo "[reorder] ERROR: $UVPN not found"; return 1; }
     [ -n "$OPENVPN_BIN" ] || { echo "[reorder] ERROR: no stock OpenVPN >= 2.7.0 found"; return 1; }
     command -v python3 >/dev/null || { echo "[reorder] ERROR: python3 needed for the relay"; return 1; }
     [ -c /dev/net/tun ] || { echo "[reorder] ERROR: /dev/net/tun missing"; return 1; }
@@ -169,8 +169,8 @@ start_all() {
     RELAY_PID=$!
     sleep 0.5
     echo "client" > "$CLI_CONF"
-    echo "[reorder] Starting uovpn (--pull through the relay)..."
-    ip netns exec "$CLI_NS" "$UOVPN" --config "$CLI_CONF" \
+    echo "[reorder] Starting uvpn (--pull through the relay)..."
+    ip netns exec "$CLI_NS" "$UVPN" --config "$CLI_CONF" \
         --port "$VPN_PORT" --dev tun0 --remote "127.0.0.1" "$RELAY_PORT" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
@@ -197,7 +197,7 @@ wait_for_tunnel() {
 }
 
 echo "=================================================="
-echo " uovpn pull over a packet-reordering link"
+echo " uvpn pull over a packet-reordering link"
 echo "=================================================="
 echo
 check_prereqs

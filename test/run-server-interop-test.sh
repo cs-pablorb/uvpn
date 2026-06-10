@@ -1,38 +1,38 @@
 #!/bin/bash
-# run-server-interop-test.sh — uovpn as client of an OpenVPN --server
+# run-server-interop-test.sh — uvpn as client of an OpenVPN --server
 #
 # Topology: two namespaces connected by a veth pair.  Stock OpenVPN
 # (2.7+/git: override the binary with OPENVPN_BIN, default below) runs
 # a regular multi-client server (--server, i.e. --mode server + pool +
-# push), uovpn connects with --pull:
+# push), uvpn connects with --pull:
 #
-#   [uovpn-ossrv] openvpn --server   transport 192.168.96.1
+#   [uvpn-ossrv] openvpn --server   transport 192.168.96.1
 #                                    VPN 10.96.0.1 (route-gateway)
-#   [uovpn-oscli] uovpn --pull       transport 192.168.96.2
+#   [uvpn-oscli] uvpn --pull       transport 192.168.96.2
 #                                    VPN assigned from the pool
 #                                    (first client: 10.96.0.2)
 #
-# uovpn's pull support is intentionally minimal ("reduce the gaps"):
+# uvpn's pull support is intentionally minimal ("reduce the gaps"):
 # it sends PUSH_REQUEST after key_method_2 and applies ifconfig (subnet
 # topology), peer-id, cipher, route-gateway and ping/ping-restart from
 # the PUSH_REPLY; everything else the server pushes is ignored.
 #
 # Checks performed:
-#   1. handshake + push exchange complete: uovpn applies the pushed
+#   1. handshake + push exchange complete: uvpn applies the pushed
 #      address/peer-id/gateway, the server logs the connection
-#   2. bidirectional data plane: ping uovpn -> server and back
-#      (kernel DCO on the uovpn side, userspace tun on the server side)
+#   2. bidirectional data plane: ping uvpn -> server and back
+#      (kernel DCO on the uvpn side, userspace tun on the server side)
 #   3. rekey interop: the server's reneg-sec triggers soft resets; the
 #      session must never bounce and the tunnel must keep working
 #      (renegotiations skip the push exchange, as in stock)
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
 #
-# Set UOVPN_SERVER_IPV6=1 to also enable --server-ipv6 on the server and
-# verify uovpn pulls and uses the assigned IPv6 address.
+# Set UVPN_SERVER_IPV6=1 to also enable --server-ipv6 on the server and
+# verify uvpn pulls and uses the assigned IPv6 address.
 #
 # Usage:  bash test/run-server-interop-test.sh
-#         UOVPN_SERVER_IPV6=1 bash test/run-server-interop-test.sh
+#         UVPN_SERVER_IPV6=1 bash test/run-server-interop-test.sh
 
 set -euo pipefail
 
@@ -40,12 +40,12 @@ set -euo pipefail
 # Privilege setup: re-exec inside an unprivileged user namespace       #
 # ------------------------------------------------------------------ #
 
-if [ -z "${UOVPN_TEST_UNSHARED:-}" ]; then
+if [ -z "${UVPN_TEST_UNSHARED:-}" ]; then
     if ! unshare -r -m -n true 2>/dev/null; then
         echo "[srv-interop] ERROR: cannot create user namespaces (unshare -r -m -n failed)"
         exit 1
     fi
-    export UOVPN_TEST_UNSHARED=1
+    export UVPN_TEST_UNSHARED=1
     exec unshare -r -m -n bash "$0" "$@"
 fi
 
@@ -57,7 +57,7 @@ mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$SCRIPT_DIR/../build"
-UOVPN="$BUILD_DIR/uovpn"
+UVPN="$BUILD_DIR/uvpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 source "$SCRIPT_DIR/lib-openvpn.sh"
@@ -69,8 +69,8 @@ if [ -d "$LIBDCO_BUILD" ]; then
     export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-SRV_NS="uovpn-ossrv"
-CLI_NS="uovpn-oscli"
+SRV_NS="uvpn-ossrv"
+CLI_NS="uvpn-oscli"
 VPN_PORT=1194
 CONNECT_TIMEOUT=30
 REKEY_TIMEOUT=60
@@ -82,18 +82,18 @@ VPN_MASK=255.255.255.0
 SRV_VPN=10.96.0.1               # --server always takes the first address
 CLI_VPN=10.96.0.2               # first (only) pool client
 
-# Set UOVPN_SERVER_IPV6=1 to also run --server-ipv6 and verify the pulled
+# Set UVPN_SERVER_IPV6=1 to also run --server-ipv6 and verify the pulled
 # IPv6 address / data plane (the server's first v6 pool addr is ::1000).
-SERVER_IPV6="${UOVPN_SERVER_IPV6:-0}"
+SERVER_IPV6="${UVPN_SERVER_IPV6:-0}"
 VPN6_NET=2001:db8:96::/64
 SRV_VPN6=2001:db8:96::1
 CLI_VPN6=2001:db8:96::1000
 
 SRV_RENEG=15                    # server drives the soft resets
 
-SRV_LOG="/tmp/uovpn-srvinterop-srv-$$.log"
-CLI_LOG="/tmp/uovpn-srvinterop-cli-$$.log"
-CLI_CONF="/tmp/uovpn-srvinterop-cli-$$.conf"
+SRV_LOG="/tmp/uvpn-srvinterop-srv-$$.log"
+CLI_LOG="/tmp/uvpn-srvinterop-cli-$$.log"
+CLI_CONF="/tmp/uvpn-srvinterop-cli-$$.conf"
 SRV_PID=""
 CLI_PID=""
 
@@ -119,7 +119,7 @@ cleanup() {
         echo "=== openvpn server log ==="
         cat "$SRV_LOG" 2>/dev/null || echo "  (empty)"
         echo
-        echo "=== uovpn log ==="
+        echo "=== uvpn log ==="
         cat "$CLI_LOG" 2>/dev/null || echo "  (empty)"
     fi
     rm -f "$SRV_LOG" "$CLI_LOG" "$CLI_CONF"
@@ -134,8 +134,8 @@ trap cleanup EXIT
 check_prereqs() {
     local ok=1
 
-    if [ ! -x "$UOVPN" ]; then
-        echo "[srv-interop] ERROR: $UOVPN not found — run 'ninja -C build' first"
+    if [ ! -x "$UVPN" ]; then
+        echo "[srv-interop] ERROR: $UVPN not found — run 'ninja -C build' first"
         ok=0
     fi
     if [ -z "$OPENVPN_BIN" ]; then
@@ -220,13 +220,13 @@ start_server() {
 }
 
 start_client() {
-    echo "[srv-interop] Starting uovpn (pull via a stock \"client\" config line)..."
+    echo "[srv-interop] Starting uvpn (pull via a stock \"client\" config line)..."
     # Enable pull through the config file's "client" directive (the stock
     # OpenVPN spelling) rather than --pull, to exercise that alias against
     # a real --server.  Everything else still comes from the command line.
     echo "client" > "$CLI_CONF"
     ip netns exec "$CLI_NS" \
-        "$UOVPN" \
+        "$UVPN" \
             --config    "$CLI_CONF" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
@@ -239,7 +239,7 @@ start_client() {
             --reneg-sec 0 \
         >>"$CLI_LOG" 2>&1 &
     CLI_PID=$!
-    echo "[srv-interop] uovpn PID: $CLI_PID"
+    echo "[srv-interop] uvpn PID: $CLI_PID"
 }
 
 # ------------------------------------------------------------------ #
@@ -248,7 +248,7 @@ start_client() {
 
 both_alive() {
     kill -0 "$SRV_PID" 2>/dev/null || { echo "[srv-interop] ERROR: openvpn server died"; return 1; }
-    kill -0 "$CLI_PID" 2>/dev/null || { echo "[srv-interop] ERROR: uovpn died"; return 1; }
+    kill -0 "$CLI_PID" 2>/dev/null || { echo "[srv-interop] ERROR: uvpn died"; return 1; }
 }
 
 ping_both() {
@@ -277,12 +277,12 @@ push_checks() {
     echo "[srv-interop] --- Push exchange checks ---"
 
     if ! grep -q "pull: connected: local IP $CLI_VPN/24, remote IP $SRV_VPN, peer-id 0" "$CLI_LOG"; then
-        echo "[srv-interop] ERROR: uovpn did not apply the expected pushed options"
+        echo "[srv-interop] ERROR: uvpn did not apply the expected pushed options"
         grep 'pull:' "$CLI_LOG" || echo "  (no pull lines at all)"
         return 1
     fi
     if ! grep -q "data channel active" "$CLI_LOG"; then
-        echo "[srv-interop] ERROR: uovpn never activated the data channel"
+        echo "[srv-interop] ERROR: uvpn never activated the data channel"
         return 1
     fi
     if ! grep -q "Peer Connection Initiated" "$SRV_LOG"; then
@@ -291,7 +291,7 @@ push_checks() {
     fi
     if [ "$SERVER_IPV6" = 1 ]; then
         if ! grep -q "pull: connected: local IP $CLI_VPN6/64, remote IP $SRV_VPN6, peer-id 0" "$CLI_LOG"; then
-            echo "[srv-interop] ERROR: uovpn did not apply the pushed IPv6 ifconfig"
+            echo "[srv-interop] ERROR: uvpn did not apply the pushed IPv6 ifconfig"
             grep 'pull:' "$CLI_LOG" || echo "  (no pull lines at all)"
             return 1
         fi
@@ -304,20 +304,20 @@ push_checks() {
 data_plane_check() {
     echo
     echo "[srv-interop] --- Data plane (bidirectional) ---"
-    echo "[srv-interop] ping uovpn -> server ($SRV_VPN)"
+    echo "[srv-interop] ping uvpn -> server ($SRV_VPN)"
     ip netns exec "$CLI_NS" ping -c3 -W3 -i0.3 "$SRV_VPN" >/dev/null
-    echo "[srv-interop] ping server -> uovpn ($CLI_VPN)"
+    echo "[srv-interop] ping server -> uvpn ($CLI_VPN)"
     ip netns exec "$SRV_NS" ping -c3 -W3 -i0.3 "$CLI_VPN" >/dev/null
     if [ "$SERVER_IPV6" = 1 ]; then
-        echo "[srv-interop] ping uovpn -> server IPv6 ($SRV_VPN6)"
+        echo "[srv-interop] ping uvpn -> server IPv6 ($SRV_VPN6)"
         ip netns exec "$CLI_NS" ping -6 -c3 -W3 -i0.3 "$SRV_VPN6" >/dev/null
-        echo "[srv-interop] ping server -> uovpn IPv6 ($CLI_VPN6)"
+        echo "[srv-interop] ping server -> uvpn IPv6 ($CLI_VPN6)"
         ip netns exec "$SRV_NS" ping -6 -c3 -W3 -i0.3 "$CLI_VPN6" >/dev/null
     fi
     echo "[srv-interop] Data plane OK in both directions."
 }
 
-# The server's reneg-sec drives the soft resets (uovpn runs with
+# The server's reneg-sec drives the soft resets (uvpn runs with
 # reneg-sec 0).  Renegotiations must skip the push exchange and never
 # bounce the session.
 rekey_check() {
@@ -354,7 +354,7 @@ rekey_check() {
 # ------------------------------------------------------------------ #
 
 echo "======================================================="
-echo " uovpn client <-> stock OpenVPN --server interop test"
+echo " uvpn client <-> stock OpenVPN --server interop test"
 echo "======================================================="
 echo
 

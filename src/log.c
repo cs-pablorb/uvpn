@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uovpn — timestamped logging to stderr
+ * uvpn — timestamped logging to stderr
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */

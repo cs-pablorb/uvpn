@@ -1,19 +1,19 @@
 #!/bin/bash
-# run-test.sh — end-to-end mesh connectivity test for uovpn
+# run-test.sh — end-to-end mesh connectivity test for uvpn
 #
 # Topology: three nodes on a shared L2 transport segment (bridge in a
 # dedicated "switch" netns), asymmetric remote counts:
 #
-#   node A (uovpn-A): transport 192.168.99.1, VPN 10.99.0.1
+#   node A (uvpn-A): transport 192.168.99.1, VPN 10.99.0.1
 #                     remotes: B and C        (2 initiated sessions)
-#   node B (uovpn-B): transport 192.168.99.2, VPN 10.99.0.2
+#   node B (uvpn-B): transport 192.168.99.2, VPN 10.99.0.2
 #                     remotes: C              (1 initiated session)
-#   node C (uovpn-C): transport 192.168.99.3, VPN 10.99.0.3
+#   node C (uvpn-C): transport 192.168.99.3, VPN 10.99.0.3
 #                     remotes: none           (pure listener)
 #
-#   [uovpn-A] vethA --+
-#   [uovpn-B] vethB --+-- br0 (netns uovpn-sw)
-#   [uovpn-C] vethC --+
+#   [uvpn-A] vethA --+
+#   [uvpn-B] vethB --+-- br0 (netns uvpn-sw)
+#   [uvpn-C] vethC --+
 #
 # Each pair has exactly one direct session (A-B, A-C, B-C), so the full
 # 6-way directed ping matrix must pass.  Peer VPN IPs and peer-ids are
@@ -51,12 +51,12 @@ set -euo pipefail
 # Privilege setup: re-exec inside an unprivileged user namespace       #
 # ------------------------------------------------------------------ #
 
-if [ -z "${UOVPN_TEST_UNSHARED:-}" ]; then
+if [ -z "${UVPN_TEST_UNSHARED:-}" ]; then
     if ! unshare -r -m -n true 2>/dev/null; then
         echo "[test] ERROR: cannot create user namespaces (unshare -r -m -n failed)"
         exit 1
     fi
-    export UOVPN_TEST_UNSHARED=1
+    export UVPN_TEST_UNSHARED=1
     # user ns (root mapping) + mount ns (private /run/netns) + fresh
     # "root" network ns to keep the host's networking untouched
     exec unshare -r -m -n bash "$0" "$@"
@@ -71,10 +71,10 @@ mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$SCRIPT_DIR/../build"
-UOVPN="$BUILD_DIR/uovpn"
+UVPN="$BUILD_DIR/uvpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
-# When uovpn is linked against an uninstalled libdco build (sibling repo),
+# When uvpn is linked against an uninstalled libdco build (sibling repo),
 # the dynamic linker needs to find libdco.so there.  Override with
 # LIBDCO_BUILD if your libdco build directory lives elsewhere.
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
@@ -84,7 +84,7 @@ fi
 
 NODES=(A B C)
 ALL_NS=(A B C R)              # R = rogue node (untrusted cert)
-SW_NS="uovpn-sw"
+SW_NS="uvpn-sw"
 VPN_PORT=1194
 CONNECT_TIMEOUT=30
 RECONNECT_TIMEOUT=40
@@ -98,7 +98,7 @@ declare -A VPN=(       [A]=10.99.0.1    [B]=10.99.0.2    [C]=10.99.0.3
 declare -A PID=()
 declare -A LOG=()
 for n in "${ALL_NS[@]}"; do
-    LOG[$n]="/tmp/uovpn-$n-$$.log"
+    LOG[$n]="/tmp/uvpn-$n-$$.log"
 done
 
 # ------------------------------------------------------------------ #
@@ -114,11 +114,11 @@ cleanup() {
     sleep 0.3
 
     for n in "${ALL_NS[@]}"; do
-        ip netns del "uovpn-$n" 2>/dev/null || true
+        ip netns del "uvpn-$n" 2>/dev/null || true
     done
     ip netns del "$SW_NS" 2>/dev/null || true
 
-    rm -f /tmp/uovpn-*-$$.conf
+    rm -f /tmp/uvpn-*-$$.conf
 
     if [ $rc -eq 0 ]; then
         echo "[test] ✓ PASSED"
@@ -143,8 +143,8 @@ trap cleanup EXIT
 check_prereqs() {
     local ok=1
 
-    if [ ! -x "$UOVPN" ]; then
-        echo "[test] ERROR: $UOVPN not found — run 'ninja -C build' first"
+    if [ ! -x "$UVPN" ]; then
+        echo "[test] ERROR: $UVPN not found — run 'ninja -C build' first"
         ok=0
     fi
 
@@ -186,7 +186,7 @@ setup_namespaces() {
 
     # Clean up any stale state from a previous run
     for n in "${ALL_NS[@]}"; do
-        ip netns del "uovpn-$n" 2>/dev/null || true
+        ip netns del "uvpn-$n" 2>/dev/null || true
     done
     ip netns del "$SW_NS" 2>/dev/null || true
 
@@ -196,15 +196,15 @@ setup_namespaces() {
     ip netns exec "$SW_NS" ip link set lo up
 
     for n in "${ALL_NS[@]}"; do
-        ip netns add "uovpn-$n"
+        ip netns add "uvpn-$n"
 
         ip link add "veth$n" type veth peer name "veth$n-br"
-        ip link set "veth$n"    netns "uovpn-$n"
+        ip link set "veth$n"    netns "uvpn-$n"
         ip link set "veth$n-br" netns "$SW_NS"
 
-        ip netns exec "uovpn-$n" ip addr add "${TRANSPORT[$n]}/24" dev "veth$n"
-        ip netns exec "uovpn-$n" ip link set "veth$n" up
-        ip netns exec "uovpn-$n" ip link set lo up
+        ip netns exec "uvpn-$n" ip addr add "${TRANSPORT[$n]}/24" dev "veth$n"
+        ip netns exec "uvpn-$n" ip link set "veth$n" up
+        ip netns exec "uvpn-$n" ip link set lo up
 
         ip netns exec "$SW_NS" ip link set "veth$n-br" master br0
         ip netns exec "$SW_NS" ip link set "veth$n-br" up
@@ -214,7 +214,7 @@ setup_namespaces() {
     for x in "${ALL_NS[@]}"; do
         for y in "${ALL_NS[@]}"; do
             [ "$x" = "$y" ] && continue
-            ip netns exec "uovpn-$x" ping -c1 -W2 "${TRANSPORT[$y]}" >/dev/null 2>&1 \
+            ip netns exec "uvpn-$x" ping -c1 -W2 "${TRANSPORT[$y]}" >/dev/null 2>&1 \
                 || { echo "[test] ERROR: transport $x -> $y failed"; return 1; }
         done
     done
@@ -222,7 +222,7 @@ setup_namespaces() {
 }
 
 # ------------------------------------------------------------------ #
-# Start uovpn nodes                                                    #
+# Start uvpn nodes                                                    #
 # ------------------------------------------------------------------ #
 
 # start_node <name> [remote-node ...]
@@ -233,10 +233,10 @@ setup_namespaces() {
 # using command-line flags so that path stays covered too.
 start_node() {
     local n=$1; shift
-    local conf="/tmp/uovpn-$n-$$.conf"
+    local conf="/tmp/uvpn-$n-$$.conf"
 
     {
-        echo "# uovpn mesh test — node $n"
+        echo "# uvpn mesh test — node $n"
         echo "port $VPN_PORT"
         echo "dev tun0"
         echo "ifconfig ${VPN[$n]}"
@@ -265,8 +265,8 @@ start_node() {
     chmod 600 "$conf"
 
     echo "[test] Starting node $n (remotes: ${*:-none})..."
-    ip netns exec "uovpn-$n" \
-        "$UOVPN" --config "$conf" \
+    ip netns exec "uvpn-$n" \
+        "$UVPN" --config "$conf" \
         >>"${LOG[$n]}" 2>&1 &
     PID[$n]=$!
     echo "[test] Node $n PID: ${PID[$n]}"
@@ -289,7 +289,7 @@ ping_matrix() {
     for x in "${NODES[@]}"; do
         for y in "${NODES[@]}"; do
             [ "$x" = "$y" ] && continue
-            ip netns exec "uovpn-$x" \
+            ip netns exec "uvpn-$x" \
                 ping -c"$count" -W"$wait" -i0.3 "${VPN[$y]}" >/dev/null 2>&1 \
                 || return 1
         done
@@ -332,7 +332,7 @@ run_full_matrix() {
         for y in "${NODES[@]}"; do
             [ "$x" = "$y" ] && continue
             echo "[test] ping $x -> $y (${VPN[$y]})"
-            ip netns exec "uovpn-$x" ping -c2 -W3 -i0.3 "${VPN[$y]}" >/dev/null
+            ip netns exec "uvpn-$x" ping -c2 -W3 -i0.3 "${VPN[$y]}" >/dev/null
         done
     done
     echo "[test] Full matrix passed."
@@ -351,10 +351,10 @@ check_routes() {
     for x in "${NODES[@]}"; do
         for y in "${NODES[@]}"; do
             [ "$x" = "$y" ] && continue
-            if ! ip netns exec "uovpn-$x" ip route show dev tun0 \
+            if ! ip netns exec "uvpn-$x" ip route show dev tun0 \
                     | grep -q "^${VPN[$y]} "; then
                 echo "[test] ERROR: node $x is missing the host route to ${VPN[$y]}"
-                ip netns exec "uovpn-$x" ip route show dev tun0 || true
+                ip netns exec "uvpn-$x" ip route show dev tun0 || true
                 return 1
             fi
         done
@@ -436,8 +436,8 @@ rogue_check() {
     echo "[test] --- Rogue node check (untrusted certificate) ---"
 
     echo "[test] Starting rogue node R -> C..."
-    ip netns exec "uovpn-R" \
-        "$UOVPN" \
+    ip netns exec "uvpn-R" \
+        "$UVPN" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
             --tls-crypt "$CERTS_DIR/tc.key" \
@@ -460,7 +460,7 @@ rogue_check() {
         echo "[test] ERROR: node C never rejected the rogue certificate"
         return 1
     fi
-    if ip netns exec "uovpn-C" ip route show dev tun0 \
+    if ip netns exec "uvpn-C" ip route show dev tun0 \
             | grep -q "^${VPN[R]} "; then
         echo "[test] ERROR: node C installed a route for the rogue node"
         return 1
@@ -520,7 +520,7 @@ crash_restart_check() {
 # ------------------------------------------------------------------ #
 
 echo "========================================"
-echo " uovpn 3-node mesh integration test"
+echo " uvpn 3-node mesh integration test"
 echo "========================================"
 echo
 

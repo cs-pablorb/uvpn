@@ -1,4 +1,4 @@
-project('uovpn', 'c',
+project('uvpn', 'c',
   version         : '0.1.0',
   license         : 'MPL-2.0',
   default_options : [
@@ -14,7 +14,7 @@ libdco    = dependency('libdco')
 libssl    = dependency('libssl',    required : true)
 libcrypto = dependency('libcrypto', required : true)
 
-uovpn_sources = [
+uvpn_sources = [
     'src/main.c',
     'src/config.c',
     'src/reliable.c',
@@ -24,9 +24,9 @@ uovpn_sources = [
     'src/log.c',
 ]
 
-uovpn_c_args = ['-DUOVPN_VERSION="@0@"'.format(meson.project_version())]
+uvpn_c_args = ['-DUVPN_VERSION="@0@"'.format(meson.project_version())]
 if get_option('trace')
-    uovpn_c_args += '-DUOVPN_TRACE'
+    uvpn_c_args += '-DUVPN_TRACE'
 endif
 
 # Stamp the running binary with the current git commit id.  vcs_tag()
@@ -39,9 +39,9 @@ version_h = vcs_tag(
     output   : 'version.h',
 )
 
-executable('uovpn',
-    sources              : uovpn_sources + [version_h],
-    c_args               : uovpn_c_args,
+executable('uvpn',
+    sources              : uvpn_sources + [version_h],
+    c_args               : uvpn_c_args,
     include_directories  : include_directories('.'),
     dependencies         : [libdco, libssl, libcrypto],
     install              : true)

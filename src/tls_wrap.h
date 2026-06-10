@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * uovpn — tls-crypt control-channel packet wrapping
+ * uvpn — tls-crypt control-channel packet wrapping
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */
-#ifndef UOVPN_TLS_WRAP_H
-#define UOVPN_TLS_WRAP_H
+#ifndef UVPN_TLS_WRAP_H
+#define UVPN_TLS_WRAP_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -96,4 +96,4 @@ int tls_crypt_wrap(struct tls_wrap_key *key, uint64_t *pid,
 int tls_crypt_unwrap(struct tls_wrap_key *key, const uint8_t *pkt,
 		     size_t pkt_len, uint8_t *plain_out, size_t *plain_len);
 
-#endif /* UOVPN_TLS_WRAP_H */
+#endif /* UVPN_TLS_WRAP_H */

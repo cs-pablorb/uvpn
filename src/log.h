@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * uovpn — timestamped logging to stderr
+ * uvpn — timestamped logging to stderr
  *
  * Every line is prefixed with a wall-clock timestamp
  * ("YYYY-MM-DD HH:MM:SS.mmm ") so the relative timing of events
@@ -9,8 +9,8 @@
  * fprintf(stderr, ...) calls it replaces did.
  */
 
-#ifndef UOVPN_LOG_H
-#define UOVPN_LOG_H
+#ifndef UVPN_LOG_H
+#define UVPN_LOG_H
 
 void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -22,4 +22,4 @@ void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void plogmsg(const char *peer, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
 
-#endif /* UOVPN_LOG_H */
+#endif /* UVPN_LOG_H */

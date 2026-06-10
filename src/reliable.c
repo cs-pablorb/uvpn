@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uovpn — reliability layer (ARQ) for the control channel
+ * uvpn — reliability layer (ARQ) for the control channel
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */

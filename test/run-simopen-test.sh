@@ -1,11 +1,11 @@
 #!/bin/bash
 # run-simopen-test.sh — simultaneous open: both peers initiate
 #
-# Topology: two uovpn nodes on a veth pair, EACH configured with the
+# Topology: two uvpn nodes on a veth pair, EACH configured with the
 # other as a --remote (both "outbound"):
 #
-#   [uovpn-soa] uovpn  transport 10.0.0.1  VPN 172.16.0.1  remote: B
-#   [uovpn-sob] uovpn  transport 10.0.0.2  VPN 172.16.0.2  remote: A
+#   [uvpn-soa] uvpn  transport 10.0.0.1  VPN 172.16.0.1  remote: B
+#   [uvpn-sob] uvpn  transport 10.0.0.2  VPN 172.16.0.2  remote: A
 #
 # Both fire HARD_RESET_CLIENT_V2 and both start as TLS clients — which
 # cannot complete a handshake (and, with tls-crypt, cannot even decrypt
@@ -28,19 +28,19 @@
 
 set -euo pipefail
 
-if [ -z "${UOVPN_TEST_UNSHARED:-}" ]; then
+if [ -z "${UVPN_TEST_UNSHARED:-}" ]; then
     if ! unshare -r -m -n true 2>/dev/null; then
         echo "[simopen] ERROR: cannot create user namespaces (unshare -r -m -n failed)"
         exit 1
     fi
-    export UOVPN_TEST_UNSHARED=1
+    export UVPN_TEST_UNSHARED=1
     exec unshare -r -m -n bash "$0" "$@"
 fi
 
 mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-UOVPN="$SCRIPT_DIR/../build/uovpn"
+UVPN="$SCRIPT_DIR/../build/uvpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
@@ -48,8 +48,8 @@ if [ -d "$LIBDCO_BUILD" ]; then
     export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-A_NS="uovpn-soa"
-B_NS="uovpn-sob"
+A_NS="uvpn-soa"
+B_NS="uvpn-sob"
 VPN_PORT=1194
 CONNECT_TIMEOUT=30
 
@@ -58,8 +58,8 @@ B_TRANSPORT=10.0.0.2
 A_VPN=172.16.0.1
 B_VPN=172.16.0.2
 
-A_LOG="/tmp/uovpn-simopen-a-$$.log"
-B_LOG="/tmp/uovpn-simopen-b-$$.log"
+A_LOG="/tmp/uvpn-simopen-a-$$.log"
+B_LOG="/tmp/uvpn-simopen-b-$$.log"
 A_PID=""
 B_PID=""
 
@@ -84,7 +84,7 @@ trap cleanup EXIT
 
 check_prereqs() {
     local ok=1
-    [ -x "$UOVPN" ] || { echo "[simopen] ERROR: $UOVPN not found — run 'ninja -C build' first"; ok=0; }
+    [ -x "$UVPN" ] || { echo "[simopen] ERROR: $UVPN not found — run 'ninja -C build' first"; ok=0; }
     for cmd in ip ping; do
         command -v "$cmd" >/dev/null 2>&1 || { echo "[simopen] ERROR: '$cmd' not found"; ok=0; }
     done
@@ -120,7 +120,7 @@ setup_namespaces() {
 # start_node <ns> <local-vpn> <remote-transport> <cert-node> <logfile>
 start_node() {
     local ns=$1 vpn=$2 raddr=$3 node=$4 log=$5
-    ip netns exec "$ns" "$UOVPN" \
+    ip netns exec "$ns" "$UVPN" \
         --port "$VPN_PORT" --dev tun0 \
         --ifconfig "$vpn" \
         --remote "$raddr" "$VPN_PORT" \
@@ -202,7 +202,7 @@ checks() {
 }
 
 echo "=================================================="
-echo " uovpn simultaneous-open test (both peers outbound)"
+echo " uvpn simultaneous-open test (both peers outbound)"
 echo "=================================================="
 echo
 

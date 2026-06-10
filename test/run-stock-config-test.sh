@@ -1,17 +1,17 @@
 #!/bin/bash
 # run-stock-config-test.sh — feed a stock OpenVPN config unmodified
 #
-# uovpn ignores any option (and inline block) it does not support, so an
+# uvpn ignores any option (and inline block) it does not support, so an
 # existing stock OpenVPN config can be handed to it as-is.  This test
-# builds a config full of stock directives uovpn does NOT implement
+# builds a config full of stock directives uvpn does NOT implement
 # (proto, nobind, persist-*, cipher, auth, verb, comp-lzo, an unknown
 # <tls-auth> inline block, a "remote host port proto" line with a
-# trailing token, ...) sprinkled around the handful uovpn does use, and
+# trailing token, ...) sprinkled around the handful uvpn does use, and
 # checks that node A still parses it and forms a tunnel to a plain
 # node B.
 #
-#   [uovpn-sca] node A  transport 10.7.0.1  VPN 10.8.0.1  (stock config)
-#   [uovpn-scb] node B  transport 10.7.0.2  VPN 10.8.0.2  (plain config)
+#   [uvpn-sca] node A  transport 10.7.0.1  VPN 10.8.0.1  (stock config)
+#   [uvpn-scb] node B  transport 10.7.0.2  VPN 10.8.0.2  (plain config)
 #
 # Checks:
 #   1. A starts despite the unsupported directives (config parse OK)
@@ -24,19 +24,19 @@
 
 set -euo pipefail
 
-if [ -z "${UOVPN_TEST_UNSHARED:-}" ]; then
+if [ -z "${UVPN_TEST_UNSHARED:-}" ]; then
 	if ! unshare -r -m -n true 2>/dev/null; then
 		echo "[stock-cfg] ERROR: cannot create user namespaces"
 		exit 1
 	fi
-	export UOVPN_TEST_UNSHARED=1
+	export UVPN_TEST_UNSHARED=1
 	exec unshare -r -m -n bash "$0" "$@"
 fi
 
 mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-UOVPN="$SCRIPT_DIR/../build/uovpn"
+UVPN="$SCRIPT_DIR/../build/uvpn"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
@@ -44,16 +44,16 @@ if [ -d "$LIBDCO_BUILD" ]; then
 	export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-A_NS="uovpn-sca"
-B_NS="uovpn-scb"
+A_NS="uvpn-sca"
+B_NS="uvpn-scb"
 VPN_PORT=1194
 CONNECT_TIMEOUT=30
 A_XPORT=10.7.0.1; B_XPORT=10.7.0.2
 A_VPN=10.8.0.1;   B_VPN=10.8.0.2
 
-A_CONF="/tmp/uovpn-stock-$$.conf"
-A_LOG="/tmp/uovpn-stock-a-$$.log"
-B_LOG="/tmp/uovpn-stock-b-$$.log"
+A_CONF="/tmp/uvpn-stock-$$.conf"
+A_LOG="/tmp/uvpn-stock-a-$$.log"
+B_LOG="/tmp/uvpn-stock-b-$$.log"
 A_PID=""; B_PID=""
 
 cleanup() {
@@ -77,7 +77,7 @@ cleanup() {
 trap cleanup EXIT
 
 check_prereqs() {
-	[ -x "$UOVPN" ] || { echo "[stock-cfg] ERROR: $UOVPN not found"; return 1; }
+	[ -x "$UVPN" ] || { echo "[stock-cfg] ERROR: $UVPN not found"; return 1; }
 	[ -c /dev/net/tun ] || { echo "[stock-cfg] ERROR: /dev/net/tun missing"; return 1; }
 	[ -f "$CERTS_DIR/nodeA.crt" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 }
@@ -97,13 +97,13 @@ setup_namespaces() {
 }
 
 # A stock OpenVPN client config: only dev/remote/ifconfig/tls-crypt/cert/
-# key/peer-fingerprint are understood by uovpn; everything else must be
+# key/peer-fingerprint are understood by uvpn; everything else must be
 # ignored.  Credentials are given as inline blocks, the common stock form.
 write_stock_config() {
 	{
 		echo "# a perfectly ordinary OpenVPN client config"
 		# NB: no "client" here — this is a mesh peer, not a pull client,
-		# and uovpn now maps "client" to "pull" (see run-server-interop).
+		# and uvpn now maps "client" to "pull" (see run-server-interop).
 		echo "tls-client"
 		echo "dev tun0"
 		echo "proto udp"
@@ -146,10 +146,10 @@ write_stock_config() {
 
 start_nodes() {
 	echo "[stock-cfg] Starting node A from the stock-style config..."
-	ip netns exec "$A_NS" "$UOVPN" --config "$A_CONF" >>"$A_LOG" 2>&1 &
+	ip netns exec "$A_NS" "$UVPN" --config "$A_CONF" >>"$A_LOG" 2>&1 &
 	A_PID=$!
 	echo "[stock-cfg] Starting node B (plain config)..."
-	ip netns exec "$B_NS" "$UOVPN" \
+	ip netns exec "$B_NS" "$UVPN" \
 		--port "$VPN_PORT" --dev tun0 --ifconfig "$B_VPN" \
 		--tls-crypt "$CERTS_DIR/tc.key" \
 		--cert "$CERTS_DIR/nodeB.crt" --key "$CERTS_DIR/nodeB.key" \
@@ -193,7 +193,7 @@ parse_checks() {
 }
 
 echo "=================================================="
-echo " uovpn stock-OpenVPN config compatibility test"
+echo " uvpn stock-OpenVPN config compatibility test"
 echo "=================================================="
 echo
 

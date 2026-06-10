@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uovpn — minimal mesh-capable OpenVPN daemon
+ * uvpn — minimal mesh-capable OpenVPN daemon
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  *
@@ -36,13 +36,13 @@
 #include "config.h"
 #include "log.h"
 #include "session.h"
-#include "version.h" /* UOVPN_GIT, generated at build time */
+#include "version.h" /* UVPN_GIT, generated at build time */
 
-#ifndef UOVPN_VERSION
-#define UOVPN_VERSION "dev"
+#ifndef UVPN_VERSION
+#define UVPN_VERSION "dev"
 #endif
-#ifndef UOVPN_GIT
-#define UOVPN_GIT "unknown"
+#ifndef UVPN_GIT
+#define UVPN_GIT "unknown"
 #endif
 
 #define MAX_SESSIONS 32
@@ -162,7 +162,7 @@ static int configure_local_tun(const struct args *a)
 		snprintf(cmd, sizeof(cmd), "ip addr add %s/32 dev %s",
 			 a->local_vpn4, a->dev);
 		if (system(cmd) != 0) {
-			logmsg("uovpn: failed: %s\n", cmd);
+			logmsg("uvpn: failed: %s\n", cmd);
 			return -1;
 		}
 	}
@@ -170,13 +170,13 @@ static int configure_local_tun(const struct args *a)
 		snprintf(cmd, sizeof(cmd), "ip addr add %s/128 dev %s",
 			 a->local_vpn6, a->dev);
 		if (system(cmd) != 0) {
-			logmsg("uovpn: failed: %s\n", cmd);
+			logmsg("uvpn: failed: %s\n", cmd);
 			return -1;
 		}
 	}
 	snprintf(cmd, sizeof(cmd), "ip link set dev %s up", a->dev);
 	if (system(cmd) != 0) {
-		logmsg("uovpn: failed: %s\n", cmd);
+		logmsg("uvpn: failed: %s\n", cmd);
 		return -1;
 	}
 	return 0;
@@ -250,7 +250,7 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 
 	if (slot < 0) {
 		logmsg(
-			"uovpn: session table full (%d), dropping peer\n",
+			"uvpn: session table full (%d), dropping peer\n",
 			MAX_SESSIONS);
 		return -1;
 	}
@@ -546,7 +546,7 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 			return addr_slot;
 
 		logmsg(
-			"uovpn: peer restart detected, recycling session\n");
+			"uvpn: peer restart detected, recycling session\n");
 		session_destroy(ctx, addr_slot, false);
 		schedule_reconnect(ctx, addr_slot);
 	}
@@ -562,7 +562,7 @@ int main(int argc, char **argv)
 {
 	struct args a;
 
-	logmsg("uovpn " UOVPN_VERSION "+" UOVPN_GIT
+	logmsg("uvpn " UVPN_VERSION "+" UVPN_GIT
 	       " starting up — mesh OpenVPN control channel over kernel DCO\n");
 
 	if (parse_args(argc, argv, &a) < 0) {
@@ -610,7 +610,7 @@ int main(int argc, char **argv)
 		 * link, never someone else's interface.
 		 */
 		logmsg(
-			"uovpn: stale %s interface found (previous crash?), recreating\n",
+			"uvpn: stale %s interface found (previous crash?), recreating\n",
 			a.dev);
 		char cmd[192];
 
@@ -621,7 +621,7 @@ int main(int argc, char **argv)
 			ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx);
 	}
 	if (!ctx.dco) {
-		logmsg("uovpn: dco_new(%s) failed: %s\n", a.dev,
+		logmsg("uvpn: dco_new(%s) failed: %s\n", a.dev,
 			strerror(errno));
 		return 1;
 	}
@@ -639,14 +639,14 @@ int main(int argc, char **argv)
 						  &ctx.initiator_key,
 						  &ctx.responder_key);
 	if (kret < 0) {
-		logmsg("uovpn: failed to load tls-crypt key\n");
+		logmsg("uvpn: failed to load tls-crypt key\n");
 		goto err_udp;
 	}
 
 	/* Local VPN address + link up (per-peer routes come later) */
 	if (configure_local_tun(&a) < 0)
 		goto err_udp;
-	logmsg("uovpn: tunnel %s is up\n", a.dev);
+	logmsg("uvpn: tunnel %s is up\n", a.dev);
 
 	/* Pull mode: a dedicated UDP socket per remote (see struct
 	 * remote_slot for the peer-id collision rationale)
@@ -808,7 +808,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	logmsg("uovpn: shutting down\n");
+	logmsg("uvpn: shutting down\n");
 	for (int i = 0; i < MAX_SESSIONS; i++)
 		if (ctx.slots[i])
 			session_destroy(&ctx, i, false);
