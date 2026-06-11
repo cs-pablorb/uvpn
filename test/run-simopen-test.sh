@@ -40,7 +40,7 @@ fi
 mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-UVPN="$SCRIPT_DIR/../build/uvpn"
+UVPN="${UVPN_BIN:-$SCRIPT_DIR/../build/uvpn}"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"

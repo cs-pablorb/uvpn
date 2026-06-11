@@ -35,7 +35,7 @@ fi
 mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-UVPN="$SCRIPT_DIR/../build/uvpn"
+UVPN="${UVPN_BIN:-$SCRIPT_DIR/../build/uvpn}"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
@@ -161,12 +161,24 @@ wait_for_tunnel() {
     return 1
 }
 
+# Poll for a /128 host route on <ns> to <addr> (the in-band route is
+# installed right as the session goes ACTIVE, so allow a brief window).
+wait_route() {
+    local ns=$1 addr=$2 start=$SECONDS
+    while [ $((SECONDS - start)) -lt 5 ]; do
+        ip netns exec "$ns" ip -6 route show dev tun0 | grep -q "^$addr " \
+            && return 0
+        sleep 1
+    done
+    return 1
+}
+
 route_checks() {
     echo
     echo "[ipv6] --- Host route check (learned in-band) ---"
-    ip netns exec "$A_NS" ip -6 route show dev tun0 | grep -q "^$B_VPN6 " \
+    wait_route "$A_NS" "$B_VPN6" \
         || { echo "[ipv6] ERROR: A missing /128 route to $B_VPN6"; return 1; }
-    ip netns exec "$B_NS" ip -6 route show dev tun0 | grep -q "^$A_VPN6 " \
+    wait_route "$B_NS" "$A_VPN6" \
         || { echo "[ipv6] ERROR: B missing /128 route to $A_VPN6"; return 1; }
     # Sanity: there must be no IPv4 anywhere in this IPv6-only setup
     if ip netns exec "$A_NS" ip -4 addr show dev tun0 | grep -q "inet "; then

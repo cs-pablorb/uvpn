@@ -10,9 +10,32 @@ project('uvpn', 'c',
 # libdco is a separate project.  For development against an uninstalled
 # libdco build, point pkg-config at its build directory:
 #   PKG_CONFIG_PATH=../libdco/build/meson-uninstalled meson setup build
-libdco    = dependency('libdco')
-libssl    = dependency('libssl',    required : true)
-libcrypto = dependency('libcrypto', required : true)
+libdco = dependency('libdco')
+
+# Crypto/TLS backend: OpenSSL, or wolfSSL via its OpenSSL compat layer
+# (-Dcrypto=wolfssl, with the wolfSSL install's lib/pkgconfig on
+# PKG_CONFIG_PATH).
+crypto_c_args = []
+if get_option('crypto') == 'wolfssl'
+    wolfssl = dependency('wolfssl')
+    # wolfSSL installs its OpenSSL-compat headers under
+    # <includedir>/wolfssl/openssl/.  Adding <includedir>/wolfssl to the
+    # search path makes uvpn's #include <openssl/...> resolve to them.
+    wolfssl_incdir = wolfssl.get_variable(pkgconfig : 'includedir') / 'wolfssl'
+    crypto_deps = [wolfssl]
+    # wolfSSL's compat headers need its generated build config (options.h)
+    # included first; force-include it.  The extra -I makes
+    # #include <openssl/...> resolve to <includedir>/wolfssl/openssl/...
+    crypto_c_args += [
+        '-include', 'wolfssl/options.h',
+        '-I' + wolfssl_incdir,
+        '-DUVPN_WOLFSSL',
+    ]
+else
+    libssl    = dependency('libssl',    required : true)
+    libcrypto = dependency('libcrypto', required : true)
+    crypto_deps = [libssl, libcrypto]
+endif
 
 uvpn_sources = [
     'src/main.c',
@@ -24,7 +47,7 @@ uvpn_sources = [
     'src/log.c',
 ]
 
-uvpn_c_args = ['-DUVPN_VERSION="@0@"'.format(meson.project_version())]
+uvpn_c_args = ['-DUVPN_VERSION="@0@"'.format(meson.project_version())] + crypto_c_args
 if get_option('trace')
     uvpn_c_args += '-DUVPN_TRACE'
 endif
@@ -43,5 +66,5 @@ executable('uvpn',
     sources              : uvpn_sources + [version_h],
     c_args               : uvpn_c_args,
     include_directories  : include_directories('.'),
-    dependencies         : [libdco, libssl, libcrypto],
+    dependencies         : [libdco] + crypto_deps,
     install              : true)

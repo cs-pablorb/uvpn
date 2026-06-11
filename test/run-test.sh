@@ -71,7 +71,7 @@ mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$SCRIPT_DIR/../build"
-UVPN="$BUILD_DIR/uvpn"
+UVPN="${UVPN_BIN:-$BUILD_DIR/uvpn}"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
 # When uvpn is linked against an uninstalled libdco build (sibling repo),

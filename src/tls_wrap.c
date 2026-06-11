@@ -22,7 +22,7 @@
 #include <time.h>
 
 #include <openssl/evp.h>
-#include <openssl/params.h>
+#include <openssl/hmac.h>
 
 #include "log.h"
 #include "proto.h"
@@ -216,43 +216,42 @@ static int aes256ctr(const uint8_t *key, const uint8_t *iv, const uint8_t *in,
 }
 
 /* ------------------------------------------------------------------ */
-/* HMAC-SHA256 helper (OpenSSL 3 EVP_MAC API)                           */
+/* HMAC-SHA256 helper (one-shot HMAC(): OpenSSL + wolfSSL, no deprec.)  */
 /* ------------------------------------------------------------------ */
 
+/*
+ * HMAC over data1 ‖ data2 ‖ data3.  We use the one-shot HMAC() (which,
+ * unlike the HMAC_CTX incremental API, is not deprecated in OpenSSL 3 and
+ * is provided by wolfSSL), so the three chunks are concatenated first.
+ * The chunks are a 9-byte header, an 8-byte packet id and a control-channel
+ * payload (at most one over-sized receive buffer).
+ */
 static int hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *data1,
 		       size_t dlen1, const uint8_t *data2, size_t dlen2,
 		       const uint8_t *data3, size_t dlen3, uint8_t *out)
 {
-	EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+	uint8_t buf[1 + SESSION_ID_SIZE + PID_SIZE + MAX_PKT_SIZE + 512];
+	size_t n = 0;
 
-	if (!mac)
+	if (dlen1 + dlen2 + dlen3 > sizeof(buf))
 		return -1;
+	if (data1) {
+		memcpy(buf + n, data1, dlen1);
+		n += dlen1;
+	}
+	if (data2) {
+		memcpy(buf + n, data2, dlen2);
+		n += dlen2;
+	}
+	if (data3) {
+		memcpy(buf + n, data3, dlen3);
+		n += dlen3;
+	}
 
-	EVP_MAC_CTX *ctx = EVP_MAC_CTX_new(mac);
+	unsigned int outlen = 32;
 
-	EVP_MAC_free(mac);
-	if (!ctx)
-		return -1;
-
-	char digest[] = "SHA256";
-	OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest",
-								 digest, 0),
-				OSSL_PARAM_construct_end() };
-
-	int ok = EVP_MAC_init(ctx, key, klen, params) == 1;
-
-	if (ok && data1)
-		ok = EVP_MAC_update(ctx, data1, dlen1) == 1;
-	if (ok && data2)
-		ok = EVP_MAC_update(ctx, data2, dlen2) == 1;
-	if (ok && data3)
-		ok = EVP_MAC_update(ctx, data3, dlen3) == 1;
-	size_t outlen = 32;
-
-	if (ok)
-		ok = EVP_MAC_final(ctx, out, &outlen, 32) == 1;
-	EVP_MAC_CTX_free(ctx);
-	return ok ? 0 : -1;
+	return HMAC(EVP_sha256(), key, (int)klen, buf, n, out, &outlen) ? 0 :
+									 -1;
 }
 
 /* ------------------------------------------------------------------ */

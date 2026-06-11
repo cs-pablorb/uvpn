@@ -8,50 +8,91 @@
 #include <string.h>
 
 #include <openssl/evp.h>
-#include <openssl/kdf.h>
-#include <openssl/params.h>
+#include <openssl/hmac.h>
 
 #include "crypto.h"
 #include "proto.h" /* SESSION_ID_SIZE */
 
 /* ------------------------------------------------------------------ */
-/* TLS 1.0 PRF (P_MD5 ⊕ P_SHA1) via the OpenSSL TLS1-PRF KDF           */
+/* TLS 1.0 PRF (P_MD5 ⊕ P_SHA1)                                        */
 /* ------------------------------------------------------------------ */
 
 /*
- * The classic TLS 1.0 PRF: the secret is split in half, P_MD5 runs over
- * the first half, P_SHA1 over the second, and the outputs are XORed.
- * OpenSSL implements this in the TLS1-PRF KDF when the digest is the
- * special "MD5-SHA1" combo — the same call stock OpenVPN makes in
- * ssl_tls1_PRF(), so the derived key material is wire-identical.
+ * The TLS 1.0 PRF (RFC 2246 §5), implemented directly with HMAC so it
+ * works the same on any OpenSSL-compatible crypto library (OpenSSL and
+ * wolfSSL alike) — no provider-fetched KDF/MAC objects.  The output is
+ * wire-identical to stock OpenVPN's ssl_tls1_PRF().
+ *
+ * The largest output we ever request is KEY_MATERIAL_LEN.
  */
+#define PRF_MAX_OUT KEY_MATERIAL_LEN
+#define PRF_MAX_SEED 512
+
+/*
+ * P_hash(secret, seed) = HMAC(secret, A(1)‖seed) ‖ HMAC(secret, A(2)‖seed) …
+ * with A(0) = seed and A(i) = HMAC(secret, A(i-1)).
+ */
+static int p_hash(const EVP_MD *md, const uint8_t *secret, int slen,
+		  const uint8_t *seed, size_t seedlen, uint8_t *out,
+		  size_t outlen)
+{
+	uint8_t cat[EVP_MAX_MD_SIZE + PRF_MAX_SEED];
+	uint8_t a[EVP_MAX_MD_SIZE];
+	uint8_t blk[EVP_MAX_MD_SIZE];
+	unsigned int alen = 0, blen = 0;
+
+	if (seedlen > PRF_MAX_SEED)
+		return -1;
+	/* A(1) = HMAC(secret, seed) */
+	if (!HMAC(md, secret, slen, seed, seedlen, a, &alen))
+		return -1;
+
+	for (size_t done = 0; done < outlen;) {
+		/* block = HMAC(secret, A(i) ‖ seed) */
+		memcpy(cat, a, alen);
+		memcpy(cat + alen, seed, seedlen);
+		if (!HMAC(md, secret, slen, cat, alen + seedlen, blk, &blen))
+			return -1;
+
+		size_t n = outlen - done < blen ? outlen - done : blen;
+
+		memcpy(out + done, blk, n);
+		done += n;
+
+		/* A(i+1) = HMAC(secret, A(i)); use scratch to avoid aliasing */
+		uint8_t anext[EVP_MAX_MD_SIZE];
+		unsigned int anextlen = 0;
+
+		if (!HMAC(md, secret, slen, a, alen, anext, &anextlen))
+			return -1;
+		memcpy(a, anext, anextlen);
+		alen = anextlen;
+	}
+	return 0;
+}
+
 static int tls1_prf(const uint8_t *secret, size_t slen, const uint8_t *seed,
 		    size_t seedlen, uint8_t *out, size_t outlen)
 {
-	EVP_KDF *kdf = EVP_KDF_fetch(NULL, "TLS1-PRF", NULL);
+	/* Split the secret in half: S1 feeds P_MD5, S2 feeds P_SHA1 (the
+	 * halves overlap by one byte when slen is odd; here it is always
+	 * even).
+	 */
+	size_t half = (slen + 1) / 2;
+	const uint8_t *s1 = secret;
+	const uint8_t *s2 = secret + slen - half;
+	uint8_t md5[PRF_MAX_OUT];
+	uint8_t sha1[PRF_MAX_OUT];
 
-	if (!kdf)
+	if (outlen > PRF_MAX_OUT)
 		return -1;
-	EVP_KDF_CTX *ctx = EVP_KDF_CTX_new(kdf);
-
-	EVP_KDF_free(kdf);
-	if (!ctx)
+	if (p_hash(EVP_md5(), s1, (int)half, seed, seedlen, md5, outlen) < 0)
 		return -1;
-
-	char digest[] = "MD5-SHA1";
-	OSSL_PARAM params[] = {
-		OSSL_PARAM_construct_utf8_string("digest", digest, 0),
-		OSSL_PARAM_construct_octet_string(
-			"secret", (void *)(uintptr_t)secret, slen),
-		OSSL_PARAM_construct_octet_string(
-			"seed", (void *)(uintptr_t)seed, seedlen),
-		OSSL_PARAM_construct_end()
-	};
-
-	int ok = EVP_KDF_derive(ctx, out, outlen, params) == 1;
-
-	EVP_KDF_CTX_free(ctx);
-	return ok ? 0 : -1;
+	if (p_hash(EVP_sha1(), s2, (int)half, seed, seedlen, sha1, outlen) < 0)
+		return -1;
+	for (size_t i = 0; i < outlen; i++)
+		out[i] = md5[i] ^ sha1[i];
+	return 0;
 }
 
 int openvpn_prf(const uint8_t *secret, size_t secret_len, const char *label,
