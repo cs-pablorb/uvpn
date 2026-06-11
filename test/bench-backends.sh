@@ -44,6 +44,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 UVPN="${UVPN_BIN:-$SCRIPT_DIR/../build/uvpn}"
 CERTS_DIR="$SCRIPT_DIR/certs"
 
+source "$SCRIPT_DIR/lib-openvpn.sh"
+# optional comparison row: stock OpenVPN's own userspace data plane
+OPENVPN_BIN="$(openvpn_pick "${OPENVPN_BIN:-}" || true)"
+
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
 if [ -d "$LIBDCO_BUILD" ]; then
     export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -157,6 +161,56 @@ run_backend() {
     sleep 0.5
 }
 
+# run_stock <label>: stock OpenVPN <-> stock OpenVPN, p2p TLS mode,
+# userspace tun on both ends (--disable-dco) — the classic OpenVPN data
+# plane, same cipher and (matched) MTU as the uvpn rows
+run_stock() {
+    local label=$1
+
+    [ -n "$OPENVPN_BIN" ] || { printf "%-20s SKIP (no stock openvpn >= 2.7)\n" "$label"; return 0; }
+    setup_namespaces
+    ip netns exec "$B_NS" "$OPENVPN_BIN" \
+        --dev tun0 --dev-type tun --tun-mtu 1416 \
+        --proto udp --lport "$VPN_PORT" \
+        --tls-server --dh none \
+        --cert "$CERTS_DIR/nodeB.crt" --key "$CERTS_DIR/nodeB.key" \
+        --peer-fingerprint "$(sed 's/^SHA256://' "$CERTS_DIR/nodeA.fp")" \
+        --tls-crypt "$CERTS_DIR/tc.key" \
+        --ifconfig "$B_VPN" "$A_VPN" \
+        --cipher AES-256-GCM --data-ciphers AES-256-GCM --auth SHA256 \
+        --keepalive 10 60 --reneg-sec 0 \
+        --disable-occ --disable-dco --verb 2 >/dev/null 2>&1 &
+    A_PID=$!
+    ip netns exec "$A_NS" "$OPENVPN_BIN" \
+        --dev tun0 --dev-type tun --tun-mtu 1416 \
+        --proto udp --lport "$VPN_PORT" \
+        --remote "$B_XPORT" "$VPN_PORT" \
+        --tls-client --dh none \
+        --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
+        --peer-fingerprint "$(sed 's/^SHA256://' "$CERTS_DIR/nodeB.fp")" \
+        --tls-crypt "$CERTS_DIR/tc.key" \
+        --ifconfig "$A_VPN" "$B_VPN" \
+        --cipher AES-256-GCM --data-ciphers AES-256-GCM --auth SHA256 \
+        --keepalive 10 60 --reneg-sec 0 \
+        --disable-occ --disable-dco --verb 2 >/dev/null 2>&1 &
+    B_PID=$!
+
+    local up=0
+    for _ in $(seq 1 15); do
+        ip netns exec "$A_NS" ping -c1 -W1 "$B_VPN" >/dev/null 2>&1 \
+            && { up=1; break; }
+        sleep 1
+    done
+    if [ "$up" = 1 ]; then
+        bench "$label" "$B_VPN"
+    else
+        printf "%-20s SKIP (tunnel did not come up)\n" "$label"
+    fi
+    kill "$A_PID" "$B_PID" 2>/dev/null || true
+    A_PID=""; B_PID=""
+    sleep 0.5
+}
+
 echo "=================================================="
 echo " uvpn data-plane benchmark (${DUR}s per measurement)"
 echo "=================================================="
@@ -169,4 +223,5 @@ for i in $(seq 1 "$ITERS"); do
     sfx=""; [ "$ITERS" -gt 1 ] && sfx=" #$i"
     run_backend "kernel DCO$sfx"  -u LIBDCO_BACKEND
     run_backend "udco$sfx"        LIBDCO_BACKEND=userspace
+    run_stock   "stock userspace$sfx"
 done
