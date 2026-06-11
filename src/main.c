@@ -710,7 +710,15 @@ int main(int argc, char **argv)
 			ssize_t len = recvfrom(ctx.udp_fd, pkt, sizeof(pkt), 0,
 					       (struct sockaddr *)&src,
 					       &srclen);
-			if (len > 0) {
+			/* Data packets belong to the DCO backend: with the
+			 * kernel module they never surface here; with the
+			 * userspace backend dco_rx() consumes them.
+			 */
+			if (len > 0 && (pkt[0] >> P_OPCODE_SHIFT == P_DATA_V2 ||
+					pkt[0] >> P_OPCODE_SHIFT == P_DATA_V1)) {
+				dco_rx(ctx.dco, ctx.udp_fd, pkt, (size_t)len,
+				       (struct sockaddr *)&src, srclen);
+			} else if (len > 0) {
 				int slot = demux(&ctx, pkt, (size_t)len,
 						 (struct sockaddr *)&src,
 						 srclen);
@@ -741,7 +749,14 @@ int main(int argc, char **argv)
 						       sizeof(pkt), 0,
 						       (struct sockaddr *)&src,
 						       &srclen);
-				if (len > 0 && rs->slot >= 0)
+				if (len > 0 &&
+				    (pkt[0] >> P_OPCODE_SHIFT == P_DATA_V2 ||
+				     pkt[0] >> P_OPCODE_SHIFT == P_DATA_V1))
+					dco_rx(ctx.dco, rs->udp_fd, pkt,
+					       (size_t)len,
+					       (struct sockaddr *)&src,
+					       srclen);
+				else if (len > 0 && rs->slot >= 0)
 					session_recv_packet(
 						ctx.slots[rs->slot], pkt,
 						(size_t)len,
