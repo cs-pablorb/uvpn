@@ -35,6 +35,7 @@
 #include "libdco.h"
 #include "config.h"
 #include "log.h"
+#include "platform.h"
 #include "session.h"
 #include "version.h" /* UVPN_GIT, generated at build time */
 
@@ -124,6 +125,7 @@ static int create_udp_socket(int port, int *family)
 		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 		if (bind(fd, (struct sockaddr *)&any6, sizeof(any6)) == 0) {
 			*family = AF_INET6;
+			platform->socket_created(fd);
 			return fd;
 		}
 		close(fd);
@@ -146,6 +148,7 @@ static int create_udp_socket(int port, int *family)
 		close(fd);
 		return -1;
 	}
+	platform->socket_created(fd);
 	*family = AF_INET;
 	return fd;
 }
@@ -156,30 +159,12 @@ static int create_udp_socket(int port, int *family)
 
 static int configure_local_tun(const struct args *a)
 {
-	char cmd[256];
-
-	if (a->local_vpn4) {
-		snprintf(cmd, sizeof(cmd), "ip addr add %s/32 dev %s",
-			 a->local_vpn4, a->dev);
-		if (system(cmd) != 0) {
-			logmsg("uvpn: failed: %s\n", cmd);
-			return -1;
-		}
-	}
-	if (a->local_vpn6) {
-		snprintf(cmd, sizeof(cmd), "ip addr add %s/128 dev %s",
-			 a->local_vpn6, a->dev);
-		if (system(cmd) != 0) {
-			logmsg("uvpn: failed: %s\n", cmd);
-			return -1;
-		}
-	}
-	snprintf(cmd, sizeof(cmd), "ip link set dev %s up", a->dev);
-	if (system(cmd) != 0) {
-		logmsg("uvpn: failed: %s\n", cmd);
+	if (a->local_vpn4 && platform->addr_add(a->dev, a->local_vpn4, 32) != 0)
 		return -1;
-	}
-	return 0;
+	if (a->local_vpn6 &&
+	    platform->addr_add(a->dev, a->local_vpn6, 128) != 0)
+		return -1;
+	return platform->link_up(a->dev);
 }
 
 /* ------------------------------------------------------------------ */
@@ -558,7 +543,7 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
 
-int main(int argc, char **argv)
+int uvpn_main(int argc, char **argv)
 {
 	struct args a;
 
@@ -572,6 +557,18 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+
+	if (a.tun_fd >= 0) {
+		/* Managed-tun mode: the embedder created (and configures)
+		 * the tunnel device; run the userspace data plane over its
+		 * fd and report config via "managed-tun:" log lines instead
+		 * of touching the system (see platform.h).
+		 */
+		platform_use_managed_tun();
+		setenv("LIBDCO_BACKEND", "userspace", 1);
+		dco_userspace_set_tun_fd(a.tun_fd);
+		logmsg("uvpn: managed-tun mode, fd %d\n", a.tun_fd);
+	}
 
 	static struct app_ctx ctx;
 
@@ -838,3 +835,19 @@ err_dco:
 	dco_free(ctx.dco);
 	return 0;
 }
+
+/* Embedding API (JNI bridge): ask the main loop to exit cleanly — sessions
+ * are torn down (sending the EXIT notify) and the DCO context freed.
+ * Async-signal-safe and callable from any thread.
+ */
+void uvpn_request_stop(void)
+{
+	g_stop = 1;
+}
+
+#ifndef UVPN_NO_MAIN
+int main(int argc, char **argv)
+{
+	return uvpn_main(argc, argv);
+}
+#endif

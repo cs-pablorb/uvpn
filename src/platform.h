@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+/*
+ * uvpn — platform operations (tun/route configuration, socket hooks)
+ *
+ * Everything uvpn does to the system besides moving packets goes through
+ * this table, so an embedder can take those duties over.  Two built-in
+ * implementations:
+ *
+ *   - the default ("ip" ops): shell out to ip(8), exactly the historical
+ *     behaviour of the standalone Linux daemon;
+ *
+ *   - managed-tun ops (--tun-fd): the tunnel device is created, configured
+ *     and owned by the embedder (e.g. Android VpnService + Builder), so
+ *     address/route/link calls don't touch the system — they only emit
+ *     parseable "managed-tun:" log lines, which are the embedder's signal
+ *     to apply the corresponding configuration (a JNI bridge forwards them
+ *     as callbacks; a test harness reads them from the log).
+ *
+ * socket_created() fires for every UDP transport socket right after
+ * bind(): an Android embedder must VpnService.protect() the fd there so
+ * tunnel transport escapes the VPN's own routes.
+ *
+ * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ */
+#ifndef UVPN_PLATFORM_H
+#define UVPN_PLATFORM_H
+
+#include <stdbool.h>
+
+struct platform_ops {
+	/* bring the tunnel device up */
+	int (*link_up)(const char *ifname);
+
+	/* add/remove an address on the tunnel device */
+	int (*addr_add)(const char *ifname, const char *addr, int prefix);
+	int (*addr_del)(const char *ifname, const char *addr, int prefix);
+
+	/* add/remove a host/prefix route via the tunnel device; @src is an
+	 * optional source-address hint (may be NULL)
+	 */
+	int (*route_add)(const char *ifname, const char *dst, int prefix,
+			 const char *src);
+	int (*route_del)(const char *ifname, const char *dst, int prefix);
+
+	/* a UDP transport socket was created and bound */
+	void (*socket_created)(int fd);
+};
+
+/* The active table; never NULL (defaults to the "ip" ops). */
+extern const struct platform_ops *platform;
+
+/* Select the built-in managed-tun ops (see above). */
+void platform_use_managed_tun(void);
+
+/* Install a custom table (embedder/JNI); pass NULL to restore defaults. */
+void platform_set_ops(const struct platform_ops *ops);
+
+#endif /* UVPN_PLATFORM_H */

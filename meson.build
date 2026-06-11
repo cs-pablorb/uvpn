@@ -39,6 +39,7 @@ endif
 
 uvpn_sources = [
     'src/main.c',
+    'src/platform.c',
     'src/config.c',
     'src/reliable.c',
     'src/tls_wrap.c',

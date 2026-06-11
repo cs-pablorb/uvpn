@@ -22,4 +22,14 @@ void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void plogmsg(const char *peer, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
 
+/*
+ * Embedding: redirect all log output to @fn instead of stderr (NULL
+ * restores stderr).  @line is the formatted message without a timestamp
+ * — the "<peer>: " prefix is included, the trailing '\n' is kept as in
+ * the format string.  Used by the Android JNI bridge to forward lines to
+ * logcat and the app.
+ */
+typedef void (*log_sink_fn)(const char *line, void *user_data);
+void log_set_sink(log_sink_fn fn, void *user_data);
+
 #endif /* UVPN_LOG_H */

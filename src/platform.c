@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MPL-2.0
+/*
+ * uvpn — platform operations: default ip(8) implementation and the
+ * managed-tun (embedder-owned device) implementation
+ *
+ * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "log.h"
+#include "platform.h"
+
+/* ------------------------------------------------------------------ */
+/* Default ops: shell out to ip(8), the standalone-daemon behaviour     */
+/* ------------------------------------------------------------------ */
+
+static int run(const char *cmd)
+{
+	int ret = system(cmd);
+
+	if (ret != 0)
+		logmsg("uvpn: failed: %s\n", cmd);
+	return ret == 0 ? 0 : -1;
+}
+
+static int ip_link_up(const char *ifname)
+{
+	char cmd[160];
+
+	snprintf(cmd, sizeof(cmd), "ip link set dev %s up", ifname);
+	return run(cmd);
+}
+
+static int ip_addr_add(const char *ifname, const char *addr, int prefix)
+{
+	char cmd[192];
+
+	snprintf(cmd, sizeof(cmd), "ip addr add %s/%d dev %s", addr, prefix,
+		 ifname);
+	return run(cmd);
+}
+
+static int ip_addr_del(const char *ifname, const char *addr, int prefix)
+{
+	char cmd[192];
+
+	snprintf(cmd, sizeof(cmd), "ip addr del %s/%d dev %s", addr, prefix,
+		 ifname);
+	return run(cmd);
+}
+
+static int ip_route_add(const char *ifname, const char *dst, int prefix,
+			const char *src)
+{
+	char cmd[224];
+
+	snprintf(cmd, sizeof(cmd), "ip route add %s/%d dev %s%s%s", dst,
+		 prefix, ifname, src ? " src " : "", src ? src : "");
+	return run(cmd);
+}
+
+static int ip_route_del(const char *ifname, const char *dst, int prefix)
+{
+	char cmd[192];
+
+	snprintf(cmd, sizeof(cmd), "ip route del %s/%d dev %s", dst, prefix,
+		 ifname);
+	return run(cmd);
+}
+
+static void ip_socket_created(int fd)
+{
+	(void)fd; /* nothing to do on plain Linux */
+}
+
+static const struct platform_ops ip_ops = {
+	.link_up = ip_link_up,
+	.addr_add = ip_addr_add,
+	.addr_del = ip_addr_del,
+	.route_add = ip_route_add,
+	.route_del = ip_route_del,
+	.socket_created = ip_socket_created,
+};
+
+/* ------------------------------------------------------------------ */
+/* Managed-tun ops: the embedder owns the device — report, don't act    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * One parseable line per event.  An embedder watching the log (or a JNI
+ * bridge overriding the table) translates these into its own facility,
+ * e.g. VpnService.Builder.addAddress()/addRoute() on Android.
+ */
+
+static int mt_link_up(const char *ifname)
+{
+	logmsg("managed-tun: link-up %s\n", ifname);
+	return 0;
+}
+
+static int mt_addr_add(const char *ifname, const char *addr, int prefix)
+{
+	logmsg("managed-tun: addr-add %s %s/%d\n", ifname, addr, prefix);
+	return 0;
+}
+
+static int mt_addr_del(const char *ifname, const char *addr, int prefix)
+{
+	logmsg("managed-tun: addr-del %s %s/%d\n", ifname, addr, prefix);
+	return 0;
+}
+
+static int mt_route_add(const char *ifname, const char *dst, int prefix,
+			const char *src)
+{
+	logmsg("managed-tun: route-add %s %s/%d%s%s\n", ifname, dst, prefix,
+	       src ? " src " : "", src ? src : "");
+	return 0;
+}
+
+static int mt_route_del(const char *ifname, const char *dst, int prefix)
+{
+	logmsg("managed-tun: route-del %s %s/%d\n", ifname, dst, prefix);
+	return 0;
+}
+
+static void mt_socket_created(int fd)
+{
+	/* the embedder must protect()/police this fd; the log line carries
+	 * the fd number for harnesses, a JNI bridge overrides the table
+	 */
+	logmsg("managed-tun: socket-created %d\n", fd);
+}
+
+static const struct platform_ops managed_tun_ops = {
+	.link_up = mt_link_up,
+	.addr_add = mt_addr_add,
+	.addr_del = mt_addr_del,
+	.route_add = mt_route_add,
+	.route_del = mt_route_del,
+	.socket_created = mt_socket_created,
+};
+
+/* ------------------------------------------------------------------ */
+
+const struct platform_ops *platform = &ip_ops;
+
+void platform_use_managed_tun(void)
+{
+	platform = &managed_tun_ops;
+}
+
+void platform_set_ops(const struct platform_ops *ops)
+{
+	platform = ops ? ops : &ip_ops;
+}

@@ -26,6 +26,7 @@
 
 #include "libdco.h"
 #include "log.h"
+#include "platform.h"
 #include "session.h"
 
 /* Index used to attach the session pointer to the SSL_CTX */
@@ -545,8 +546,7 @@ static int km2_read(struct session *sess)
 static void peer_route(struct session *sess, bool add, const char *ip,
 		       int prefix)
 {
-	char src[80] = "";
-	char cmd[192];
+	int ret;
 
 	if (add) {
 		const char *psrc =
@@ -555,14 +555,13 @@ static void peer_route(struct session *sess, bool add, const char *ip,
 						      NULL) :
 				(sess->addr4_pushed ? sess->pushed_addr4 :
 						      NULL);
-		if (psrc)
-			snprintf(src, sizeof(src), " src %s", psrc);
+		ret = platform->route_add(sess->cfg.ifname, ip, prefix, psrc);
+	} else {
+		ret = platform->route_del(sess->cfg.ifname, ip, prefix);
 	}
-
-	snprintf(cmd, sizeof(cmd), "ip route %s %s/%d dev %s%s",
-		 add ? "add" : "del", ip, prefix, sess->cfg.ifname, src);
-	if (system(cmd) != 0)
-		plogmsg(sess->peer_name, "warning: '%s' failed\n", cmd);
+	if (ret != 0)
+		plogmsg(sess->peer_name, "warning: route %s %s/%d failed\n",
+			add ? "add" : "del", ip, prefix);
 }
 
 /* ------------------------------------------------------------------ */
@@ -770,8 +769,6 @@ static int netmask_to_prefix(const char *mask)
 static void pull_set_addr(struct session *sess, bool v6, const char *addr,
 			  int prefix)
 {
-	char cmd[160];
-
 	if (v6) {
 		snprintf(sess->pushed_addr6, sizeof(sess->pushed_addr6), "%s",
 			 addr);
@@ -784,10 +781,9 @@ static void pull_set_addr(struct session *sess, bool v6, const char *addr,
 		sess->addr4_pushed = true;
 	}
 
-	snprintf(cmd, sizeof(cmd), "ip addr add %s/%d dev %s", addr, prefix,
-		 sess->cfg.ifname);
-	if (system(cmd) != 0)
-		plogmsg(sess->peer_name, "warning: '%s' failed\n", cmd);
+	if (platform->addr_add(sess->cfg.ifname, addr, prefix) != 0)
+		plogmsg(sess->peer_name, "warning: addr add %s/%d failed\n",
+			addr, prefix);
 }
 
 /*
@@ -985,23 +981,19 @@ void session_teardown(struct session *sess, bool from_kernel)
 	 * may be assigned different ones
 	 */
 	if (sess->addr4_pushed) {
-		char cmd[160];
-
-		snprintf(cmd, sizeof(cmd), "ip addr del %s/%d dev %s",
-			 sess->pushed_addr4, sess->pushed_prefix4,
-			 sess->cfg.ifname);
-		if (system(cmd) != 0)
-			plogmsg(sess->peer_name, "warning: '%s' failed\n", cmd);
+		if (platform->addr_del(sess->cfg.ifname, sess->pushed_addr4,
+				       sess->pushed_prefix4) != 0)
+			plogmsg(sess->peer_name,
+				"warning: addr del %s/%d failed\n",
+				sess->pushed_addr4, sess->pushed_prefix4);
 		sess->addr4_pushed = false;
 	}
 	if (sess->addr6_pushed) {
-		char cmd[160];
-
-		snprintf(cmd, sizeof(cmd), "ip addr del %s/%d dev %s",
-			 sess->pushed_addr6, sess->pushed_prefix6,
-			 sess->cfg.ifname);
-		if (system(cmd) != 0)
-			plogmsg(sess->peer_name, "warning: '%s' failed\n", cmd);
+		if (platform->addr_del(sess->cfg.ifname, sess->pushed_addr6,
+				       sess->pushed_prefix6) != 0)
+			plogmsg(sess->peer_name,
+				"warning: addr del %s/%d failed\n",
+				sess->pushed_addr6, sess->pushed_prefix6);
 		sess->addr6_pushed = false;
 	}
 

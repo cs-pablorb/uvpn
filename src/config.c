@@ -222,6 +222,16 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		 */
 		a->pull = 1;
 		return 0;
+	} else if (!strcmp(opt, "tun-fd")) {
+		/* Managed-tun mode: run the data plane over this externally
+		 * created and configured tun fd instead of creating/owning
+		 * the device.  Used when embedding uvpn (Android VpnService:
+		 * the fd from establish().detachFd()); implies the userspace
+		 * libdco backend.  See struct platform_ops.
+		 */
+		NEED(1);
+		a->tun_fd = atoi(rest[0]);
+		return 1;
 	}
 
 	return OPT_UNKNOWN;
@@ -442,6 +452,7 @@ int parse_args(int argc, char **argv, struct args *a)
 	a->keepalive_interval = 10;
 	a->keepalive_timeout = 60;
 	a->reneg_sec = 3600;
+	a->tun_fd = -1;
 
 	for (int i = 1; i < argc; i++) {
 		if (strncmp(argv[i], "--", 2) != 0) {

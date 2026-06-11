@@ -44,6 +44,7 @@ struct args {
 	int keepalive_timeout;
 	int reneg_sec;
 	int pull; /* request/apply server-pushed options */
+	int tun_fd; /* >= 0: externally-owned tun fd (managed-tun mode) */
 };
 
 /*
