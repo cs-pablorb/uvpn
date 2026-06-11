@@ -61,6 +61,13 @@ struct session_cfg {
 	const uint8_t (*peer_fingerprints)[32];
 	int peer_fingerprint_count;
 
+	/* auth-user-pass credentials announced in key_method_2 (pull mode);
+	 * NULL = send empty strings.  A server-pushed auth-token replaces
+	 * the password on renegotiations (see struct session).
+	 */
+	const char *auth_user;
+	const char *auth_pass;
+
 	/* tls-crypt keys.  Both directional variants are provided so a
 	 * session can flip its role (and thus its key direction) on a
 	 * simultaneous open — two peers each configured to initiate toward
@@ -214,6 +221,28 @@ struct session {
 	char peer_vpn6_str[INET6_ADDRSTRLEN];
 	bool route4_installed;
 	bool route6_installed;
+
+	/* Server-pushed auth-token (and optional auth-token-user): used in
+	 * place of the configured password (username) in the key_method_2
+	 * of every later renegotiation, exactly like stock OpenVPN.
+	 */
+	char auth_token[256];
+	bool auth_token_set;
+	char auth_token_user[128];
+	bool auth_token_user_set;
+
+	/* Server-pushed routes ("route"/"route-ipv6"), installed with the
+	 * data channel and removed at teardown
+	 */
+#define MAX_PUSHED_ROUTES 16
+	struct pushed_route {
+		char dst[INET6_ADDRSTRLEN];
+		int prefix;
+		bool installed;
+	} pushed_routes[MAX_PUSHED_ROUTES];
+	int pushed_route_count;
+	bool redirect_gw; /* server pushed redirect-gateway */
+	bool configured_reported; /* platform->configured() fired */
 
 	/* Start of the current negotiation (session creation or rekey),
 	 * for handshake-age timeouts

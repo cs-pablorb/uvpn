@@ -134,6 +134,8 @@ ip netns exec "$SRV_NS" "$OPENVPN_BIN" \
     --peer-fingerprint "$(sed 's/^SHA256://' "$CERTS_DIR/nodeA.fp")" \
     --tls-crypt "$CERTS_DIR/tc.key" \
     --data-ciphers AES-256-GCM \
+    --push "route 172.16.99.0 255.255.255.0" \
+    --push "dhcp-option DNS 10.97.0.1" \
     --keepalive 2 10 \
     --disable-dco \
     --verb 3 \
@@ -161,9 +163,9 @@ CLI_PID=$!
 # --- wait for uvpn to report the pushed configuration --------------- #
 echo "[managed-tun] Waiting for the pushed config to be reported (up to ${CONNECT_TIMEOUT}s)..."
 deadline=$(( $(date +%s) + CONNECT_TIMEOUT ))
-while ! grep -q "managed-tun: route-add" "$CLI_LOG" 2>/dev/null; do
+while ! grep -q "managed-tun: configured" "$CLI_LOG" 2>/dev/null; do
     [ "$(date +%s)" -lt "$deadline" ] \
-        || { echo "[managed-tun] ERROR: no managed-tun route-add within ${CONNECT_TIMEOUT}s"; exit 1; }
+        || { echo "[managed-tun] ERROR: no managed-tun configured report within ${CONNECT_TIMEOUT}s"; exit 1; }
     kill -0 "$CLI_PID" 2>/dev/null \
         || { echo "[managed-tun] ERROR: uvpn died"; exit 1; }
     sleep 0.5
@@ -197,6 +199,16 @@ ip netns exec "$CLI_NS" ip route add "$ROUTE" dev "$TUN_IF" src "${ADDR%%/*}"
 [ "${ADDR%%/*}" = "$CLI_VPN" ] \
     || { echo "[managed-tun] ERROR: pushed addr $ADDR != expected $CLI_VPN"; exit 1; }
 
+# server-pushed route, DNS and the one-shot configured signal
+grep -q "managed-tun: route-add $TUN_IF 172.16.99.0/24" "$CLI_LOG" \
+    || { echo "[managed-tun] ERROR: pushed route not reported"; exit 1; }
+grep -q "managed-tun: dns-add 10.97.0.1" "$CLI_LOG" \
+    || { echo "[managed-tun] ERROR: pushed DNS not reported"; exit 1; }
+[ "$(grep -c "managed-tun: configured" "$CLI_LOG")" = 1 ] \
+    || { echo "[managed-tun] ERROR: configured signal missing or repeated"; exit 1; }
+echo "[managed-tun] pushed route + DNS + configured reported."
+ip netns exec "$CLI_NS" ip route add 172.16.99.0/24 dev "$TUN_IF" src "${ADDR%%/*}"
+
 # --- data plane ------------------------------------------------------ #
 echo
 echo "[managed-tun] --- Data plane (bidirectional) ---"
@@ -221,4 +233,6 @@ grep -q "managed-tun: addr-del" "$CLI_LOG" \
     || { echo "[managed-tun] ERROR: no addr-del report at teardown"; exit 1; }
 grep -q "managed-tun: route-del" "$CLI_LOG" \
     || { echo "[managed-tun] ERROR: no route-del report at teardown"; exit 1; }
+grep -q "managed-tun: route-del $TUN_IF 172.16.99.0/24" "$CLI_LOG" \
+    || { echo "[managed-tun] ERROR: pushed route not removed at teardown"; exit 1; }
 echo "[managed-tun] teardown reported addr-del/route-del."

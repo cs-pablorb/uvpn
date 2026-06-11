@@ -57,6 +57,10 @@
 
 static volatile sig_atomic_t g_stop;
 
+/* auth-user-pass credentials, loaded once at startup (auth_creds_load) */
+static char g_auth_user[128];
+static char g_auth_pass[256];
+
 static void on_signal(int sig)
 {
 	(void)sig;
@@ -310,6 +314,8 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.keepalive_timeout = ctx->args->keepalive_timeout,
 		.reneg_sec = ctx->args->reneg_sec,
 		.pull = rs != NULL,
+		.auth_user = g_auth_user[0] ? g_auth_user : NULL,
+		.auth_pass = g_auth_user[0] ? g_auth_pass : NULL,
 	};
 	memcpy(&cfg.peer_addr, peer, plen);
 
@@ -566,12 +572,69 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 }
 
 /* ------------------------------------------------------------------ */
+/* auth-user-pass credentials (two lines: username, password)           */
+/* ------------------------------------------------------------------ */
+
+static void auth_creds_parse(const char *text)
+{
+	/* first line: username, second line: password */
+	const char *nl = strchr(text, '\n');
+
+	if (!nl)
+		return;
+	size_t ulen = (size_t)(nl - text);
+
+	if (ulen >= sizeof(g_auth_user))
+		ulen = sizeof(g_auth_user) - 1;
+	memcpy(g_auth_user, text, ulen);
+	g_auth_user[ulen] = '\0';
+
+	const char *pw = nl + 1;
+	size_t plen = strcspn(pw, "\r\n");
+
+	if (plen >= sizeof(g_auth_pass))
+		plen = sizeof(g_auth_pass) - 1;
+	memcpy(g_auth_pass, pw, plen);
+	g_auth_pass[plen] = '\0';
+}
+
+static int auth_creds_load(const struct args *a)
+{
+	if (a->auth_user_pass_inline) {
+		auth_creds_parse(a->auth_user_pass_inline);
+	} else if (a->auth_user_pass_file) {
+		FILE *f = fopen(a->auth_user_pass_file, "r");
+		char buf[512];
+		size_t n;
+
+		if (!f) {
+			logmsg("uvpn: cannot open auth-user-pass file %s\n",
+			       a->auth_user_pass_file);
+			return -1;
+		}
+		n = fread(buf, 1, sizeof(buf) - 1, f);
+		fclose(f);
+		buf[n] = '\0';
+		auth_creds_parse(buf);
+	}
+	if ((a->auth_user_pass_inline || a->auth_user_pass_file) &&
+	    !g_auth_user[0]) {
+		logmsg("uvpn: auth-user-pass: no credentials found (need two lines: user, pass)\n");
+		return -1;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
 
 int uvpn_main(int argc, char **argv)
 {
 	struct args a;
+
+	/* re-entry (embedded engine restart): clear a previous stop request */
+	g_stop = 0;
 
 	logmsg("uvpn " UVPN_VERSION "+" UVPN_GIT
 	       " starting up — mesh OpenVPN control channel over kernel DCO\n");
@@ -583,6 +646,9 @@ int uvpn_main(int argc, char **argv)
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+
+	if (auth_creds_load(&a) < 0)
+		return 1;
 
 	if (a.tun_fd >= 0) {
 		/* Managed-tun mode: the embedder created (and configures)

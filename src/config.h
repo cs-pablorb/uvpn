@@ -45,6 +45,12 @@ struct args {
 	int reneg_sec;
 	int pull; /* request/apply server-pushed options */
 	int tun_fd; /* >= 0: externally-owned tun fd (managed-tun mode) */
+	/* auth-user-pass: credentials file (two lines: user, pass) or the
+	 * inline <auth-user-pass> block (same two lines; a uvpn extension —
+	 * stock has no inline form).  Inline wins when both are set.
+	 */
+	const char *auth_user_pass_file;
+	const char *auth_user_pass_inline;
 };
 
 /*

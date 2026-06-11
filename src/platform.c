@@ -75,12 +75,35 @@ static void ip_socket_created(int fd)
 	(void)fd; /* nothing to do on plain Linux */
 }
 
+static void ip_dns_add(const char *addr)
+{
+	/* resolv.conf/resolved integration is out of scope for the
+	 * standalone daemon */
+	logmsg("uvpn: ignoring pushed DNS %s (unsupported here)\n", addr);
+}
+
+static void ip_redirect_gateway(const char *ifname)
+{
+	/* replacing the host's default route (incl. the bypass route to
+	 * the VPN server) is deliberately not done by the daemon */
+	logmsg("uvpn: ignoring pushed redirect-gateway via %s (unsupported here)\n",
+	       ifname);
+}
+
+static void ip_configured(const char *ifname)
+{
+	(void)ifname; /* the device is configured in place; nothing to do */
+}
+
 static const struct platform_ops ip_ops = {
 	.link_up = ip_link_up,
 	.addr_add = ip_addr_add,
 	.addr_del = ip_addr_del,
 	.route_add = ip_route_add,
 	.route_del = ip_route_del,
+	.dns_add = ip_dns_add,
+	.redirect_gateway = ip_redirect_gateway,
+	.configured = ip_configured,
 	.socket_created = ip_socket_created,
 };
 
@@ -134,12 +157,30 @@ static void mt_socket_created(int fd)
 	logmsg("managed-tun: socket-created %d\n", fd);
 }
 
+static void mt_dns_add(const char *addr)
+{
+	logmsg("managed-tun: dns-add %s\n", addr);
+}
+
+static void mt_redirect_gateway(const char *ifname)
+{
+	logmsg("managed-tun: redirect-gateway %s\n", ifname);
+}
+
+static void mt_configured(const char *ifname)
+{
+	logmsg("managed-tun: configured %s\n", ifname);
+}
+
 static const struct platform_ops managed_tun_ops = {
 	.link_up = mt_link_up,
 	.addr_add = mt_addr_add,
 	.addr_del = mt_addr_del,
 	.route_add = mt_route_add,
 	.route_del = mt_route_del,
+	.dns_add = mt_dns_add,
+	.redirect_gateway = mt_redirect_gateway,
+	.configured = mt_configured,
 	.socket_created = mt_socket_created,
 };
 

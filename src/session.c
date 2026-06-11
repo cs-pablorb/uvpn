@@ -21,6 +21,7 @@
 
 #include <openssl/err.h>
 #include <openssl/rand.h>
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -253,7 +254,7 @@ static void flush_tls_output(struct session *sess)
  */
 static int km2_write(struct session *sess)
 {
-	uint8_t buf[512];
+	uint8_t buf[1024];
 	size_t pos = 0;
 
 	/* km2 introducer: literal uint32 zero + key-method byte */
@@ -297,11 +298,30 @@ static int km2_write(struct session *sess)
 	memcpy(buf + pos, opts, opts_len);
 	pos += opts_len;
 
-	/* Empty username and password (no auth-user-pass support) */
-	if (pos + 4 > sizeof(buf))
-		return -1;
-	memset(buf + pos, 0, 4);
-	pos += 4;
+	/* Username and password (auth-user-pass), length-prefixed with the
+	 * NUL included, empty (len 0) when unconfigured.  After the server
+	 * pushed an auth-token it replaces the password — and auth-token-user
+	 * the username — on every later renegotiation, as in stock.
+	 */
+	const char *user = sess->auth_token_user_set ? sess->auth_token_user :
+						       sess->cfg.auth_user;
+	const char *pass = sess->auth_token_set ? sess->auth_token :
+						  sess->cfg.auth_pass;
+
+	for (int cred = 0; cred < 2; cred++) {
+		const char *v = cred == 0 ? user : pass;
+		uint16_t vlen = v ? (uint16_t)(strlen(v) + 1) : 0;
+		uint16_t vnet = htons(vlen);
+
+		if (pos + 2 + vlen > sizeof(buf))
+			return -1;
+		memcpy(buf + pos, &vnet, 2);
+		pos += 2;
+		if (vlen) {
+			memcpy(buf + pos, v, vlen);
+			pos += vlen;
+		}
+	}
 
 	/*
 	 * Peer-info:
@@ -697,6 +717,33 @@ static int install_keys(struct session *sess)
 		sess->route6_installed = true;
 	}
 
+	/* Server-pushed routes ride on the same trigger; the assigned
+	 * address serves as the source hint, like the host routes
+	 */
+	for (int i = 0; i < sess->pushed_route_count; i++) {
+		struct pushed_route *r = &sess->pushed_routes[i];
+
+		if (r->installed)
+			continue;
+		if (platform->route_add(sess->cfg.ifname, r->dst, r->prefix,
+					sess->addr4_pushed &&
+							!strchr(r->dst, ':') ?
+						sess->pushed_addr4 :
+						NULL) == 0)
+			r->installed = true;
+	}
+	if (sess->redirect_gw)
+		platform->redirect_gateway(sess->cfg.ifname);
+
+	/* One-shot: the tunnel configuration for this session is complete
+	 * (address, routes, DNS all reported/installed) — the signal an
+	 * embedder establishes its device on
+	 */
+	if (!sess->configured_reported) {
+		platform->configured(sess->cfg.ifname);
+		sess->configured_reported = true;
+	}
+
 	return 0;
 }
 
@@ -805,6 +852,29 @@ static void pull_set_addr(struct session *sess, bool v6, const char *addr,
  * them there is no data plane.  Returns 0 on success, -1 on a fatal
  * problem.
  */
+/* Queue a pushed route for installation alongside the data channel */
+static void pull_add_route(struct session *sess, const char *dst, int prefix)
+{
+	struct in_addr a4;
+	struct in6_addr a6;
+
+	if (prefix < 0 || sess->pushed_route_count >= MAX_PUSHED_ROUTES ||
+	    (inet_pton(AF_INET, dst, &a4) != 1 &&
+	     inet_pton(AF_INET6, dst, &a6) != 1)) {
+		plogmsg(sess->peer_name,
+			"pull: ignoring unusable pushed route '%s/%d'\n", dst,
+			prefix);
+		return;
+	}
+
+	struct pushed_route *r =
+		&sess->pushed_routes[sess->pushed_route_count++];
+
+	snprintf(r->dst, sizeof(r->dst), "%s", dst);
+	r->prefix = prefix;
+	r->installed = false;
+}
+
 static int apply_push_reply(struct session *sess, char *opts)
 {
 	char ip[64] = "", mask[64] = ""; /* IPv4 ifconfig */
@@ -882,6 +952,55 @@ static int apply_push_reply(struct session *sess, char *opts)
 			sess->cfg.keepalive_timeout = atoi(o + 13);
 		} else if (!strncmp(o, "ping ", 5)) {
 			sess->cfg.keepalive_interval = atoi(o + 5);
+		} else if (!strncmp(o, "auth-token ", 11)) {
+			snprintf(sess->auth_token, sizeof(sess->auth_token),
+				 "%s", o + 11);
+			sess->auth_token_set = true;
+		} else if (!strncmp(o, "auth-token-user ", 16)) {
+			/* base64-encoded username for token renegotiations */
+			int dlen = EVP_DecodeBlock(
+				(uint8_t *)sess->auth_token_user,
+				(const uint8_t *)(o + 16),
+				(int)strlen(o + 16));
+
+			if (dlen > 0 &&
+			    dlen < (int)sizeof(sess->auth_token_user)) {
+				/* EVP_DecodeBlock keeps padding NULs; the
+				 * string is NUL-terminated either way
+				 */
+				sess->auth_token_user[dlen] = '\0';
+				sess->auth_token_user_set = true;
+			}
+		} else if (!strncmp(o, "route ", 6)) {
+			/* "route NETWORK [NETMASK [GATEWAY]]" — installed as
+			 * an interface route; the gateway is the tun peer
+			 */
+			char net[64] = "", nm[64] = "255.255.255.255";
+
+			if (sscanf(o + 6, "%63s %63s", net, nm) >= 1)
+				pull_add_route(sess, net,
+					       netmask_to_prefix(nm));
+		} else if (!strncmp(o, "route-ipv6 ", 11)) {
+			/* "route-ipv6 PREFIX/PLEN [GATEWAY]" */
+			char pfx[80] = "";
+
+			if (sscanf(o + 11, "%79s", pfx) == 1) {
+				char *slash = strchr(pfx, '/');
+				int plen = 128;
+
+				if (slash) {
+					*slash = '\0';
+					plen = atoi(slash + 1);
+				}
+				pull_add_route(sess, pfx, plen);
+			}
+		} else if (!strncmp(o, "dhcp-option DNS ", 16) ||
+			   !strncmp(o, "dhcp-option DNS6 ", 17)) {
+			const char *addr = o + (o[15] == ' ' ? 16 : 17);
+
+			platform->dns_add(addr);
+		} else if (!strncmp(o, "redirect-gateway", 16)) {
+			sess->redirect_gw = true;
 		}
 		/* anything else: ignored */
 	}
@@ -975,6 +1094,15 @@ void session_teardown(struct session *sess, bool from_kernel)
 	if (sess->route6_installed) {
 		peer_route(sess, false, sess->peer_vpn6_str, 128);
 		sess->route6_installed = false;
+	}
+	for (int i = 0; i < sess->pushed_route_count; i++) {
+		struct pushed_route *r = &sess->pushed_routes[i];
+
+		if (r->installed) {
+			platform->route_del(sess->cfg.ifname, r->dst,
+					    r->prefix);
+			r->installed = false;
+		}
 	}
 
 	/* Remove the address(es) installed from a PUSH_REPLY: a reconnect

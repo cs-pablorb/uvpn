@@ -42,6 +42,19 @@ struct platform_ops {
 			 const char *src);
 	int (*route_del)(const char *ifname, const char *dst, int prefix);
 
+	/* a server-pushed DNS server (no teardown counterpart: Linux ops
+	 * ignore it, an embedder's device dies with its fd)
+	 */
+	void (*dns_add)(const char *addr);
+
+	/* server pushed redirect-gateway: all traffic belongs in the tunnel */
+	void (*redirect_gateway)(const char *ifname);
+
+	/* one-shot per session: address/routes/DNS are all reported — the
+	 * signal an embedder establishes its device on
+	 */
+	void (*configured)(const char *ifname);
+
 	/* a UDP transport socket was created and bound */
 	void (*socket_created)(int fd);
 };

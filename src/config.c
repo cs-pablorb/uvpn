@@ -222,6 +222,15 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		 */
 		a->pull = 1;
 		return 0;
+	} else if (!strcmp(opt, "auth-user-pass")) {
+		/* optional FILE argument; bare form expects the credentials
+		 * inline (<auth-user-pass> block) or injected by an embedder
+		 */
+		if (nrest >= 1) {
+			a->auth_user_pass_file = rest[0];
+			return 1;
+		}
+		return 0;
 	} else if (!strcmp(opt, "tun-fd")) {
 		/* Managed-tun mode: run the data plane over this externally
 		 * created and configured tun fd instead of creating/owning
@@ -253,6 +262,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		a->key_inline = content;
 	} else if (!strcmp(tag, "tls-crypt")) {
 		a->tls_crypt_inline = content;
+	} else if (!strcmp(tag, "auth-user-pass")) {
+		a->auth_user_pass_inline = content;
 	} else if (!strcmp(tag, "peer-fingerprint")) {
 		/* One fingerprint per line (OpenVPN 2.6 block form) */
 		char *save = NULL;
