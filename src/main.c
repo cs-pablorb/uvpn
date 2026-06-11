@@ -91,9 +91,35 @@ static int resolve_remote(const char *host, int port, int family,
 	struct addrinfo *res = NULL;
 	int err = getaddrinfo(host, port_str, &hints, &res);
 
+	if (err && family == AF_INET6) {
+		/* Android's bionic rejects AI_V4MAPPED (EAI_BADFLAGS) and
+		 * other libcs may simply not implement it: resolve
+		 * unconstrained and v4-map an IPv4 result by hand below.
+		 */
+		hints.ai_family = AF_UNSPEC;
+		hints.ai_flags = 0;
+		err = getaddrinfo(host, port_str, &hints, &res);
+	}
 	if (err) {
 		plogmsg(host, "cannot resolve: %s\n", gai_strerror(err));
 		return -1;
+	}
+
+	if (family == AF_INET6 && res->ai_family == AF_INET) {
+		/* manual ::ffff:a.b.c.d mapping for the dual-stack socket */
+		const struct sockaddr_in *v4 =
+			(const struct sockaddr_in *)res->ai_addr;
+		struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)addr;
+
+		memset(v6, 0, sizeof(*v6));
+		v6->sin6_family = AF_INET6;
+		v6->sin6_port = v4->sin_port;
+		v6->sin6_addr.s6_addr[10] = 0xff;
+		v6->sin6_addr.s6_addr[11] = 0xff;
+		memcpy(&v6->sin6_addr.s6_addr[12], &v4->sin_addr, 4);
+		*addrlen = sizeof(*v6);
+		freeaddrinfo(res);
+		return 0;
 	}
 
 	memcpy(addr, res->ai_addr, res->ai_addrlen);
