@@ -233,6 +233,12 @@ struct app_ctx {
 	int udp_family; /* AF_INET or AF_INET6 (dual-stack) */
 	dco_context_t *dco;
 	struct tls_wrap_key initiator_key, responder_key;
+
+	/* Per-poll traffic accumulator: zeroed before each stats poll, then
+	 * summed across the active peers by on_peer_stats()
+	 */
+	uint64_t stats_rx_bytes, stats_tx_bytes;
+	uint64_t stats_rx_pkts, stats_tx_pkts;
 };
 
 static int find_free_slot(const struct app_ctx *ctx)
@@ -401,6 +407,21 @@ static int slot_by_peer_id(const struct app_ctx *ctx, uint32_t peer_id)
 		if (ctx->slots[i] && ctx->slots[i]->cfg.dco_peer_id == peer_id)
 			return i;
 	return -1;
+}
+
+/* Fired synchronously from each dco_get_peer_stats() during a stats poll;
+ * sums the tunnel-payload counters across the active peers.
+ */
+static void on_peer_stats(uint32_t peer_id, const struct dco_peer_stats *st,
+			  void *user_data)
+{
+	struct app_ctx *ctx = user_data;
+	(void)peer_id;
+
+	ctx->stats_rx_bytes += st->vpn_rx_bytes;
+	ctx->stats_tx_bytes += st->vpn_tx_bytes;
+	ctx->stats_rx_pkts += st->vpn_rx_packets;
+	ctx->stats_tx_pkts += st->vpn_tx_packets;
 }
 
 static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
@@ -688,6 +709,7 @@ int uvpn_main(int argc, char **argv)
 		.peer_del = on_peer_del,
 		.peer_float = on_peer_float,
 		.key_swap_needed = on_key_swap_needed,
+		.peer_stats = on_peer_stats,
 	};
 
 	/* Create the ovpn interface in multi-peer mode */
@@ -776,6 +798,8 @@ int uvpn_main(int argc, char **argv)
 		fds[nfds].fd = ctx.remotes[i].udp_fd;
 		fds[nfds++].events = POLLIN;
 	}
+
+	time_t last_stats_at = 0; /* cumulative-counter poll cadence */
 
 	while (!g_stop) {
 		int n = poll(fds, (nfds_t)nfds, 1000 /* 1-second tick */);
@@ -893,6 +917,32 @@ int uvpn_main(int argc, char **argv)
 				session_destroy(&ctx, i, false);
 				schedule_reconnect(&ctx, i);
 			}
+		}
+
+		/* Traffic counters every 2s: poll each active peer (the
+		 * stats callback fires synchronously and accumulates), then
+		 * report the tunnel total for the embedder's UI.
+		 */
+		if (now - last_stats_at >= 2) {
+			last_stats_at = now;
+			ctx.stats_rx_bytes = ctx.stats_tx_bytes = 0;
+			ctx.stats_rx_pkts = ctx.stats_tx_pkts = 0;
+			bool any = false;
+
+			for (int i = 0; i < MAX_SESSIONS; i++) {
+				struct session *s = ctx.slots[i];
+
+				if (s && session_is_active(s)) {
+					dco_get_peer_stats(ctx.dco,
+							   s->cfg.dco_peer_id);
+					any = true;
+				}
+			}
+			if (any)
+				platform->stats(ctx.stats_rx_bytes,
+						ctx.stats_tx_bytes,
+						ctx.stats_rx_pkts,
+						ctx.stats_tx_pkts);
 		}
 
 		/* Reconnect scheduler */

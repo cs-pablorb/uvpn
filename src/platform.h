@@ -26,6 +26,7 @@
 #define UVPN_PLATFORM_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 struct platform_ops {
 	/* bring the tunnel device up */
@@ -54,6 +55,13 @@ struct platform_ops {
 	 * signal an embedder establishes its device on
 	 */
 	void (*configured)(const char *ifname);
+
+	/* periodic (every few seconds) cumulative tunnel-payload counters,
+	 * summed across the active peers; the consumer derives throughput
+	 * from successive deltas
+	 */
+	void (*stats)(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
+		      uint64_t tx_pkts);
 
 	/* a UDP transport socket was created and bound */
 	void (*socket_created)(int fd);

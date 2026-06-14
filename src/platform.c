@@ -95,6 +95,16 @@ static void ip_configured(const char *ifname)
 	(void)ifname; /* the device is configured in place; nothing to do */
 }
 
+static void ip_stats(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
+		     uint64_t tx_pkts)
+{
+	/* the standalone daemon does not surface periodic counters */
+	(void)rx_bytes;
+	(void)tx_bytes;
+	(void)rx_pkts;
+	(void)tx_pkts;
+}
+
 static const struct platform_ops ip_ops = {
 	.link_up = ip_link_up,
 	.addr_add = ip_addr_add,
@@ -104,6 +114,7 @@ static const struct platform_ops ip_ops = {
 	.dns_add = ip_dns_add,
 	.redirect_gateway = ip_redirect_gateway,
 	.configured = ip_configured,
+	.stats = ip_stats,
 	.socket_created = ip_socket_created,
 };
 
@@ -172,6 +183,14 @@ static void mt_configured(const char *ifname)
 	logmsg("managed-tun: configured %s\n", ifname);
 }
 
+static void mt_stats(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
+		     uint64_t tx_pkts)
+{
+	logmsg("managed-tun: stats rx_bytes=%llu tx_bytes=%llu rx_pkts=%llu tx_pkts=%llu\n",
+	       (unsigned long long)rx_bytes, (unsigned long long)tx_bytes,
+	       (unsigned long long)rx_pkts, (unsigned long long)tx_pkts);
+}
+
 static const struct platform_ops managed_tun_ops = {
 	.link_up = mt_link_up,
 	.addr_add = mt_addr_add,
@@ -181,6 +200,7 @@ static const struct platform_ops managed_tun_ops = {
 	.dns_add = mt_dns_add,
 	.redirect_gateway = mt_redirect_gateway,
 	.configured = mt_configured,
+	.stats = mt_stats,
 	.socket_created = mt_socket_created,
 };
 
