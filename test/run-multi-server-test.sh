@@ -204,9 +204,14 @@ setup_namespaces() {
 # Start the endpoints                                                  #
 # ------------------------------------------------------------------ #
 
-# start_openvpn_server <bin> <ns> <net> <cert-node> <reneg> <logfile>
+# A distinct network living behind each server, so we can verify the
+# data plane routes a destination to the RIGHT peer (not just to either).
+S1_BEHIND_NET="198.51.100.0 255.255.255.0"; S1_BEHIND_HOST=198.51.100.1
+S2_BEHIND_NET="203.0.113.0 255.255.255.0";  S2_BEHIND_HOST=203.0.113.1
+
+# start_openvpn_server <bin> <ns> <net> <cert-node> <reneg> <logfile> <behind-net>
 start_openvpn_server() {
-    local bin=$1 ns=$2 net=$3 node=$4 reneg=$5 log=$6
+    local bin=$1 ns=$2 net=$3 node=$4 reneg=$5 log=$6 behind=$7
 
     ip netns exec "$ns" "$bin" \
         --dev tun0 --dev-type tun \
@@ -219,6 +224,7 @@ start_openvpn_server() {
         --peer-fingerprint "$(sed 's/^SHA256://' "$CERTS_DIR/nodeA.fp")" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --data-ciphers AES-256-GCM \
+        --push "route $behind" \
         --keepalive 2 10 \
         --reneg-sec "$reneg" \
         --disable-dco \
@@ -227,11 +233,15 @@ start_openvpn_server() {
 }
 
 start_servers() {
+    # each server hosts its behind-network address locally (reachable only
+    # by routing through that server)
+    ip netns exec "$S1_NS" ip addr add "$S1_BEHIND_HOST/32" dev lo
+    ip netns exec "$S2_NS" ip addr add "$S2_BEHIND_HOST/32" dev lo
     echo "[multi-srv] Starting S1 ($S1_VPN, cert B, reneg-sec $S1_RENEG)..."
-    start_openvpn_server "$OPENVPN_BIN"  "$S1_NS" 10.95.0.0 B "$S1_RENEG" "$S1_LOG"
+    start_openvpn_server "$OPENVPN_BIN"  "$S1_NS" 10.95.0.0 B "$S1_RENEG" "$S1_LOG" "$S1_BEHIND_NET"
     S1_PID=$!
     echo "[multi-srv] Starting S2 ($S2_VPN, cert C, reneg-sec $S2_RENEG)..."
-    start_openvpn_server "$OPENVPN_BIN2" "$S2_NS" 10.94.0.0 C "$S2_RENEG" "$S2_LOG"
+    start_openvpn_server "$OPENVPN_BIN2" "$S2_NS" 10.94.0.0 C "$S2_RENEG" "$S2_LOG" "$S2_BEHIND_NET"
     S2_PID=$!
     echo "[multi-srv] Server PIDs: S1=$S1_PID S2=$S2_PID"
 }
@@ -335,6 +345,23 @@ data_plane_check() {
     echo "[multi-srv] Data plane OK on both tunnels."
 }
 
+# Reach a host BEHIND each server: the data plane must route each
+# destination to the CORRECT peer (its own per-destination lookup, not a
+# single default).  This is the multi-peer routing-table check.
+routed_subnet_check() {
+    echo
+    echo "[multi-srv] --- Per-peer routing (networks behind each server) ---"
+    ip netns exec "$CLI_NS" ip route show | grep -q "198.51.100.0/24" \
+        && ip netns exec "$CLI_NS" ip route show | grep -q "203.0.113.0/24" \
+        || { echo "[multi-srv] ERROR: pushed routes not installed"; return 1; }
+    ping_tunnel "$CLI_NS" "$S1_BEHIND_HOST" 3 \
+        || { echo "[multi-srv] ERROR: host behind S1 ($S1_BEHIND_HOST) unreachable"; return 1; }
+    echo "[multi-srv] Reached $S1_BEHIND_HOST behind S1."
+    ping_tunnel "$CLI_NS" "$S2_BEHIND_HOST" 3 \
+        || { echo "[multi-srv] ERROR: host behind S2 ($S2_BEHIND_HOST) unreachable"; return 1; }
+    echo "[multi-srv] Reached $S2_BEHIND_HOST behind S2 — each subnet routed to its own peer."
+}
+
 # Each server renegotiates its own session on its own schedule; the
 # rekey-complete log lines carry the local peer id for attribution
 # (sessions are created in remote order: S1 = peer 1, S2 = peer 2 —
@@ -380,7 +407,7 @@ independence_check() {
     wait "$S2_PID" 2>/dev/null || true
     sleep 1
     echo "[multi-srv] Restarting S2..."
-    start_openvpn_server "$OPENVPN_BIN2" "$S2_NS" 10.94.0.0 C "$S2_RENEG" "$S2_LOG"
+    start_openvpn_server "$OPENVPN_BIN2" "$S2_NS" 10.94.0.0 C "$S2_RENEG" "$S2_LOG" "$S2_BEHIND_NET"
     S2_PID=$!
 
     # S1 must work while S2's session is down
@@ -437,5 +464,6 @@ start_client
 wait_for_tunnels
 push_checks
 data_plane_check
+routed_subnet_check
 rekey_check
 independence_check

@@ -743,9 +743,31 @@ static int install_keys(struct session *sess)
 		if (platform->route_add(sess->cfg.ifname, r->dst, r->prefix, gw,
 					src) == 0)
 			r->installed = true;
+		/* Tell the userspace data plane this subnet is served by this
+		 * peer (no-op on the kernel backend, which uses the FIB).
+		 */
+		struct in_addr d4;
+		struct in6_addr d6;
+
+		if (v6 && inet_pton(AF_INET6, r->dst, &d6) == 1)
+			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
+				      NULL, &d6, r->prefix);
+		else if (!v6 && inet_pton(AF_INET, r->dst, &d4) == 1)
+			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id, &d4,
+				      NULL, r->prefix);
 	}
-	if (sess->redirect_gw)
+	if (sess->redirect_gw) {
 		platform->redirect_gateway(sess->cfg.ifname);
+		/* default route(s) to this peer for the data plane */
+		struct in_addr any4 = { 0 };
+		struct in6_addr any6 = { 0 };
+
+		dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id, &any4, NULL,
+			      0);
+		if (sess->addr6_pushed)
+			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
+				      NULL, &any6, 0);
+	}
 
 	/* One-shot: the tunnel configuration for this session is complete
 	 * (address, routes, DNS all reported/installed) — the signal an
