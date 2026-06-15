@@ -885,6 +885,8 @@ static int apply_push_reply(struct session *sess, char *opts)
 
 	for (char *o = strtok_r(opts, ",", &save); o;
 	     o = strtok_r(NULL, ",", &save)) {
+		bool handled = true;
+
 		if (!strncmp(o, "ifconfig ", 9)) {
 			if (sscanf(o + 9, "%63s %63s", ip, mask) != 2)
 				return -1;
@@ -1001,8 +1003,16 @@ static int apply_push_reply(struct session *sess, char *opts)
 			platform->dns_add(addr);
 		} else if (!strncmp(o, "redirect-gateway", 16)) {
 			sess->redirect_gw = true;
+		} else {
+			handled = false;
 		}
-		/* anything else: ignored */
+
+		/* Log every pushed directive so the user can see exactly what
+		 * the server wanted to inject, including options uvpn does not
+		 * implement (tagged so it is clear they had no effect).
+		 */
+		plogmsg(sess->peer_name, "pull: server pushed '%s'%s\n", o,
+			handled ? "" : " (unsupported — ignored)");
 	}
 
 	if (!got_peer_id || (!ip[0] && !ip6[0])) {
