@@ -36,11 +36,14 @@ struct platform_ops {
 	int (*addr_add)(const char *ifname, const char *addr, int prefix);
 	int (*addr_del)(const char *ifname, const char *addr, int prefix);
 
-	/* add/remove a host/prefix route via the tunnel device; @src is an
-	 * optional source-address hint (may be NULL)
+	/* add/remove a route over the tunnel device.  @gateway is the
+	 * next-hop VPN address (the route-gateway / peer VPN IP), required so
+	 * the kernel ovpn MP path can resolve a routed subnet to a peer; NULL
+	 * for an on-link host route to the peer itself.  @src is an optional
+	 * source-address hint (may be NULL).  Both may be NULL.
 	 */
 	int (*route_add)(const char *ifname, const char *dst, int prefix,
-			 const char *src);
+			 const char *gateway, const char *src);
 	int (*route_del)(const char *ifname, const char *dst, int prefix);
 
 	/* a server-pushed DNS server (no teardown counterpart: Linux ops

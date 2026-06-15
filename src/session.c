@@ -575,7 +575,11 @@ static void peer_route(struct session *sess, bool add, const char *ip,
 						      NULL) :
 				(sess->addr4_pushed ? sess->pushed_addr4 :
 						      NULL);
-		ret = platform->route_add(sess->cfg.ifname, ip, prefix, psrc);
+		/* host route to the peer's own VPN address: on-link, no
+		 * gateway (the peer is directly reachable on the tun)
+		 */
+		ret = platform->route_add(sess->cfg.ifname, ip, prefix, NULL,
+					  psrc);
 	} else {
 		ret = platform->route_del(sess->cfg.ifname, ip, prefix);
 	}
@@ -717,19 +721,27 @@ static int install_keys(struct session *sess)
 		sess->route6_installed = true;
 	}
 
-	/* Server-pushed routes ride on the same trigger; the assigned
-	 * address serves as the source hint, like the host routes
+	/* Server-pushed routes ride on the same trigger.  They are installed
+	 * via the VPN gateway (route-gateway / the peer's VPN address) so the
+	 * kernel ovpn MP path resolves the subnet's next-hop to a peer; the
+	 * assigned address is the source hint, like the host routes.
 	 */
 	for (int i = 0; i < sess->pushed_route_count; i++) {
 		struct pushed_route *r = &sess->pushed_routes[i];
+		bool v6 = strchr(r->dst, ':') != NULL;
+		const char *gw = v6 ? (sess->peer_vpn6_set ? sess->peer_vpn6_str :
+							      NULL) :
+				      (sess->peer_vpn4_set ? sess->peer_vpn4_str :
+							     NULL);
+		const char *src = v6 ? (sess->addr6_pushed ? sess->pushed_addr6 :
+							      NULL) :
+				       (sess->addr4_pushed ? sess->pushed_addr4 :
+							     NULL);
 
 		if (r->installed)
 			continue;
-		if (platform->route_add(sess->cfg.ifname, r->dst, r->prefix,
-					sess->addr4_pushed &&
-							!strchr(r->dst, ':') ?
-						sess->pushed_addr4 :
-						NULL) == 0)
+		if (platform->route_add(sess->cfg.ifname, r->dst, r->prefix, gw,
+					src) == 0)
 			r->installed = true;
 	}
 	if (sess->redirect_gw)

@@ -52,12 +52,17 @@ static int ip_addr_del(const char *ifname, const char *addr, int prefix)
 }
 
 static int ip_route_add(const char *ifname, const char *dst, int prefix,
-			const char *src)
+			const char *gateway, const char *src)
 {
-	char cmd[224];
+	char cmd[256];
 
-	snprintf(cmd, sizeof(cmd), "ip route add %s/%d dev %s%s%s", dst,
-		 prefix, ifname, src ? " src " : "", src ? src : "");
+	/* via <gateway> is what lets the kernel ovpn MP path resolve a
+	 * routed subnet to a peer (next-hop = the peer's VPN address); an
+	 * on-link route to the peer itself passes gateway == NULL.
+	 */
+	snprintf(cmd, sizeof(cmd), "ip route add %s/%d%s%s dev %s%s%s", dst,
+		 prefix, gateway ? " via " : "", gateway ? gateway : "",
+		 ifname, src ? " src " : "", src ? src : "");
 	return run(cmd);
 }
 
@@ -147,9 +152,10 @@ static int mt_addr_del(const char *ifname, const char *addr, int prefix)
 }
 
 static int mt_route_add(const char *ifname, const char *dst, int prefix,
-			const char *src)
+			const char *gateway, const char *src)
 {
-	logmsg("managed-tun: route-add %s %s/%d%s%s\n", ifname, dst, prefix,
+	logmsg("managed-tun: route-add %s %s/%d%s%s%s%s\n", ifname, dst, prefix,
+	       gateway ? " via " : "", gateway ? gateway : "",
 	       src ? " src " : "", src ? src : "");
 	return 0;
 }

@@ -25,6 +25,7 @@ TESTS=(
     run-reorder-test
     run-managed-tun-test
     run-auth-test
+    run-routed-subnet-test
 )
 
 fail=0
