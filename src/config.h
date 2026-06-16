@@ -11,6 +11,18 @@
 
 #define MAX_REMOTES 16
 #define MAX_FPS 16
+#define MAX_PEERS 16
+
+/*
+ * A trusted peer in raw-key (WireGuard-style) authentication: its public
+ * key (base64 DER SPKI) and the local name to identify it by — the role a
+ * certificate's common name would play.  Both point into the config-file
+ * buffer (or argv), which lives for the process lifetime.
+ */
+struct peer_id {
+	const char *name;
+	const char *pubkey_b64;
+};
 
 /*
  * Parsed configuration.
@@ -36,6 +48,14 @@ struct args {
 	const char *ca_file, *ca_inline;
 	uint8_t fps[MAX_FPS][32];
 	int fp_count;
+	/* Raw-key (WireGuard-style) authentication: our own Ed25519 keypair
+	 * (base64) and the table of trusted peers.  Setting privkey selects
+	 * raw-key mode, mutually exclusive with cert/key/ca/peer-fingerprint.
+	 */
+	const char *privkey_b64;
+	const char *pubkey_b64;
+	struct peer_id peers[MAX_PEERS];
+	int peer_count;
 	const char *local_vpn4;
 	const char *peer_vpn4; /* optional 2nd ifconfig arg (p2p peer) */
 	const char *local_vpn6;
@@ -66,7 +86,7 @@ int parse_args(int argc, char **argv, struct args *a);
  * config_load - parse an OpenVPN-style config file into @a.
  *
  * One option per line (no "--" prefix), '#'/';' comments, and inline
- * blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>.
+ * blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint> <peer>.
  * The file content is kept in memory for the process lifetime.
  * Returns 0 on success, -1 on error (after printing a message).
  */

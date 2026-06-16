@@ -13,7 +13,8 @@
  *   </cert>
  *
  * Supported blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>
- * (the latter holding one fingerprint per line, as in OpenVPN 2.6).
+ * (the latter holding one fingerprint per line, as in OpenVPN 2.6) and
+ * <peer> (raw-key auth: a 'name' and a 'pubkey' line per trusted peer).
  *
  * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
  */
@@ -44,7 +45,7 @@
 void usage(const char *prog)
 {
 	logmsg(
-		"Usage: %s [--config FILE] [OPTIONS]\n\nOptions (as --opt on the command line, or one 'opt args' per\nline in a config file):\n  config FILE                 load options from FILE\n  port N                      UDP port to bind (default 1194)\n  dev IFACE                   ovpn interface name\n  remote HOST [PORT]          peer to connect to, OpenVPN style\n                              (repeatable; PORT space-separated,\n                              defaults to --port; IPv6 host bare)\n  tls-crypt FILE              tls-crypt static key\n  cert FILE | key FILE        own certificate / private key\n  ca FILE                     CA bundle for peer verification\n  peer-fingerprint SHA256:..  acceptable peer cert (repeatable)\n  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n                              optional peer VPN IPv4 for peers\n                              that announce none (OpenVPN p2p)\n  ifconfig-ipv6 VPN_IPV6 [PEER]  local VPN IPv6 (announced\n                              in-band); optional peer VPN IPv6\n                              for peers that announce none\n  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n  reneg-sec N                 renegotiate data keys every N\n                              seconds (default 3600, 0 = off)\n  pull                        request and apply server-pushed\n                              options (connect to OpenVPN\n                              servers in --mode server); each\n                              remote talks over its own UDP\n                              socket\n\nIn a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\ngiven inline as OpenVPN-style <tag>...</tag> blocks.\n\nOne-shot:\n  --genkey                    print a fresh Ed25519 keypair as\n                              'privkey'/'pubkey' config directives\n                              and exit\n",
+		"Usage: %s [--config FILE] [OPTIONS]\n\nOptions (as --opt on the command line, or one 'opt args' per\nline in a config file):\n  config FILE                 load options from FILE\n  port N                      UDP port to bind (default 1194)\n  dev IFACE                   ovpn interface name\n  remote HOST [PORT]          peer to connect to, OpenVPN style\n                              (repeatable; PORT space-separated,\n                              defaults to --port; IPv6 host bare)\n  tls-crypt FILE              tls-crypt static key\n  cert FILE | key FILE        own certificate / private key\n  ca FILE                     CA bundle for peer verification\n  peer-fingerprint SHA256:..  acceptable peer cert (repeatable)\n  privkey BASE64              own Ed25519 private key (raw-key\n                              auth; base64 DER PKCS#8, see\n                              --genkey)\n  pubkey BASE64               own Ed25519 public key (base64\n                              DER SPKI)\n  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n                              optional peer VPN IPv4 for peers\n                              that announce none (OpenVPN p2p)\n  ifconfig-ipv6 VPN_IPV6 [PEER]  local VPN IPv6 (announced\n                              in-band); optional peer VPN IPv6\n                              for peers that announce none\n  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n  reneg-sec N                 renegotiate data keys every N\n                              seconds (default 3600, 0 = off)\n  pull                        request and apply server-pushed\n                              options (connect to OpenVPN\n                              servers in --mode server); each\n                              remote talks over its own UDP\n                              socket\n\nIn a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\ngiven inline as OpenVPN-style <tag>...</tag> blocks.  Raw-key auth\nlists trusted peers as <peer> blocks holding 'name' and 'pubkey'\nlines (mutually exclusive with cert/ca/peer-fingerprint).\n\nOne-shot:\n  --genkey                    print a fresh Ed25519 keypair as\n                              'privkey'/'pubkey' config directives\n                              and exit\n",
 		prog);
 }
 
@@ -177,6 +178,17 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 	} else if (!strcmp(opt, "peer-fingerprint")) {
 		NEED(1);
 		return add_fingerprint(a, rest[0]) < 0 ? -1 : 1;
+	} else if (!strcmp(opt, "privkey")) {
+		/* our own Ed25519 private key (base64 DER PKCS#8) — selects
+		 * raw-key authentication (see <peer> blocks) */
+		NEED(1);
+		a->privkey_b64 = rest[0];
+		return 1;
+	} else if (!strcmp(opt, "pubkey")) {
+		/* our own Ed25519 public key (base64 DER SPKI) */
+		NEED(1);
+		a->pubkey_b64 = rest[0];
+		return 1;
 	} else if (!strcmp(opt, "ifconfig")) {
 		NEED(1);
 		a->local_vpn4 = rest[0];
@@ -277,6 +289,55 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			if (add_fingerprint(a, l) < 0)
 				return -1;
 		}
+	} else if (!strcmp(tag, "peer")) {
+		/* A trusted peer for raw-key authentication.  The block body
+		 * holds 'name' and 'pubkey' sub-directives (one per line); an
+		 * unknown sub-directive or a missing field is a hard error
+		 * (silently dropping a peer key is security-relevant).
+		 */
+		if (a->peer_count >= MAX_PEERS) {
+			logmsg("config: too many <peer> blocks (max %d)\n",
+				MAX_PEERS);
+			return -1;
+		}
+
+		struct peer_id *pe = &a->peers[a->peer_count];
+		char *save = NULL;
+
+		for (char *l = strtok_r(content, "\n", &save); l;
+		     l = strtok_r(NULL, "\n", &save)) {
+			while (isspace((unsigned char)*l))
+				l++;
+			if (*l == '\0' || *l == '#' || *l == ';')
+				continue;
+
+			/* split the first token (sub-directive) from its value */
+			char *val = l;
+
+			while (*val && !isspace((unsigned char)*val))
+				val++;
+			if (*val) {
+				*val++ = '\0';
+				while (isspace((unsigned char)*val))
+					val++;
+			}
+
+			if (!strcmp(l, "name"))
+				pe->name = val;
+			else if (!strcmp(l, "pubkey"))
+				pe->pubkey_b64 = val;
+			else {
+				logmsg("config: <peer>: unknown directive '%s'\n",
+					l);
+				return -1;
+			}
+		}
+		if (!pe->name || !*pe->name || !pe->pubkey_b64 ||
+		    !*pe->pubkey_b64) {
+			logmsg("config: <peer> requires both 'name' and 'pubkey'\n");
+			return -1;
+		}
+		a->peer_count++;
 	} else {
 		return OPT_UNKNOWN;
 	}
@@ -487,17 +548,41 @@ int parse_args(int argc, char **argv, struct args *a)
 		i += used;
 	}
 
-	if (!a->dev || (!a->tls_crypt_file && !a->tls_crypt_inline) ||
-	    (!a->cert_file && !a->cert_inline) ||
-	    (!a->key_file && !a->key_inline)) {
-		logmsg(
-			"uvpn: dev, tls-crypt, cert and key are required\n");
+	/* tls-crypt and dev are required in either authentication mode */
+	if (!a->dev || (!a->tls_crypt_file && !a->tls_crypt_inline)) {
+		logmsg("uvpn: dev and tls-crypt are required\n");
 		return -1;
 	}
-	if (!a->ca_file && !a->ca_inline && a->fp_count == 0) {
-		logmsg(
-			"uvpn: one of ca or peer-fingerprint is required\n");
-		return -1;
+
+	if (a->privkey_b64) {
+		/* Raw-key (WireGuard-style) mode: mutually exclusive with the
+		 * X.509 credentials, and needs our pubkey plus at least one
+		 * trusted <peer>.
+		 */
+		if (a->cert_file || a->cert_inline || a->key_file ||
+		    a->key_inline || a->ca_file || a->ca_inline ||
+		    a->fp_count) {
+			logmsg("uvpn: privkey (raw-key mode) is mutually exclusive with cert/key/ca/peer-fingerprint\n");
+			return -1;
+		}
+		if (!a->pubkey_b64) {
+			logmsg("uvpn: privkey requires pubkey\n");
+			return -1;
+		}
+		if (a->peer_count == 0) {
+			logmsg("uvpn: raw-key mode requires at least one <peer> block\n");
+			return -1;
+		}
+	} else {
+		if ((!a->cert_file && !a->cert_inline) ||
+		    (!a->key_file && !a->key_inline)) {
+			logmsg("uvpn: cert and key (or privkey) are required\n");
+			return -1;
+		}
+		if (!a->ca_file && !a->ca_inline && a->fp_count == 0) {
+			logmsg("uvpn: one of ca or peer-fingerprint is required\n");
+			return -1;
+		}
 	}
 	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull)
 		logmsg(
