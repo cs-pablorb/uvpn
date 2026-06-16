@@ -305,6 +305,10 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.peer_fingerprints = ctx->args->fp_count ? ctx->args->fps :
 							   NULL,
 		.peer_fingerprint_count = ctx->args->fp_count,
+		.privkey_b64 = ctx->args->privkey_b64,
+		.pubkey_b64 = ctx->args->pubkey_b64,
+		.peers = ctx->args->peer_count ? ctx->args->peers : NULL,
+		.peer_count = ctx->args->peer_count,
 		/* both directions; session_init selects the active one by role,
 		 * and a simultaneous-open role flip reselects it
 		 */
@@ -670,6 +674,31 @@ int uvpn_main(int argc, char **argv)
 	if (parse_args(argc, argv, &a) < 0) {
 		usage(argv[0]);
 		return 1;
+	}
+
+	/* Raw-key mode: validate every key up front so an unparseable key is
+	 * a clear startup error, not a handshake that silently never
+	 * authenticates.
+	 */
+	if (a.privkey_b64) {
+		EVP_PKEY *k = rawkey_privkey_from_b64(a.privkey_b64);
+
+		if (!k) {
+			logmsg("uvpn: privkey is not a valid base64 key\n");
+			return 1;
+		}
+		EVP_PKEY_free(k);
+		for (int i = 0; i < a.peer_count; i++) {
+			EVP_PKEY *p =
+				rawkey_pubkey_from_b64(a.peers[i].pubkey_b64);
+
+			if (!p) {
+				logmsg("uvpn: <peer> '%s': invalid base64 pubkey\n",
+				       a.peers[i].name);
+				return 1;
+			}
+			EVP_PKEY_free(p);
+		}
 	}
 
 	signal(SIGINT, on_signal);

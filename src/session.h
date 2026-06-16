@@ -22,8 +22,9 @@
 #include "reliable.h"
 #include "tls_wrap.h"
 
-/* Forward declaration */
+/* Forward declarations */
 typedef struct dco_context dco_context_t;
+struct peer_id; /* config.h: a trusted raw-key peer (name + pubkey) */
 
 /* ------------------------------------------------------------------ */
 /* Session configuration (caller fills in before session_init())        */
@@ -60,6 +61,18 @@ struct session_cfg {
 	 */
 	const uint8_t (*peer_fingerprints)[32];
 	int peer_fingerprint_count;
+
+	/* Raw-key (WireGuard-style) authentication.  When privkey_b64 is set
+	 * this mode is active (mutually exclusive with the cert/ca fields
+	 * above): our Ed25519 keypair is wrapped in an in-memory self-signed
+	 * cert, and the peer is authenticated by matching its presented
+	 * public key against @peers (any match accepted), adopting that
+	 * peer's name as the session identity.  All base64 DER.
+	 */
+	const char *privkey_b64;
+	const char *pubkey_b64;
+	const struct peer_id *peers;
+	int peer_count;
 
 	/* auth-user-pass credentials announced in key_method_2 (pull mode);
 	 * NULL = send empty strings.  A server-pushed auth-token replaces
@@ -144,8 +157,18 @@ struct session {
 	uint8_t peer_session_id[SESSION_ID_SIZE];
 	bool peer_session_id_known;
 
-	/* Remote's IP/hostname, prefixed to this session's log messages */
+	/* Remote's IP/hostname, prefixed to this session's log messages.
+	 * In raw-key mode it is replaced, once the handshake completes, by
+	 * the matched <peer>'s configured name (see matched_peer_name).
+	 */
 	char peer_name[64];
+
+	/* Raw-key mode: true when this session authenticates by public key;
+	 * matched_peer_name is filled by the verify callback with the name
+	 * of the <peer> whose pubkey the remote presented.
+	 */
+	bool rawkey_mode;
+	char matched_peer_name[64];
 
 	/* OpenSSL context */
 	SSL_CTX *ssl_ctx;

@@ -25,9 +25,11 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include "config.h" /* struct peer_id (raw-key trusted peers) */
 #include "libdco.h"
 #include "log.h"
 #include "platform.h"
+#include "rawkey.h"
 #include "session.h"
 
 /* Index used to attach the session pointer to the SSL_CTX */
@@ -1235,6 +1237,45 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 }
 
 /* ------------------------------------------------------------------ */
+/* TLS peer raw public-key verification callback (WireGuard-style)       */
+/* ------------------------------------------------------------------ */
+
+static int verify_peer_rawkey_cb(int preverify_ok __attribute__((unused)),
+				 X509_STORE_CTX *ctx)
+{
+	/* We only care about the leaf certificate (depth 0) */
+	if (X509_STORE_CTX_get_error_depth(ctx) != 0)
+		return 1;
+
+	SSL *ssl = X509_STORE_CTX_get_ex_data(
+		ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+	SSL_CTX *ssl_ctx = SSL_get_SSL_CTX(ssl);
+	struct session *sess = SSL_CTX_get_ex_data(ssl_ctx, g_ssl_ctx_idx);
+
+	if (!sess)
+		return 0;
+
+	X509 *cert = X509_STORE_CTX_get_current_cert(ctx);
+
+	/* Accept if the presented public key matches ANY configured <peer>,
+	 * and adopt that peer's name as this session's identity.
+	 */
+	for (int i = 0; i < sess->cfg.peer_count; i++) {
+		if (rawkey_cert_pubkey_matches(cert,
+					       sess->cfg.peers[i].pubkey_b64) == 1) {
+			snprintf(sess->matched_peer_name,
+				 sizeof(sess->matched_peer_name), "%s",
+				 sess->cfg.peers[i].name);
+			return 1;
+		}
+	}
+
+	plogmsg(sess->peer_name,
+		"peer public key matches no configured <peer>\n");
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Inline (in-memory PEM) credential loading                            */
 /* ------------------------------------------------------------------ */
 
@@ -1291,6 +1332,34 @@ static int use_ca_inline(SSL_CTX *ctx, const char *pem)
 
 	if (loaded == 0) {
 		logmsg("no usable certificate in inline CA\n");
+		return -1;
+	}
+	return 0;
+}
+
+/* Raw-key mode: wrap our Ed25519 keypair in an in-memory self-signed
+ * certificate and load it as this context's TLS credentials.  The cert's
+ * CN is cosmetic — the peer identifies us by our public key, under its own
+ * local <peer> name — so a fixed label is used.
+ */
+static int use_rawkey(SSL_CTX *ctx, const struct session_cfg *cfg)
+{
+	EVP_PKEY *pkey = rawkey_privkey_from_b64(cfg->privkey_b64);
+
+	if (!pkey) {
+		logmsg("rawkey: invalid privkey\n");
+		return -1;
+	}
+
+	X509 *cert = rawkey_self_signed_cert(pkey, "uvpn");
+	int ok = cert && SSL_CTX_use_certificate(ctx, cert) == 1 &&
+		 SSL_CTX_use_PrivateKey(ctx, pkey) == 1;
+
+	X509_free(cert);
+	EVP_PKEY_free(pkey); /* SSL_CTX_use_* took their own references */
+	if (!ok) {
+		logmsg("rawkey: failed to install in-memory certificate\n");
+		ERR_print_errors_fp(stderr);
 		return -1;
 	}
 	return 0;
@@ -1401,6 +1470,25 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 	}
 
 	SSL_CTX_set_ex_data(sess->ssl_ctx, g_ssl_ctx_idx, sess);
+
+	if (cfg->privkey_b64) {
+		/* Raw-key (WireGuard-style) mode.  Ed25519 certificate
+		 * signatures require TLS 1.3, so raise the floor (overriding
+		 * the 1.2 default below); the two modes do not interoperate.
+		 */
+		sess->rawkey_mode = true;
+		SSL_CTX_set_min_proto_version(sess->ssl_ctx, TLS1_3_VERSION);
+		if (use_rawkey(sess->ssl_ctx, cfg) < 0)
+			goto err;
+		SSL_CTX_set_verify(sess->ssl_ctx,
+				   SSL_VERIFY_PEER |
+					   SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+				   verify_peer_rawkey_cb);
+
+		if (session_ssl_new(sess) < 0)
+			goto err;
+		return 0;
+	}
 
 	/* Minimum TLS 1.2 */
 	SSL_CTX_set_min_proto_version(sess->ssl_ctx, TLS1_2_VERSION);
@@ -1521,6 +1609,16 @@ static void drive_state_machine(struct session *sess)
 			/* Handshake complete */
 			trace("STATE: TLS handshake complete -> KEY_EXCHANGE");
 			sess->state = SESS_KEY_EXCHANGE;
+
+			/* Raw-key mode: the verify callback recorded which
+			 * <peer> the remote authenticated as; adopt that name
+			 * as the session identity for all further logging
+			 * (re-fires on each rekey handshake).
+			 */
+			if (sess->rawkey_mode && sess->matched_peer_name[0])
+				snprintf(sess->peer_name,
+					 sizeof(sess->peer_name), "%s",
+					 sess->matched_peer_name);
 
 			if (sess->cfg.is_initiator) {
 				/* The initiator writes key material first */
