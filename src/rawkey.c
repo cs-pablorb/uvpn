@@ -81,7 +81,11 @@ static int b64_decode(const char *b64, unsigned char **out, int *outlen)
 		free(buf);
 		return -1;
 	}
-	*outlen = n - pad;
+	/* EVP_DecodeBlock's return value is not portable: OpenSSL reports the
+	 * length rounded up to a multiple of 3 (padding included), wolfSSL the
+	 * already-de-padded length.  Derive the true length from the input
+	 * (standard base64) so the decode works against either backend. */
+	*outlen = (int)(inlen / 4 * 3) - pad;
 	*out = buf;
 	return 0;
 }
@@ -165,12 +169,13 @@ EVP_PKEY *rawkey_privkey_from_b64(const char *b64)
 	if (b64_decode(b64, &der, &len) < 0)
 		return NULL;
 
-	/* Exact inverse of rawkey_privkey_b64() (PKCS#8 PrivateKeyInfo) */
+	/* The encoding is unencrypted PKCS#8 PrivateKeyInfo; d2i_AutoPrivateKey
+	 * detects it.  (Going via d2i_PKCS8_PRIV_KEY_INFO + EVP_PKCS82PKEY is
+	 * not portable: on wolfSSL it strips the key to its inner octet string,
+	 * leaving a private key that cannot be re-loaded.) */
 	const unsigned char *p = der;
-	PKCS8_PRIV_KEY_INFO *p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &p, len);
-	EVP_PKEY *pkey = p8 ? EVP_PKCS82PKEY(p8) : NULL;
+	EVP_PKEY *pkey = d2i_AutoPrivateKey(NULL, &p, len);
 
-	PKCS8_PRIV_KEY_INFO_free(p8);
 	free(der);
 	return pkey;
 }
