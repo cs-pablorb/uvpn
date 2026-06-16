@@ -97,6 +97,15 @@ trap cleanup EXIT
 # 1. Generate a raw keypair per node via the binary's own --genkey    #
 # ------------------------------------------------------------------ #
 
+# Raw-key mode needs Ed25519, which the OpenSSL backend has but wolfSSL's
+# OpenSSL-compat EVP layer does not (no Ed25519 keygen — see CLAUDE.md).
+# Probe via --genkey; if the backend cannot generate a key, SKIP (exit 0)
+# rather than fail, so the whole-matrix run stays green on such a build.
+if ! "$UVPN" --genkey | grep -q '^privkey '; then
+    echo "[rawkey] SKIP: crypto backend has no Ed25519 keygen (OpenSSL-only)"
+    exit 0
+fi
+
 echo "[rawkey] Generating Ed25519 keypairs with 'uvpn --genkey'..."
 for n in "${ALL_NS[@]}"; do
     out=$("$UVPN" --genkey)

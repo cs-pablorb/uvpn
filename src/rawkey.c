@@ -19,6 +19,18 @@
 #include "log.h"
 #include "rawkey.h"
 
+/* Ed25519 may be absent from a wolfSSL built without --enable-ed25519
+ * (its EVP_PKEY_ED25519 constant is then undeclared).  OpenSSL always has
+ * it.  When absent, uvpn still builds — only key generation is stubbed
+ * out, so raw-key mode reports cleanly as unavailable at runtime (the
+ * other helpers use generic EVP/X509 APIs and compile regardless).
+ */
+#if defined(UVPN_WOLFSSL) && !defined(HAVE_ED25519)
+#define UVPN_HAVE_ED25519 0
+#else
+#define UVPN_HAVE_ED25519 1
+#endif
+
 /* ------------------------------------------------------------------ */
 /* base64 (single line, no newlines)                                    */
 /* ------------------------------------------------------------------ */
@@ -80,6 +92,7 @@ static int b64_decode(const char *b64, unsigned char **out, int *outlen)
 
 EVP_PKEY *rawkey_generate(void)
 {
+#if UVPN_HAVE_ED25519
 	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
 	EVP_PKEY *pkey = NULL;
 
@@ -89,6 +102,10 @@ EVP_PKEY *rawkey_generate(void)
 		pkey = NULL;
 	EVP_PKEY_CTX_free(ctx);
 	return pkey;
+#else
+	logmsg("rawkey: built without Ed25519 support (raw-key auth unavailable)\n");
+	return NULL;
+#endif
 }
 
 char *rawkey_pubkey_b64(EVP_PKEY *pkey)
