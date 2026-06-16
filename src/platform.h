@@ -51,8 +51,10 @@ struct platform_ops {
 	 */
 	void (*dns_add)(const char *addr);
 
-	/* server pushed redirect-gateway: all traffic belongs in the tunnel */
-	void (*redirect_gateway)(const char *ifname);
+	/* server pushed redirect-gateway: send the default route through the
+	 * tunnel for the requested families (@ipv4 and/or @ipv6)
+	 */
+	void (*redirect_gateway)(const char *ifname, bool ipv4, bool ipv6);
 
 	/* one-shot per session: address/routes/DNS are all reported — the
 	 * signal an embedder establishes its device on

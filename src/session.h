@@ -241,7 +241,12 @@ struct session {
 		bool installed;
 	} pushed_routes[MAX_PUSHED_ROUTES];
 	int pushed_route_count;
-	bool redirect_gw; /* server pushed redirect-gateway */
+	/* server pushed redirect-gateway: which default route(s) to send
+	 * through the tunnel.  Per OpenVPN: redirect-gateway alone means IPv4
+	 * only; the "!ipv4" flag drops IPv4, the "ipv6" flag adds IPv6.
+	 */
+	bool redirect_gw4;
+	bool redirect_gw6;
 	bool configured_reported; /* platform->configured() fired */
 
 	/* Start of the current negotiation (session creation or rekey),

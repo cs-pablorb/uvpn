@@ -756,17 +756,27 @@ static int install_keys(struct session *sess)
 			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id, &d4,
 				      NULL, r->prefix);
 	}
-	if (sess->redirect_gw) {
-		platform->redirect_gateway(sess->cfg.ifname);
-		/* default route(s) to this peer for the data plane */
-		struct in_addr any4 = { 0 };
-		struct in6_addr any6 = { 0 };
+	/* redirect-gateway: a default route per requested family (IPv4 by
+	 * default, IPv6 with the "ipv6" flag, IPv4 dropped by "!ipv4"),
+	 * gated on actually having an address of that family.
+	 */
+	bool rg4 = sess->redirect_gw4 && sess->addr4_pushed;
+	bool rg6 = sess->redirect_gw6 && sess->addr6_pushed;
 
-		dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id, &any4, NULL,
-			      0);
-		if (sess->addr6_pushed)
+	if (rg4 || rg6) {
+		platform->redirect_gateway(sess->cfg.ifname, rg4, rg6);
+		if (rg4) {
+			struct in_addr any4 = { 0 };
+
+			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
+				      &any4, NULL, 0);
+		}
+		if (rg6) {
+			struct in6_addr any6 = { 0 };
+
 			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
 				      NULL, &any6, 0);
+		}
 	}
 
 	/* One-shot: the tunnel configuration for this session is complete
@@ -1036,7 +1046,12 @@ static int apply_push_reply(struct session *sess, char *opts)
 
 			platform->dns_add(addr);
 		} else if (!strncmp(o, "redirect-gateway", 16)) {
-			sess->redirect_gw = true;
+			/* default redirects IPv4; the "!ipv4" flag disables
+			 * it and the "ipv6" flag additionally redirects IPv6
+			 */
+			sess->redirect_gw4 = strstr(o, "!ipv4") == NULL;
+			if (strstr(o, "ipv6"))
+				sess->redirect_gw6 = true;
 		} else {
 			handled = false;
 		}

@@ -87,12 +87,12 @@ static void ip_dns_add(const char *addr)
 	logmsg("uvpn: ignoring pushed DNS %s (unsupported here)\n", addr);
 }
 
-static void ip_redirect_gateway(const char *ifname)
+static void ip_redirect_gateway(const char *ifname, bool ipv4, bool ipv6)
 {
 	/* replacing the host's default route (incl. the bypass route to
 	 * the VPN server) is deliberately not done by the daemon */
-	logmsg("uvpn: ignoring pushed redirect-gateway via %s (unsupported here)\n",
-	       ifname);
+	logmsg("uvpn: ignoring pushed redirect-gateway via %s (ipv4=%d ipv6=%d, unsupported here)\n",
+	       ifname, ipv4, ipv6);
 }
 
 static void ip_configured(const char *ifname)
@@ -179,9 +179,10 @@ static void mt_dns_add(const char *addr)
 	logmsg("managed-tun: dns-add %s\n", addr);
 }
 
-static void mt_redirect_gateway(const char *ifname)
+static void mt_redirect_gateway(const char *ifname, bool ipv4, bool ipv6)
 {
-	logmsg("managed-tun: redirect-gateway %s\n", ifname);
+	logmsg("managed-tun: redirect-gateway %s ipv4=%d ipv6=%d\n", ifname,
+	       ipv4, ipv6);
 }
 
 static void mt_configured(const char *ifname)
