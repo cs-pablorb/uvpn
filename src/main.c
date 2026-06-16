@@ -36,6 +36,7 @@
 #include "config.h"
 #include "log.h"
 #include "platform.h"
+#include "rawkey.h"
 #include "session.h"
 #include "version.h" /* UVPN_GIT, generated at build time */
 
@@ -656,6 +657,12 @@ int uvpn_main(int argc, char **argv)
 
 	/* re-entry (embedded engine restart): clear a previous stop request */
 	g_stop = 0;
+
+	/* One-shot: generate a raw Ed25519 keypair and exit.  Handled before
+	 * parse_args (which is strict and would reject the bare option) and
+	 * before any device/socket setup. */
+	if (argc == 2 && !strcmp(argv[1], "--genkey"))
+		return rawkey_genkey_main();
 
 	logmsg("uvpn " UVPN_VERSION "+" UVPN_GIT
 	       " starting up — mesh OpenVPN control channel over kernel DCO\n");

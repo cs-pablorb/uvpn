@@ -44,6 +44,7 @@ uvpn_sources = [
     'src/reliable.c',
     'src/tls_wrap.c',
     'src/crypto.c',
+    'src/rawkey.c',
     'src/session.c',
     'src/log.c',
 ]
