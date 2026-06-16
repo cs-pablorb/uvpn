@@ -1,0 +1,236 @@
+#!/bin/bash
+# run-rawkey-test.sh — WireGuard-style raw Ed25519 key authentication
+#
+# Two uvpn nodes authenticate each other with raw Ed25519 keypairs (no
+# X.509 files): each carries its own privkey/pubkey and trusts the other
+# by a <peer> block (name + pubkey).  A third node R presents a keypair
+# neither side trusts and must be rejected.
+#
+# Topology: A, B and the rogue R share an L2 segment (bridge in a "switch"
+# netns).  A initiates to B; B listens; R initiates to B.
+#
+#   [uvpn-A] vethA --+
+#   [uvpn-B] vethB --+-- br0 (netns uvpn-sw)
+#   [uvpn-R] vethR --+
+#
+# Checks:
+#   1. --genkey produces a usable privkey/pubkey pair (used for the keys)
+#   2. A <-> B VPN connectivity both ways
+#   3. identity adoption: each side logs the session under the configured
+#      <peer> name (the CN-equivalent), not the transport address
+#   4. seamless in-band rekey (reneg-sec) without bouncing the session
+#   5. rogue node R (untrusted key) is rejected; A<->B stays up
+#
+# Runs UNPRIVILEGED (unshare -r -m -n); backend-independent (run under
+# LIBDCO_BACKEND=userspace too).
+#
+# Usage:  bash test/run-rawkey-test.sh
+
+set -euo pipefail
+
+if [ -z "${UVPN_TEST_UNSHARED:-}" ]; then
+    if ! unshare -r -m -n true 2>/dev/null; then
+        echo "[rawkey] ERROR: cannot create user namespaces"
+        exit 1
+    fi
+    export UVPN_TEST_UNSHARED=1
+    exec unshare -r -m -n bash "$0" "$@"
+fi
+
+mount -t tmpfs tmpfs /run
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+UVPN="${UVPN_BIN:-$SCRIPT_DIR/../build/uvpn}"
+CERTS_DIR="$SCRIPT_DIR/certs"
+
+LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
+if [ -d "$LIBDCO_BUILD" ]; then
+    export LD_LIBRARY_PATH="$LIBDCO_BUILD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+ALL_NS=(A B R)
+SW_NS="uvpn-sw"
+VPN_PORT=1194
+CONNECT_TIMEOUT=30
+RENEG_SEC=15
+REKEY_TIMEOUT=45
+
+declare -A TRANSPORT=( [A]=192.168.97.1 [B]=192.168.97.2 [R]=192.168.97.9 )
+declare -A VPN=(       [A]=10.97.0.1    [B]=10.97.0.2    [R]=10.97.0.9 )
+declare -A NAME=(      [A]=node-A       [B]=node-B       [R]=node-R )
+declare -A PRIV=() PUB=() PID=() LOG=()
+for n in "${ALL_NS[@]}"; do
+    LOG[$n]="/tmp/uvpn-rawkey-$n-$$.log"
+done
+
+cleanup() {
+    local rc=$?
+    for n in "${ALL_NS[@]}"; do
+        [ -n "${PID[$n]:-}" ] && kill "${PID[$n]}" 2>/dev/null || true
+    done
+    sleep 0.3
+    for n in "${ALL_NS[@]}"; do
+        ip netns del "uvpn-$n" 2>/dev/null || true
+    done
+    ip netns del "$SW_NS" 2>/dev/null || true
+    rm -f /tmp/uvpn-rawkey-*-$$.conf
+    if [ $rc -eq 0 ]; then
+        echo "[rawkey] ✓ PASSED"
+        rm -f "${LOG[@]}"
+    else
+        echo "[rawkey] ✗ FAILED (exit code $rc)"
+        for n in "${ALL_NS[@]}"; do
+            echo; echo "=== Node $n log ==="; cat "${LOG[$n]}" 2>/dev/null || true
+        done
+        rm -f "${LOG[@]}"
+    fi
+    exit $rc
+}
+trap cleanup EXIT
+
+[ -x "$UVPN" ] || { echo "[rawkey] ERROR: $UVPN not found — run ninja first"; exit 1; }
+[ -c /dev/net/tun ] || { echo "[rawkey] ERROR: /dev/net/tun missing"; exit 1; }
+# tls-crypt stays mandatory; reuse the suite's static key
+[ -f "$CERTS_DIR/tc.key" ] || bash "$SCRIPT_DIR/gen-certs.sh"
+
+# ------------------------------------------------------------------ #
+# 1. Generate a raw keypair per node via the binary's own --genkey    #
+# ------------------------------------------------------------------ #
+
+echo "[rawkey] Generating Ed25519 keypairs with 'uvpn --genkey'..."
+for n in "${ALL_NS[@]}"; do
+    out=$("$UVPN" --genkey)
+    PRIV[$n]=$(awk '/^privkey /{print $2}' <<<"$out")
+    PUB[$n]=$(awk '/^pubkey /{print $2}'  <<<"$out")
+    if [ -z "${PRIV[$n]}" ] || [ -z "${PUB[$n]}" ]; then
+        echo "[rawkey] ERROR: --genkey did not print a privkey/pubkey pair"
+        exit 1
+    fi
+done
+echo "[rawkey] --genkey OK (3 keypairs)."
+
+# ------------------------------------------------------------------ #
+# Namespace setup: A, B, R on a shared bridge                         #
+# ------------------------------------------------------------------ #
+
+ip netns add "$SW_NS"
+ip netns exec "$SW_NS" ip link add br0 type bridge
+ip netns exec "$SW_NS" ip link set br0 up
+ip netns exec "$SW_NS" ip link set lo up
+for n in "${ALL_NS[@]}"; do
+    ip netns add "uvpn-$n"
+    ip link add "veth$n" type veth peer name "veth$n-br"
+    ip link set "veth$n"    netns "uvpn-$n"
+    ip link set "veth$n-br" netns "$SW_NS"
+    ip netns exec "uvpn-$n" ip addr add "${TRANSPORT[$n]}/24" dev "veth$n"
+    ip netns exec "uvpn-$n" ip link set "veth$n" up
+    ip netns exec "uvpn-$n" ip link set lo up
+    ip netns exec "$SW_NS" ip link set "veth$n-br" master br0
+    ip netns exec "$SW_NS" ip link set "veth$n-br" up
+done
+echo "[rawkey] Namespaces ready."
+
+# ------------------------------------------------------------------ #
+# Start a node.  trust_list: node names whose pubkey this node trusts #
+# ------------------------------------------------------------------ #
+
+# start_node <name> "<remotes>" "<trusted nodes>"
+start_node() {
+    local n=$1 remotes=$2 trusted=$3
+    local conf="/tmp/uvpn-rawkey-$n-$$.conf"
+    {
+        echo "port $VPN_PORT"
+        echo "dev tun0"
+        echo "ifconfig ${VPN[$n]}"
+        echo "keepalive 2 10"
+        echo "reneg-sec $RENEG_SEC"
+        echo "privkey ${PRIV[$n]}"
+        echo "pubkey ${PUB[$n]}"
+        for r in $remotes; do
+            echo "remote ${TRANSPORT[$r]} $VPN_PORT"
+        done
+        for t in $trusted; do
+            echo "<peer>"
+            echo "name ${NAME[$t]}"
+            echo "pubkey ${PUB[$t]}"
+            echo "</peer>"
+        done
+        echo "<tls-crypt>"
+        cat "$CERTS_DIR/tc.key"
+        echo "</tls-crypt>"
+    } > "$conf"
+    chmod 600 "$conf"
+    ip netns exec "uvpn-$n" "$UVPN" --config "$conf" >>"${LOG[$n]}" 2>&1 &
+    PID[$n]=$!
+}
+
+ping_ab() {
+    ip netns exec "uvpn-A" ping -c"${1:-2}" -W"${2:-2}" -i0.3 "${VPN[B]}" >/dev/null 2>&1 &&
+    ip netns exec "uvpn-B" ping -c"${1:-2}" -W"${2:-2}" -i0.3 "${VPN[A]}" >/dev/null 2>&1
+}
+
+echo "[rawkey] Starting A (trusts B) and B (trusts A)..."
+start_node B ""  "A"
+start_node A "B" "B"
+
+# ------------------------------------------------------------------ #
+# 2. Connectivity                                                     #
+# ------------------------------------------------------------------ #
+
+start=$SECONDS up=0
+while [ $((SECONDS - start)) -lt "$CONNECT_TIMEOUT" ]; do
+    for n in A B; do
+        kill -0 "${PID[$n]}" 2>/dev/null || { echo "[rawkey] ERROR: node $n died"; exit 1; }
+    done
+    if ping_ab 1 1; then up=1; break; fi
+    sleep 1
+done
+[ "$up" = 1 ] || { echo "[rawkey] ERROR: A<->B did not come up"; exit 1; }
+echo "[rawkey] A <-> B connectivity OK."
+
+# ------------------------------------------------------------------ #
+# 3. Identity adoption: sessions logged under the <peer> name         #
+# ------------------------------------------------------------------ #
+
+grep -Eq "^[0-9: .-]*node-B: .*is up" "${LOG[A]}" \
+    || { echo "[rawkey] ERROR: A did not adopt the peer name 'node-B'"; exit 1; }
+grep -Eq "^[0-9: .-]*node-A: .*is up" "${LOG[B]}" \
+    || { echo "[rawkey] ERROR: B did not adopt the peer name 'node-A'"; exit 1; }
+echo "[rawkey] Identity adoption OK (A sees 'node-B', B sees 'node-A')."
+
+# ------------------------------------------------------------------ #
+# 4. Seamless rekey                                                   #
+# ------------------------------------------------------------------ #
+
+start=$SECONDS
+while :; do
+    a=$(grep -c 'rekey complete' "${LOG[A]}" || true)
+    b=$(grep -c 'rekey complete' "${LOG[B]}" || true)
+    [ "$a" -ge 1 ] && [ "$b" -ge 1 ] && break
+    if [ $((SECONDS - start)) -ge "$REKEY_TIMEOUT" ]; then
+        echo "[rawkey] ERROR: timeout waiting for rekey (A:$a B:$b)"; exit 1
+    fi
+    sleep 1
+done
+for n in A B; do
+    c=$(grep -Ec 'peer [0-9]+ .* is up' "${LOG[$n]}" || true)
+    [ "$c" -eq 1 ] || { echo "[rawkey] ERROR: node $n bounced (peer-up=$c, expected 1)"; exit 1; }
+done
+ping_ab 2 2 || { echo "[rawkey] ERROR: matrix broken after rekey"; exit 1; }
+echo "[rawkey] Rekey seamless (no bounce, data plane OK on new keys)."
+
+# ------------------------------------------------------------------ #
+# 5. Rogue node: untrusted key must be rejected                       #
+# ------------------------------------------------------------------ #
+
+echo "[rawkey] Starting rogue R (-> B, key B does not trust)..."
+start_node R "B" "B"   # R trusts B and dials it, but B does not trust R
+sleep 6
+if grep -Eq 'peer [0-9]+ .* is up' "${LOG[R]}"; then
+    echo "[rawkey] ERROR: rogue node established a session!"; exit 1
+fi
+grep -q "matches no configured <peer>" "${LOG[B]}" \
+    || { echo "[rawkey] ERROR: B never rejected the rogue key"; exit 1; }
+kill "${PID[R]}" 2>/dev/null || true; PID[R]=""
+ping_ab 1 2 || { echo "[rawkey] ERROR: A<->B degraded after rogue attempt"; exit 1; }
+echo "[rawkey] Rogue node rejected; A <-> B unaffected."

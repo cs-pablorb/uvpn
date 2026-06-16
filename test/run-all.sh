@@ -27,6 +27,7 @@ TESTS=(
     run-auth-test
     run-routed-subnet-test
     run-redirect-test
+    run-rawkey-test
 )
 
 fail=0
