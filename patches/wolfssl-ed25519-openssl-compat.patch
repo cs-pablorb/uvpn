@@ -1,4 +1,4 @@
-From cb66228ecb98186a6d5340172895ae48a1730d3e Mon Sep 17 00:00:00 2001
+From a6334dcb517646e834b77a690ecf5f8197966665 Mon Sep 17 00:00:00 2001
 From: Antonio Quartulli <antonio@clavenza.it>
 Date: Wed, 17 Jun 2026 01:28:27 +0200
 Subject: [PATCH] Ed25519 support in the OpenSSL compatibility layer
@@ -31,15 +31,21 @@ each mirroring the adjacent RSA/ECC/X25519 case:
   Ed25519 public key, keeping the X.509 public-key buffer as the raw key
   bytes to match how DecodeCert/StoreKey store it.
 
+tests/api.c gains test_wolfSSL_EVP_PKEY_ED25519_openssl, which exercises
+the whole sequence (keygen, i2d_PUBKEY, i2d_PKCS8_PRIV_KEY_INFO,
+d2i_AutoPrivateKey, self-signed X509_sign with a NULL digest, X509_get_pubkey
+round-trip, and loading the key+cert into an SSL_CTX).
+
 Requires --enable-ed25519 --enable-certgen.
 
 Signed-off-by: Antonio Quartulli <antonio@clavenza.it>
 ---
  src/pk.c               |  16 ++++++
  src/x509.c             | 122 ++++++++++++++++++++++++++++++++++++++++-
+ tests/api.c            | 106 +++++++++++++++++++++++++++++++++++
  wolfcrypt/src/evp.c    |  49 +++++++++++++++++
  wolfcrypt/src/evp_pk.c |  73 ++++++++++++++++++++++++
- 4 files changed, 259 insertions(+), 1 deletion(-)
+ 5 files changed, 365 insertions(+), 1 deletion(-)
 
 diff --git a/src/pk.c b/src/pk.c
 index bfc039e..c94cc4a 100644
@@ -257,6 +263,130 @@ index fd87b1d..43bb7d0 100644
  #endif
      default:
          return WOLFSSL_FAILURE;
+diff --git a/tests/api.c b/tests/api.c
+index f67b999..6cc5d52 100644
+--- a/tests/api.c
++++ b/tests/api.c
+@@ -10072,6 +10072,111 @@ static int test_wolfSSL_PKCS8(void)
+     return EXPECT_RESULT();
+ }
+ 
++/* Exercise Ed25519 through the OpenSSL-compatibility EVP/X509 surface the
++ * way an application does: generate a key, serialise the public
++ * (SubjectPublicKeyInfo) and private (PKCS#8) parts, build and sign an
++ * in-memory self-signed certificate with a NULL digest, read the public key
++ * back out, and load the key + cert into an SSL_CTX. */
++static int test_wolfSSL_EVP_PKEY_ED25519_openssl(void)
++{
++    EXPECT_DECLS;
++#if defined(OPENSSL_EXTRA) && defined(HAVE_ED25519) && \
++    defined(HAVE_ED25519_KEY_EXPORT) && defined(HAVE_ED25519_KEY_IMPORT) && \
++    defined(WOLFSSL_CERT_GEN) && !defined(NO_CERTS)
++    WOLFSSL_EVP_PKEY_CTX* ctx = NULL;
++    WOLFSSL_EVP_PKEY* pkey = NULL;
++    WOLFSSL_EVP_PKEY* certPub = NULL;
++    WOLFSSL_EVP_PKEY* decPriv = NULL;
++    WOLFSSL_PKCS8_PRIV_KEY_INFO* p8 = NULL;
++    WOLFSSL_X509* x509 = NULL;
++    WOLFSSL_X509_NAME* name = NULL;
++    WOLFSSL_ASN1_TIME* notBefore = NULL;
++    WOLFSSL_ASN1_TIME* notAfter = NULL;
++    unsigned char* spki = NULL;
++    unsigned char* spki2 = NULL;
++    unsigned char* p8der = NULL;
++    const unsigned char* tmp = NULL;
++    int spkiSz = 0;
++    int spki2Sz = 0;
++    int p8Sz = 0;
++    time_t t = 0;
++
++    /* (1) Generate an Ed25519 key purely through the EVP API. */
++    ExpectNotNull(ctx = wolfSSL_EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL));
++    ExpectIntEQ(wolfSSL_EVP_PKEY_keygen_init(ctx), WOLFSSL_SUCCESS);
++    ExpectIntEQ(wolfSSL_EVP_PKEY_keygen(ctx, &pkey), WOLFSSL_SUCCESS);
++    ExpectNotNull(pkey);
++
++    /* (2) Encode the public key as SubjectPublicKeyInfo. */
++    ExpectIntGT((spkiSz = wolfSSL_i2d_PUBKEY(pkey, &spki)), 0);
++
++    /* (3) Encode the private key as PKCS#8 PrivateKeyInfo. */
++    ExpectNotNull(p8 = wolfSSL_EVP_PKEY2PKCS8(pkey));
++    ExpectIntGT((p8Sz = wolfSSL_i2d_PKCS8_PKEY(p8, &p8der)), 0);
++
++    /* (7) Decode the PKCS#8 private key back into an EVP_PKEY. */
++    tmp = p8der;
++    ExpectNotNull(decPriv = wolfSSL_d2i_AutoPrivateKey(NULL, &tmp, p8Sz));
++
++    /* (4)(5) Build an in-memory self-signed cert; Ed25519 signs with a NULL
++     * digest (it carries its own hash). */
++    ExpectNotNull(x509 = wolfSSL_X509_new());
++    ExpectIntEQ(wolfSSL_X509_set_version(x509, 2), WOLFSSL_SUCCESS);
++    ExpectNotNull(name = wolfSSL_X509_NAME_new());
++    ExpectIntEQ(wolfSSL_X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
++        (const byte*)"ed25519 test", -1, -1, 0), WOLFSSL_SUCCESS);
++    ExpectIntEQ(wolfSSL_X509_set_subject_name(x509, name), WOLFSSL_SUCCESS);
++    ExpectIntEQ(wolfSSL_X509_set_issuer_name(x509, name), WOLFSSL_SUCCESS);
++    ExpectIntEQ(wolfSSL_X509_set_pubkey(x509, pkey), WOLFSSL_SUCCESS);
++    t = XTIME(NULL);
++    ExpectNotNull(notBefore = wolfSSL_ASN1_TIME_adj(NULL, t, 0, 0));
++    ExpectNotNull(notAfter = wolfSSL_ASN1_TIME_adj(NULL, t, 365, 0));
++    ExpectTrue(wolfSSL_X509_set_notBefore(x509, notBefore));
++    ExpectTrue(wolfSSL_X509_set_notAfter(x509, notAfter));
++    ExpectIntGT(wolfSSL_X509_sign(x509, pkey, NULL), 0);
++
++    /* (8) The certificate's public key round-trips to the same SPKI. */
++    ExpectNotNull(certPub = wolfSSL_X509_get_pubkey(x509));
++    ExpectIntGT((spki2Sz = wolfSSL_i2d_PUBKEY(certPub, &spki2)), 0);
++    ExpectIntEQ(spki2Sz, spkiSz);
++    if ((spki != NULL) && (spki2 != NULL) && (spkiSz == spki2Sz)) {
++        ExpectIntEQ(XMEMCMP(spki, spki2, (size_t)spkiSz), 0);
++    }
++
++    /* (6) Load the generated key and cert into an SSL_CTX. */
++#if !defined(NO_TLS) && \
++    (!defined(NO_WOLFSSL_CLIENT) || !defined(NO_WOLFSSL_SERVER))
++    {
++        WOLFSSL_CTX* sslCtx = NULL;
++#ifndef NO_WOLFSSL_SERVER
++        ExpectNotNull(sslCtx = wolfSSL_CTX_new(wolfSSLv23_server_method()));
++#else
++        ExpectNotNull(sslCtx = wolfSSL_CTX_new(wolfSSLv23_client_method()));
++#endif
++        ExpectIntEQ(wolfSSL_CTX_use_certificate(sslCtx, x509),
++            WOLFSSL_SUCCESS);
++        ExpectIntEQ(wolfSSL_CTX_use_PrivateKey(sslCtx, pkey),
++            WOLFSSL_SUCCESS);
++        wolfSSL_CTX_free(sslCtx);
++    }
++#endif
++
++    XFREE(spki, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
++    XFREE(spki2, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
++    XFREE(p8der, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
++    wolfSSL_ASN1_TIME_free(notBefore);
++    wolfSSL_ASN1_TIME_free(notAfter);
++    wolfSSL_X509_NAME_free(name);
++    wolfSSL_X509_free(x509);
++    wolfSSL_EVP_PKEY_free(certPub);
++    wolfSSL_EVP_PKEY_free(decPriv);
++    wolfSSL_EVP_PKEY_free((WOLFSSL_EVP_PKEY*)p8);
++    wolfSSL_EVP_PKEY_free(pkey);
++    wolfSSL_EVP_PKEY_CTX_free(ctx);
++#endif
++    return EXPECT_RESULT();
++}
++
+ static int test_wolfSSL_PKCS8_ED25519(void)
+ {
+     EXPECT_DECLS;
+@@ -35065,6 +35170,7 @@ TEST_CASE testCases[] = {
+     /* PKCS8 testing */
+     TEST_DECL(test_wolfSSL_no_password_cb),
+     TEST_DECL(test_wolfSSL_PKCS8),
++    TEST_DECL(test_wolfSSL_EVP_PKEY_ED25519_openssl),
+     TEST_DECL(test_wolfSSL_PKCS8_ED25519),
+     TEST_DECL(test_wolfSSL_PKCS8_ED448),
+ 
 diff --git a/wolfcrypt/src/evp.c b/wolfcrypt/src/evp.c
 index 7dfa159..3afdc3f 100644
 --- a/wolfcrypt/src/evp.c
