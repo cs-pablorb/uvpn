@@ -1,4 +1,4 @@
-From a6334dcb517646e834b77a690ecf5f8197966665 Mon Sep 17 00:00:00 2001
+From 7fb530f3b67cc26d220a7293d1ed90b85b2b8497 Mon Sep 17 00:00:00 2001
 From: Antonio Quartulli <antonio@clavenza.it>
 Date: Wed, 17 Jun 2026 01:28:27 +0200
 Subject: [PATCH] Ed25519 support in the OpenSSL compatibility layer
@@ -42,13 +42,13 @@ Signed-off-by: Antonio Quartulli <antonio@clavenza.it>
 ---
  src/pk.c               |  16 ++++++
  src/x509.c             | 122 ++++++++++++++++++++++++++++++++++++++++-
- tests/api.c            | 106 +++++++++++++++++++++++++++++++++++
+ tests/api.c            | 112 +++++++++++++++++++++++++++++++++++++
  wolfcrypt/src/evp.c    |  49 +++++++++++++++++
  wolfcrypt/src/evp_pk.c |  73 ++++++++++++++++++++++++
- 5 files changed, 365 insertions(+), 1 deletion(-)
+ 5 files changed, 371 insertions(+), 1 deletion(-)
 
 diff --git a/src/pk.c b/src/pk.c
-index bfc039e..c94cc4a 100644
+index bfc039e5d..c94cc4aa4 100644
 --- a/src/pk.c
 +++ b/src/pk.c
 @@ -7373,6 +7373,22 @@ int pkcs8_encode(WOLFSSL_EVP_PKEY* pkey, byte* key, word32* keySz)
@@ -75,7 +75,7 @@ index bfc039e..c94cc4a 100644
      else {
          ret = NOT_COMPILED_IN;
 diff --git a/src/x509.c b/src/x509.c
-index fd87b1d..43bb7d0 100644
+index fd87b1da4..43bb7d01e 100644
 --- a/src/x509.c
 +++ b/src/x509.c
 @@ -6481,6 +6481,11 @@ WOLFSSL_EVP_PKEY* wolfSSL_X509_get_pubkey(WOLFSSL_X509* x509)
@@ -264,10 +264,10 @@ index fd87b1d..43bb7d0 100644
      default:
          return WOLFSSL_FAILURE;
 diff --git a/tests/api.c b/tests/api.c
-index f67b999..6cc5d52 100644
+index d34a5afef..84a274a5d 100644
 --- a/tests/api.c
 +++ b/tests/api.c
-@@ -10072,6 +10072,111 @@ static int test_wolfSSL_PKCS8(void)
+@@ -10074,6 +10074,117 @@ static int test_wolfSSL_PKCS8(void)
      return EXPECT_RESULT();
  }
  
@@ -285,19 +285,14 @@ index f67b999..6cc5d52 100644
 +    WOLFSSL_EVP_PKEY_CTX* ctx = NULL;
 +    WOLFSSL_EVP_PKEY* pkey = NULL;
 +    WOLFSSL_EVP_PKEY* certPub = NULL;
-+    WOLFSSL_EVP_PKEY* decPriv = NULL;
-+    WOLFSSL_PKCS8_PRIV_KEY_INFO* p8 = NULL;
 +    WOLFSSL_X509* x509 = NULL;
 +    WOLFSSL_X509_NAME* name = NULL;
 +    WOLFSSL_ASN1_TIME* notBefore = NULL;
 +    WOLFSSL_ASN1_TIME* notAfter = NULL;
 +    unsigned char* spki = NULL;
 +    unsigned char* spki2 = NULL;
-+    unsigned char* p8der = NULL;
-+    const unsigned char* tmp = NULL;
 +    int spkiSz = 0;
 +    int spki2Sz = 0;
-+    int p8Sz = 0;
 +    time_t t = 0;
 +
 +    /* (1) Generate an Ed25519 key purely through the EVP API. */
@@ -309,13 +304,27 @@ index f67b999..6cc5d52 100644
 +    /* (2) Encode the public key as SubjectPublicKeyInfo. */
 +    ExpectIntGT((spkiSz = wolfSSL_i2d_PUBKEY(pkey, &spki)), 0);
 +
-+    /* (3) Encode the private key as PKCS#8 PrivateKeyInfo. */
-+    ExpectNotNull(p8 = wolfSSL_EVP_PKEY2PKCS8(pkey));
-+    ExpectIntGT((p8Sz = wolfSSL_i2d_PKCS8_PKEY(p8, &p8der)), 0);
++    /* (3) Encode the private key as PKCS#8 PrivateKeyInfo and (7) decode it
++     * back.  These compat helpers (EVP_PKEY2PKCS8, i2d_PKCS8_PKEY,
++     * d2i_AutoPrivateKey) are only built with OPENSSL_ALL. */
++#if defined(OPENSSL_ALL) && !defined(NO_AES)
++    {
++        WOLFSSL_PKCS8_PRIV_KEY_INFO* p8 = NULL;
++        WOLFSSL_EVP_PKEY* decPriv = NULL;
++        unsigned char* p8der = NULL;
++        const unsigned char* tmp = NULL;
++        int p8Sz = 0;
 +
-+    /* (7) Decode the PKCS#8 private key back into an EVP_PKEY. */
-+    tmp = p8der;
-+    ExpectNotNull(decPriv = wolfSSL_d2i_AutoPrivateKey(NULL, &tmp, p8Sz));
++        ExpectNotNull(p8 = wolfSSL_EVP_PKEY2PKCS8(pkey));
++        ExpectIntGT((p8Sz = wolfSSL_i2d_PKCS8_PKEY(p8, &p8der)), 0);
++        tmp = p8der;
++        ExpectNotNull(decPriv = wolfSSL_d2i_AutoPrivateKey(NULL, &tmp, p8Sz));
++
++        XFREE(p8der, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
++        wolfSSL_EVP_PKEY_free(decPriv);
++        wolfSSL_EVP_PKEY_free((WOLFSSL_EVP_PKEY*)p8);
++    }
++#endif
 +
 +    /* (4)(5) Build an in-memory self-signed cert; Ed25519 signs with a NULL
 +     * digest (it carries its own hash). */
@@ -362,14 +371,11 @@ index f67b999..6cc5d52 100644
 +
 +    XFREE(spki, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
 +    XFREE(spki2, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
-+    XFREE(p8der, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
 +    wolfSSL_ASN1_TIME_free(notBefore);
 +    wolfSSL_ASN1_TIME_free(notAfter);
 +    wolfSSL_X509_NAME_free(name);
 +    wolfSSL_X509_free(x509);
 +    wolfSSL_EVP_PKEY_free(certPub);
-+    wolfSSL_EVP_PKEY_free(decPriv);
-+    wolfSSL_EVP_PKEY_free((WOLFSSL_EVP_PKEY*)p8);
 +    wolfSSL_EVP_PKEY_free(pkey);
 +    wolfSSL_EVP_PKEY_CTX_free(ctx);
 +#endif
@@ -379,7 +385,7 @@ index f67b999..6cc5d52 100644
  static int test_wolfSSL_PKCS8_ED25519(void)
  {
      EXPECT_DECLS;
-@@ -35065,6 +35170,7 @@ TEST_CASE testCases[] = {
+@@ -35068,6 +35179,7 @@ TEST_CASE testCases[] = {
      /* PKCS8 testing */
      TEST_DECL(test_wolfSSL_no_password_cb),
      TEST_DECL(test_wolfSSL_PKCS8),
@@ -388,7 +394,7 @@ index f67b999..6cc5d52 100644
      TEST_DECL(test_wolfSSL_PKCS8_ED448),
  
 diff --git a/wolfcrypt/src/evp.c b/wolfcrypt/src/evp.c
-index 7dfa159..3afdc3f 100644
+index 500128833..6278dc70e 100644
 --- a/wolfcrypt/src/evp.c
 +++ b/wolfcrypt/src/evp.c
 @@ -3820,6 +3820,9 @@ int wolfSSL_EVP_PKEY_keygen(WOLFSSL_EVP_PKEY_CTX *ctx,
@@ -455,7 +461,7 @@ index 7dfa159..3afdc3f 100644
          default:
              break;
 diff --git a/wolfcrypt/src/evp_pk.c b/wolfcrypt/src/evp_pk.c
-index f719bb5..95bae27 100644
+index 777f012e3..04b1e5213 100644
 --- a/wolfcrypt/src/evp_pk.c
 +++ b/wolfcrypt/src/evp_pk.c
 @@ -283,6 +283,17 @@ static int d2iTryEd25519Key(WOLFSSL_EVP_PKEY** out, const unsigned char* mem,
@@ -476,7 +482,7 @@ index f719bb5..95bae27 100644
      /* Create an EVP PKEY object holding the input DER bytes. If the caller
       * already populated the EVP PKEY with the input bytes (pkey.ptr set),
       * skip the allocate/copy. */
-@@ -1600,6 +1611,16 @@ WOLFSSL_EVP_PKEY* wolfSSL_d2i_AutoPrivateKey(WOLFSSL_EVP_PKEY** pkey,
+@@ -1601,6 +1612,16 @@ WOLFSSL_EVP_PKEY* wolfSSL_d2i_AutoPrivateKey(WOLFSSL_EVP_PKEY** pkey,
  
      /* Take off PKCS#8 wrapper if found. */
      if ((len = ToTraditionalInline_ex(der, &idx, keyLen, &algId)) >= 0) {
@@ -493,7 +499,7 @@ index f719bb5..95bae27 100644
          der += idx;
          keyLen = (word32)len;
      }
-@@ -2386,6 +2407,54 @@ static int wolfssl_i_i2d_ecpublickey(const WOLFSSL_EVP_PKEY* key,
+@@ -2387,6 +2408,54 @@ static int wolfssl_i_i2d_ecpublickey(const WOLFSSL_EVP_PKEY* key,
   * @return  WOLFSSL_FATAL_ERROR when key type not supported.
   * @return  WOLFSSL_FATAL_ERROR when dynamic memory allocation fails.
   */
@@ -548,7 +554,7 @@ index f719bb5..95bae27 100644
  int wolfSSL_i2d_PublicKey(const WOLFSSL_EVP_PKEY *key, unsigned char **der)
  {
      int ret;
-@@ -2404,6 +2473,10 @@ int wolfSSL_i2d_PublicKey(const WOLFSSL_EVP_PKEY *key, unsigned char **der)
+@@ -2405,6 +2474,10 @@ int wolfSSL_i2d_PublicKey(const WOLFSSL_EVP_PKEY *key, unsigned char **der)
      #ifdef HAVE_ECC
          case WC_EVP_PKEY_EC:
              return wolfssl_i_i2d_ecpublickey(key, key->ecc, der);
