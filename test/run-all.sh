@@ -28,6 +28,7 @@ TESTS=(
     run-routed-subnet-test
     run-redirect-test
     run-rawkey-test
+    run-tlscrypt-b64-test
 )
 
 fail=0

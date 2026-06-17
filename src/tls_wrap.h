@@ -66,6 +66,19 @@ int tls_wrap_key_load_both_mem(const char *data,
 			       struct tls_wrap_key *responder_key);
 
 /*
+ * tls_wrap_key_load_both_auto - load from the "tls-crypt PARAM" argument.
+ *
+ * Tries to open PARAM as a key file; if that open fails, parses PARAM as a
+ * base64-encoded key (either the static-key file text or the raw key bytes).
+ * Fills both directional views like tls_wrap_key_load_both.
+ *
+ * Returns 0 on success, -1 on error.
+ */
+int tls_wrap_key_load_both_auto(const char *param,
+				struct tls_wrap_key *initiator_key,
+				struct tls_wrap_key *responder_key);
+
+/*
  * tls_crypt_wrap - encrypt and authenticate a control packet.
  *
  * Input layout expected in @plain / @plain_len:

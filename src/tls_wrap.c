@@ -127,6 +127,83 @@ static int key_file_parse(const char *path, uint8_t raw[512])
 	return key_data_parse(data, raw);
 }
 
+/* Decode single-line base64 into @out (capacity @outcap); *outlen gets the
+ * true decoded length.  Returns 0 on success, -1 on error.
+ *
+ * EVP_DecodeBlock writes inlen/4*3 bytes and reports the length differently
+ * across OpenSSL (padding-rounded) and wolfSSL (de-padded), so derive the
+ * true length from the input's padding instead of its return value. */
+static int b64_decode(const char *b64, uint8_t *out, size_t outcap,
+		      size_t *outlen)
+{
+	size_t inlen = strlen(b64);
+
+	if (inlen < 4 || inlen % 4 != 0)
+		return -1;
+
+	size_t rounded = inlen / 4 * 3;
+
+	if (rounded > outcap)
+		return -1;
+
+	int pad = 0;
+
+	if (b64[inlen - 1] == '=')
+		pad++;
+	if (b64[inlen - 2] == '=')
+		pad++;
+	if (EVP_DecodeBlock(out, (const unsigned char *)b64, (int)inlen) < 0)
+		return -1;
+	*outlen = rounded - (size_t)pad;
+	return 0;
+}
+
+/*
+ * Parse a tls-crypt key given as the "tls-crypt PARAM" argument: try to open
+ * PARAM as a file first, and only if that open fails treat PARAM as a
+ * base64-encoded key.  The base64 may encode either the static-key file text
+ * (e.g. "base64 ta.key") or the raw key bytes; both are accepted.
+ * Returns 0 on success, -1 on error.
+ */
+static int key_param_parse(const char *param, uint8_t raw[512])
+{
+	FILE *fp = fopen(param, "r");
+
+	if (fp) {
+		char data[8192];
+		size_t n = fread(data, 1, sizeof(data) - 1, fp);
+
+		fclose(fp);
+		data[n] = '\0';
+		return key_data_parse(data, raw);
+	}
+
+	/* Not a readable file: treat the argument as a base64-encoded key. */
+	uint8_t dec[8192];
+	size_t declen = 0;
+
+	if (b64_decode(param, dec, sizeof(dec) - 1, &declen) < 0) {
+		logmsg("tls_wrap: tls-crypt argument is neither a readable file nor valid base64\n");
+		return -1;
+	}
+	dec[declen] = '\0';
+
+	/* base64 of the static-key file text (PEM/hex wrapper). */
+	if (strstr((const char *)dec, "-----BEGIN OpenVPN Static key"))
+		return key_data_parse((const char *)dec, raw);
+
+	/* base64 of the raw key bytes (key_split uses the first 256). */
+	if (declen >= 256 && declen <= 512) {
+		memset(raw, 0, 512);
+		memcpy(raw, dec, declen);
+		return 0;
+	}
+
+	logmsg("tls_wrap: base64 tls-crypt key has unexpected size (%zu bytes)\n",
+	       declen);
+	return -1;
+}
+
 /*
  * key2[0]: cipher = raw[0..63],   hmac = raw[64..127]
  * key2[1]: cipher = raw[128..191], hmac = raw[192..255]
@@ -186,6 +263,19 @@ int tls_wrap_key_load_both_mem(const char *data,
 	uint8_t raw[512];
 
 	if (key_data_parse(data, raw) < 0)
+		return -1;
+	key_split(raw, false, initiator_key);
+	key_split(raw, true, responder_key);
+	return 0;
+}
+
+int tls_wrap_key_load_both_auto(const char *param,
+				struct tls_wrap_key *initiator_key,
+				struct tls_wrap_key *responder_key)
+{
+	uint8_t raw[512];
+
+	if (key_param_parse(param, raw) < 0)
 		return -1;
 	key_split(raw, false, initiator_key);
 	key_split(raw, true, responder_key);

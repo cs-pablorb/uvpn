@@ -782,9 +782,9 @@ int uvpn_main(int argc, char **argv)
 			   tls_wrap_key_load_both_mem(a.tls_crypt_inline,
 						      &ctx.initiator_key,
 						      &ctx.responder_key) :
-			   tls_wrap_key_load_both(a.tls_crypt_file,
-						  &ctx.initiator_key,
-						  &ctx.responder_key);
+			   tls_wrap_key_load_both_auto(a.tls_crypt_file,
+						       &ctx.initiator_key,
+						       &ctx.responder_key);
 	if (kret < 0) {
 		logmsg("uvpn: failed to load tls-crypt key\n");
 		goto err_udp;
