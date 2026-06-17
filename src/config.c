@@ -548,9 +548,11 @@ int parse_args(int argc, char **argv, struct args *a)
 		i += used;
 	}
 
-	/* tls-crypt and dev are required in either authentication mode */
-	if (!a->dev || (!a->tls_crypt_file && !a->tls_crypt_inline)) {
-		logmsg("uvpn: dev and tls-crypt are required\n");
+	/* tls-crypt is required in either authentication mode; dev is
+	 * optional (a free uvpnX name is auto-assigned when omitted).
+	 */
+	if (!a->tls_crypt_file && !a->tls_crypt_inline) {
+		logmsg("uvpn: tls-crypt is required\n");
 		return -1;
 	}
 

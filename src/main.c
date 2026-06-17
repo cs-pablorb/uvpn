@@ -22,6 +22,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
@@ -749,23 +750,44 @@ int uvpn_main(int argc, char **argv)
 	};
 
 	/* Create the ovpn interface in multi-peer mode */
-	ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx);
-	if (!ctx.dco && errno == EEXIST) {
-		/* A previous instance crashed without cleaning up: its ovpn
-		 * interface (with stale peers and keys) is still around.
-		 * Delete and recreate it — but only if it really is an ovpn
-		 * link, never someone else's interface.
-		 */
-		logmsg(
-			"uvpn: stale %s interface found (previous crash?), recreating\n",
-			a.dev);
-		char cmd[192];
+	if (a.dev) {
+		ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx);
+		if (!ctx.dco && errno == EEXIST) {
+			/* A previous instance crashed without cleaning up: its
+			 * ovpn interface (with stale peers and keys) is still
+			 * around.  Delete and recreate it, but only if it really
+			 * is an ovpn link, never someone else's interface.
+			 */
+			logmsg(
+				"uvpn: stale %s interface found (previous crash?), recreating\n",
+				a.dev);
+			char cmd[192];
 
-		snprintf(cmd, sizeof(cmd),
-			 "ip -d link show dev %s | grep -qw ovpn && ip link del dev %s",
-			 a.dev, a.dev);
-		if (system(cmd) == 0)
+			snprintf(cmd, sizeof(cmd),
+				 "ip -d link show dev %s | grep -qw ovpn && ip link del dev %s",
+				 a.dev, a.dev);
+			if (system(cmd) == 0)
+				ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs,
+						  &ctx);
+		}
+	} else {
+		/* No --dev: use the first uvpnX name that is free.  Try to
+		 * create each in turn and advance on EEXIST rather than
+		 * checking availability first (which would race with another
+		 * instance grabbing the name between check and create).  A
+		 * name in use is left alone (it may be another live uvpn).
+		 */
+		static char devname[IFNAMSIZ];
+
+		for (int i = 0; i < 256; i++) {
+			snprintf(devname, sizeof(devname), "uvpn%d", i);
+			a.dev = devname;
 			ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx);
+			if (ctx.dco || errno != EEXIST)
+				break;
+		}
+		if (ctx.dco)
+			logmsg("uvpn: using interface %s\n", a.dev);
 	}
 	if (!ctx.dco) {
 		logmsg("uvpn: dco_new(%s) failed: %s\n", a.dev,
