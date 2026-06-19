@@ -218,6 +218,17 @@ struct remote_slot {
 	 * apart on the shared MP device.
 	 */
 	int udp_fd; /* -1 when not in pull mode */
+
+	/* Credentials this remote's sessions present, resolved once at
+	 * startup: a <connection> block's own field where set, otherwise the
+	 * global default.  Bare remotes resolve entirely to the globals.
+	 */
+	const char *cert_file, *cert_inline;
+	const char *key_file, *key_inline;
+	const char *ca_file, *ca_inline;
+	const uint8_t (*fps)[32];
+	int fp_count;
+	struct tls_wrap_key initiator_key, responder_key;
 };
 
 struct app_ctx {
@@ -283,9 +294,13 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 	if (!sess)
 		return -1;
 
-	/* A pulled remote talks to its server over a dedicated UDP socket
-	 * (the kernel needs it to tell same-rx_id server peers apart)
+	/* An initiated remote (remote >= 0) carries its own resolved
+	 * credentials and tls-crypt keys (per-<connection> overrides merged
+	 * over the globals at startup); an inbound responder (remote < 0) uses
+	 * the global defaults.  A pulled remote additionally talks over its own
+	 * UDP socket (the kernel needs it to tell same-rx_id servers apart).
 	 */
+	const struct remote_slot *cr = remote >= 0 ? &ctx->remotes[remote] : NULL;
 	const struct remote_slot *rs =
 		(remote >= 0 && ctx->args->pull) ? &ctx->remotes[remote] : NULL;
 
@@ -297,15 +312,18 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		 * responder (remote < 0) logs under its source address
 		 */
 		.peer_spec = remote >= 0 ? ctx->remotes[remote].label : NULL,
-		.cert_file = ctx->args->cert_file,
-		.cert_inline = ctx->args->cert_inline,
-		.key_file = ctx->args->key_file,
-		.key_inline = ctx->args->key_inline,
-		.ca_file = ctx->args->ca_file,
-		.ca_inline = ctx->args->ca_inline,
-		.peer_fingerprints = ctx->args->fp_count ? ctx->args->fps :
-							   NULL,
-		.peer_fingerprint_count = ctx->args->fp_count,
+		.cert_file = cr ? cr->cert_file : ctx->args->cert_file,
+		.cert_inline = cr ? cr->cert_inline : ctx->args->cert_inline,
+		.key_file = cr ? cr->key_file : ctx->args->key_file,
+		.key_inline = cr ? cr->key_inline : ctx->args->key_inline,
+		.ca_file = cr ? cr->ca_file : ctx->args->ca_file,
+		.ca_inline = cr ? cr->ca_inline : ctx->args->ca_inline,
+		.peer_fingerprints = cr ? cr->fps :
+			(ctx->args->fp_count ? ctx->args->fps : NULL),
+		.peer_fingerprint_count = cr ? cr->fp_count : ctx->args->fp_count,
+		/* raw-key (mesh) auth stays global; it cannot be combined with
+		 * per-remote <connection> credentials
+		 */
 		.privkey_b64 = ctx->args->privkey_b64,
 		.pubkey_b64 = ctx->args->pubkey_b64,
 		.peers = ctx->args->peer_count ? ctx->args->peers : NULL,
@@ -313,8 +331,8 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		/* both directions; session_init selects the active one by role,
 		 * and a simultaneous-open role flip reselects it
 		 */
-		.wrap_key_initiator = ctx->initiator_key,
-		.wrap_key_responder = ctx->responder_key,
+		.wrap_key_initiator = cr ? cr->initiator_key : ctx->initiator_key,
+		.wrap_key_responder = cr ? cr->responder_key : ctx->responder_key,
 		.dco = ctx->dco,
 		.dco_peer_id = ctx->next_peer_id++,
 		.ifname = ctx->args->dev,
@@ -724,21 +742,112 @@ int uvpn_main(int argc, char **argv)
 
 	ctx.args = &a;
 	ctx.next_peer_id = 1;
-	ctx.remote_count = a.remote_count;
+	/* Load the global tls-crypt key (both directional variants).  It is
+	 * the default for bare remotes and inbound responders; <connection>
+	 * blocks may override it per remote.  Loaded here (before the remote
+	 * table) so each remote can copy or fall back to it.
+	 */
+	bool have_global_tc = a.tls_crypt_file || a.tls_crypt_inline;
+
+	if (have_global_tc) {
+		int kret = a.tls_crypt_inline ?
+				   tls_wrap_key_load_both_mem(a.tls_crypt_inline,
+							      &ctx.initiator_key,
+							      &ctx.responder_key) :
+				   tls_wrap_key_load_both_auto(a.tls_crypt_file,
+							       &ctx.initiator_key,
+							       &ctx.responder_key);
+		if (kret < 0) {
+			logmsg("uvpn: failed to load tls-crypt key\n");
+			return 1;
+		}
+	}
+
+	/* Build the initiated-remote table.  Bare `remote`s use the global
+	 * credentials and tls-crypt key; <connection> blocks use their own,
+	 * inheriting the globals for any field they omit.  The two forms are
+	 * mutually exclusive (checked in parse_args), so exactly one of these
+	 * loops contributes; the combined count never exceeds MAX_REMOTES.
+	 * Label is "[host]:port" for an IPv6 literal, "host:port" otherwise.
+	 */
+	ctx.remote_count = 0;
 	for (int i = 0; i < a.remote_count; i++) {
-		struct remote_slot *rs = &ctx.remotes[i];
+		struct remote_slot *rs = &ctx.remotes[ctx.remote_count++];
 
 		rs->host = a.remotes[i];
 		rs->port = a.remote_ports[i] ? a.remote_ports[i] : a.port;
-		/* "[host]:port" for an IPv6 literal, "host:port" otherwise —
-		 * a compact label for this remote's log lines.
-		 */
 		snprintf(rs->label, sizeof(rs->label),
 			 strchr(rs->host, ':') ? "[%s]:%d" : "%s:%d", rs->host,
 			 rs->port);
 		rs->slot = -1;
 		rs->backoff = BACKOFF_INITIAL;
 		rs->udp_fd = -1;
+		rs->cert_file = a.cert_file;
+		rs->cert_inline = a.cert_inline;
+		rs->key_file = a.key_file;
+		rs->key_inline = a.key_inline;
+		rs->ca_file = a.ca_file;
+		rs->ca_inline = a.ca_inline;
+		rs->fps = a.fp_count ? a.fps : NULL;
+		rs->fp_count = a.fp_count;
+		rs->initiator_key = ctx.initiator_key;
+		rs->responder_key = ctx.responder_key;
+	}
+	for (int j = 0; j < a.connection_count; j++) {
+		const struct conn_creds *cc = &a.connections[j];
+		struct remote_slot *rs = &ctx.remotes[ctx.remote_count++];
+
+		rs->host = cc->host;
+		rs->port = cc->port ? cc->port : a.port;
+		snprintf(rs->label, sizeof(rs->label),
+			 strchr(rs->host, ':') ? "[%s]:%d" : "%s:%d", rs->host,
+			 rs->port);
+		rs->slot = -1;
+		rs->backoff = BACKOFF_INITIAL;
+		rs->udp_fd = -1;
+		/* per-field override of the global defaults */
+		rs->cert_file = cc->cert_file ? cc->cert_file : a.cert_file;
+		rs->cert_inline = cc->cert_file ? NULL : a.cert_inline;
+		rs->key_file = cc->key_file ? cc->key_file : a.key_file;
+		rs->key_inline = cc->key_file ? NULL : a.key_inline;
+		rs->ca_file = cc->ca_file ? cc->ca_file : a.ca_file;
+		rs->ca_inline = cc->ca_file ? NULL : a.ca_inline;
+		if (cc->fp_count) {
+			rs->fps = cc->fps;
+			rs->fp_count = cc->fp_count;
+		} else {
+			rs->fps = a.fp_count ? a.fps : NULL;
+			rs->fp_count = a.fp_count;
+		}
+		/* tls-crypt: the connection's own key, else the global one */
+		if (cc->tls_crypt) {
+			if (tls_wrap_key_load_both_auto(cc->tls_crypt,
+							&rs->initiator_key,
+							&rs->responder_key) < 0) {
+				logmsg("uvpn: %s: failed to load tls-crypt key\n",
+				       rs->label);
+				return 1;
+			}
+		} else if (have_global_tc) {
+			rs->initiator_key = ctx.initiator_key;
+			rs->responder_key = ctx.responder_key;
+		} else {
+			logmsg("uvpn: <connection> %s: tls-crypt required (no global default)\n",
+			       rs->label);
+			return 1;
+		}
+		/* validate the resolved credential set */
+		if ((!rs->cert_file && !rs->cert_inline) ||
+		    (!rs->key_file && !rs->key_inline)) {
+			logmsg("uvpn: <connection> %s: cert and key are required\n",
+			       rs->label);
+			return 1;
+		}
+		if (!rs->ca_file && !rs->ca_inline && rs->fp_count == 0) {
+			logmsg("uvpn: <connection> %s: ca or peer-fingerprint is required\n",
+			       rs->label);
+			return 1;
+		}
 	}
 
 	/* DCO callbacks */
@@ -799,18 +908,7 @@ int uvpn_main(int argc, char **argv)
 	if (ctx.udp_fd < 0)
 		goto err_dco;
 
-	/* Load the tls-crypt key in both directional variants */
-	int kret = a.tls_crypt_inline ?
-			   tls_wrap_key_load_both_mem(a.tls_crypt_inline,
-						      &ctx.initiator_key,
-						      &ctx.responder_key) :
-			   tls_wrap_key_load_both_auto(a.tls_crypt_file,
-						       &ctx.initiator_key,
-						       &ctx.responder_key);
-	if (kret < 0) {
-		logmsg("uvpn: failed to load tls-crypt key\n");
-		goto err_udp;
-	}
+	/* (tls-crypt keys were loaded with the remote table, above.) */
 
 	/* Local VPN address + link up (per-peer routes come later) */
 	if (configure_local_tun(&a) < 0)

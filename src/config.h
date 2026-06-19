@@ -25,6 +25,24 @@ struct peer_id {
 };
 
 /*
+ * Per-remote credentials, from a <connection> block: a remote plus the
+ * client cert/key, CA or peer-fingerprint, and tls-crypt key it should use,
+ * letting one uvpn talk to several stock servers each with its own identity.
+ * A NULL/empty field inherits the corresponding global default.  All
+ * pointers reference the config-file buffer (process lifetime).
+ */
+struct conn_creds {
+	const char *host; /* required */
+	int port; /* 0 = use the global --port */
+	const char *cert_file;
+	const char *key_file;
+	const char *ca_file;
+	const char *tls_crypt; /* file or base64; NULL = inherit global */
+	uint8_t fps[MAX_FPS][32];
+	int fp_count; /* 0 = inherit the global peer-fingerprints */
+};
+
+/*
  * Parsed configuration.
  *
  * Every credential can be given as a file path (cert_file, ...) or as
@@ -40,6 +58,12 @@ struct args {
 	const char *remotes[MAX_REMOTES];
 	int remote_ports[MAX_REMOTES];
 	int remote_count;
+	/* Per-remote credentials from <connection> blocks (a uvpn extension).
+	 * Each becomes an initiated remote using its own cert/key/CA/tls-crypt,
+	 * inheriting the global defaults below for any field it omits.
+	 */
+	struct conn_creds connections[MAX_REMOTES];
+	int connection_count;
 	int port;
 	const char *dev;
 	const char *tls_crypt_file, *tls_crypt_inline;
@@ -86,7 +110,8 @@ int parse_args(int argc, char **argv, struct args *a);
  * config_load - parse an OpenVPN-style config file into @a.
  *
  * One option per line (no "--" prefix), '#'/';' comments, and inline
- * blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint> <peer>.
+ * blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint> <peer>
+ * <connection> (a remote plus its own per-remote credentials).
  * The file content is kept in memory for the process lifetime.
  * Returns 0 on success, -1 on error (after printing a message).
  */

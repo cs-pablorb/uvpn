@@ -84,7 +84,11 @@ void usage(const char *prog)
 		"In a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\n"
 		"given inline as OpenVPN-style <tag>...</tag> blocks.  Raw-key auth\n"
 		"lists trusted peers as <peer> blocks holding 'name' and 'pubkey'\n"
-		"lines (mutually exclusive with cert/ca/peer-fingerprint).\n"
+		"lines (mutually exclusive with cert/ca/peer-fingerprint).  To reach\n"
+		"several servers with different identities, give each its own\n"
+		"<connection> block holding a 'remote' plus its cert/key/ca (or\n"
+		"peer-fingerprint) and tls-crypt; omitted fields inherit the\n"
+		"globals.  <connection> blocks and bare 'remote' lines do not mix.\n"
 		"\n"
 		"One-shot:\n"
 		"  --genkey                    print a fresh Ed25519 keypair as\n"
@@ -382,6 +386,85 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			return -1;
 		}
 		a->peer_count++;
+	} else if (!strcmp(tag, "connection")) {
+		/* Per-remote credentials (a uvpn extension): a 'remote' plus
+		 * the cert/key/ca/peer-fingerprint/tls-crypt it should use.
+		 * Omitted fields inherit the global defaults.  An unknown
+		 * sub-directive or a missing 'remote' is a hard error.
+		 */
+		if (a->connection_count >= MAX_REMOTES) {
+			logmsg("config: too many <connection> blocks (max %d)\n",
+				MAX_REMOTES);
+			return -1;
+		}
+
+		struct conn_creds *cc = &a->connections[a->connection_count];
+		char *save = NULL;
+
+		for (char *l = strtok_r(content, "\n", &save); l;
+		     l = strtok_r(NULL, "\n", &save)) {
+			while (isspace((unsigned char)*l))
+				l++;
+			if (*l == '\0' || *l == '#' || *l == ';')
+				continue;
+
+			/* split the directive from the rest of the line */
+			char *val = l;
+
+			while (*val && !isspace((unsigned char)*val))
+				val++;
+			if (*val) {
+				*val++ = '\0';
+				while (isspace((unsigned char)*val))
+					val++;
+			}
+
+			if (!strcmp(l, "remote")) {
+				/* "HOST [PORT]": split an optional numeric port */
+				char *sp = val;
+
+				while (*sp && !isspace((unsigned char)*sp))
+					sp++;
+				if (*sp) {
+					*sp++ = '\0';
+					while (isspace((unsigned char)*sp))
+						sp++;
+					if (is_number(sp))
+						cc->port = atoi(sp);
+				}
+				cc->host = val;
+			} else if (!strcmp(l, "cert")) {
+				cc->cert_file = val;
+			} else if (!strcmp(l, "key")) {
+				cc->key_file = val;
+			} else if (!strcmp(l, "ca")) {
+				cc->ca_file = val;
+			} else if (!strcmp(l, "tls-crypt")) {
+				cc->tls_crypt = val;
+			} else if (!strcmp(l, "peer-fingerprint")) {
+				if (cc->fp_count >= MAX_FPS) {
+					logmsg("config: <connection>: too many peer-fingerprints (max %d)\n",
+						MAX_FPS);
+					return -1;
+				}
+				if (parse_fingerprint(val, cc->fps[cc->fp_count]) <
+				    0) {
+					logmsg("config: <connection>: invalid fingerprint: %s\n",
+						val);
+					return -1;
+				}
+				cc->fp_count++;
+			} else {
+				logmsg("config: <connection>: unknown directive '%s'\n",
+					l);
+				return -1;
+			}
+		}
+		if (!cc->host || !*cc->host) {
+			logmsg("config: <connection> requires a 'remote'\n");
+			return -1;
+		}
+		a->connection_count++;
 	} else {
 		return OPT_UNKNOWN;
 	}
@@ -592,19 +675,31 @@ int parse_args(int argc, char **argv, struct args *a)
 		i += used;
 	}
 
-	/* tls-crypt is required in either authentication mode; dev is
-	 * optional (a free uvpnX name is auto-assigned when omitted).
+	/* Bare 'remote' (global creds) and <connection> blocks (per-remote
+	 * creds) are two ways to declare initiated remotes; combining them is
+	 * not supported (it would also let the two counts overflow the slot
+	 * table).
 	 */
-	if (!a->tls_crypt_file && !a->tls_crypt_inline) {
-		logmsg("uvpn: tls-crypt is required\n");
+	if (a->connection_count && a->remote_count) {
+		logmsg("uvpn: bare 'remote' and <connection> blocks cannot be combined\n");
 		return -1;
 	}
 
+	/* Credential validation.  dev is optional (a free uvpnX name is
+	 * auto-assigned when omitted).  When <connection> blocks are used,
+	 * each remote's full credential set (its own fields merged over the
+	 * global defaults) is validated per-remote at startup (main.c), so
+	 * the global cert/key/ca/tls-crypt may be partial or absent here.
+	 */
 	if (a->privkey_b64) {
-		/* Raw-key (WireGuard-style) mode: mutually exclusive with the
-		 * X.509 credentials, and needs our pubkey plus at least one
-		 * trusted <peer>.
+		/* Raw-key (WireGuard-style) mesh mode: mutually exclusive with
+		 * the X.509 credentials and with per-remote <connection> blocks;
+		 * needs our pubkey plus at least one trusted <peer>.
 		 */
+		if (a->connection_count) {
+			logmsg("uvpn: <connection> blocks cannot be combined with raw-key mode\n");
+			return -1;
+		}
 		if (a->cert_file || a->cert_inline || a->key_file ||
 		    a->key_inline || a->ca_file || a->ca_inline ||
 		    a->fp_count) {
@@ -619,7 +714,18 @@ int parse_args(int argc, char **argv, struct args *a)
 			logmsg("uvpn: raw-key mode requires at least one <peer> block\n");
 			return -1;
 		}
-	} else {
+		if (!a->tls_crypt_file && !a->tls_crypt_inline) {
+			logmsg("uvpn: tls-crypt is required\n");
+			return -1;
+		}
+	} else if (a->connection_count == 0) {
+		/* X.509 mode without <connection> blocks: the single global
+		 * credential set must be complete.
+		 */
+		if (!a->tls_crypt_file && !a->tls_crypt_inline) {
+			logmsg("uvpn: tls-crypt is required\n");
+			return -1;
+		}
 		if ((!a->cert_file && !a->cert_inline) ||
 		    (!a->key_file && !a->key_inline)) {
 			logmsg("uvpn: cert and key (or privkey) are required\n");
