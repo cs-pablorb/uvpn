@@ -19,6 +19,7 @@ TESTS=(
     run-interop-test
     run-server-interop-test
     run-multi-server-test
+    run-multi-cred-test
     run-simopen-test
     run-ipv6-test
     run-stock-config-test
