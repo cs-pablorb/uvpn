@@ -39,6 +39,7 @@
 #include "platform.h"
 #include "rawkey.h"
 #include "session.h"
+#include "tls_wrap.h"
 #include "version.h" /* UVPN_GIT, generated at build time */
 
 #ifndef UVPN_VERSION
@@ -686,6 +687,8 @@ int uvpn_main(int argc, char **argv)
 	 * before any device/socket setup. */
 	if (argc == 2 && !strcmp(argv[1], "--genkey"))
 		return rawkey_genkey_main();
+	if (argc == 2 && !strcmp(argv[1], "--genkey-tls-crypt"))
+		return tls_wrap_genkey_main();
 
 	logmsg("uvpn " UVPN_VERSION "+" UVPN_GIT
 	       " starting up — mesh OpenVPN control channel over kernel DCO\n");

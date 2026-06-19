@@ -18,11 +18,13 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/rand.h>
 
 #include "log.h"
 #include "proto.h"
@@ -279,6 +281,34 @@ int tls_wrap_key_load_both_auto(const char *param,
 		return -1;
 	key_split(raw, false, initiator_key);
 	key_split(raw, true, responder_key);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* --genkey-tls-crypt                                                   */
+/* ------------------------------------------------------------------ */
+
+int tls_wrap_genkey_main(void)
+{
+	/* tls-crypt only uses the two 128-byte key2 entries (the first 256
+	 * bytes of OpenVPN's 512-byte static key — see key_split); generating
+	 * just those and base64-encoding them is the shortest inline form
+	 * key_param_parse accepts (it zero-pads to 512). */
+	uint8_t raw[256];
+
+	if (RAND_bytes(raw, sizeof(raw)) != 1) {
+		logmsg("uvpn: --genkey-tls-crypt: random generation failed\n");
+		return 1;
+	}
+
+	/* 4 chars per 3 bytes + NUL, no embedded newlines. */
+	char b64[4 * ((sizeof(raw) + 2) / 3) + 1];
+
+	EVP_EncodeBlock((unsigned char *)b64, raw, (int)sizeof(raw));
+
+	/* Ready-to-paste config directive on stdout (errors go to stderr via
+	 * logmsg, keeping stdout clean for piping). */
+	printf("tls-crypt %s\n", b64);
 	return 0;
 }
 

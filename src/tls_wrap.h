@@ -79,6 +79,19 @@ int tls_wrap_key_load_both_auto(const char *param,
 				struct tls_wrap_key *responder_key);
 
 /*
+ * tls_wrap_genkey_main - one-shot --genkey-tls-crypt: generate a fresh
+ * tls-crypt static key and print it to stdout in the shortest inline form:
+ *
+ *   tls-crypt <base64>
+ *
+ * (256 random bytes — the two 128-byte key2 entries tls-crypt actually
+ * uses — base64-encoded, ready to paste into a config file).
+ *
+ * Returns 0 on success, non-zero on error.
+ */
+int tls_wrap_genkey_main(void);
+
+/*
  * tls_crypt_wrap - encrypt and authenticate a control packet.
  *
  * Input layout expected in @plain / @plain_len:
