@@ -402,14 +402,81 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		}
 
 		struct conn_creds *cc = &a->connections[a->connection_count];
-		char *save = NULL;
+		char *p = content;
 
-		for (char *l = strtok_r(content, "\n", &save); l;
-		     l = strtok_r(NULL, "\n", &save)) {
+		/* Walk the body line by line (not strtok, because nested inline
+		 * blocks span several lines and their content is taken verbatim).
+		 */
+		while (*p) {
+			char *l = p;
+			char *nl = strchr(p, '\n');
+
+			if (nl) {
+				*nl = '\0';
+				p = nl + 1;
+			} else {
+				p += strlen(p);
+			}
+
+			/* trim surrounding whitespace (incl. a trailing CR) */
 			while (isspace((unsigned char)*l))
 				l++;
+			size_t ll = strlen(l);
+
+			while (ll && isspace((unsigned char)l[ll - 1]))
+				l[--ll] = '\0';
 			if (*l == '\0' || *l == '#' || *l == ';')
 				continue;
+
+			/* Nested inline credential block: <cert>/<key>/<ca> ...
+			 * </tag>.  Capture the inner PEM verbatim (as the global
+			 * <cert> blocks do) and store it as the *_inline field.
+			 */
+			if (l[0] == '<' && l[1] != '/' && l[ll - 1] == '>') {
+				char btag[16];
+				size_t tl = ll - 2;
+				char closing[20];
+				char *bcontent = p;
+				char *bend = NULL;
+
+				if (tl >= sizeof(btag)) {
+					logmsg("config: <connection>: bad tag\n");
+					return -1;
+				}
+				memcpy(btag, l + 1, tl);
+				btag[tl] = '\0';
+
+				snprintf(closing, sizeof(closing), "</%s>", btag);
+				for (char *q = bcontent;
+				     (q = strstr(q, closing)) != NULL; q++) {
+					if (q == bcontent || q[-1] == '\n') {
+						bend = q;
+						break;
+					}
+				}
+				if (!bend) {
+					logmsg("config: <connection>: unterminated <%s> block\n",
+						btag);
+					return -1;
+				}
+				*bend = '\0';
+				p = bend + strlen(closing);
+				if (*p == '\n')
+					p++;
+
+				if (!strcmp(btag, "cert"))
+					cc->cert_inline = bcontent;
+				else if (!strcmp(btag, "key"))
+					cc->key_inline = bcontent;
+				else if (!strcmp(btag, "ca"))
+					cc->ca_inline = bcontent;
+				else {
+					logmsg("config: <connection>: unsupported inline <%s> block\n",
+						btag);
+					return -1;
+				}
+				continue;
+			}
 
 			/* split the directive from the rest of the line */
 			char *val = l;

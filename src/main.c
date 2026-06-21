@@ -809,12 +809,30 @@ int uvpn_main(int argc, char **argv)
 		rs->backoff = BACKOFF_INITIAL;
 		rs->udp_fd = -1;
 		/* per-field override of the global defaults */
-		rs->cert_file = cc->cert_file ? cc->cert_file : a.cert_file;
-		rs->cert_inline = cc->cert_file ? NULL : a.cert_inline;
-		rs->key_file = cc->key_file ? cc->key_file : a.key_file;
-		rs->key_inline = cc->key_file ? NULL : a.key_inline;
-		rs->ca_file = cc->ca_file ? cc->ca_file : a.ca_file;
-		rs->ca_inline = cc->ca_file ? NULL : a.ca_inline;
+		/* per field: inline > file > global (the global keeps both of
+		 * its forms, since inline wins over a path there too)
+		 */
+		if (cc->cert_inline || cc->cert_file) {
+			rs->cert_inline = cc->cert_inline;
+			rs->cert_file = cc->cert_inline ? NULL : cc->cert_file;
+		} else {
+			rs->cert_inline = a.cert_inline;
+			rs->cert_file = a.cert_file;
+		}
+		if (cc->key_inline || cc->key_file) {
+			rs->key_inline = cc->key_inline;
+			rs->key_file = cc->key_inline ? NULL : cc->key_file;
+		} else {
+			rs->key_inline = a.key_inline;
+			rs->key_file = a.key_file;
+		}
+		if (cc->ca_inline || cc->ca_file) {
+			rs->ca_inline = cc->ca_inline;
+			rs->ca_file = cc->ca_inline ? NULL : cc->ca_file;
+		} else {
+			rs->ca_inline = a.ca_inline;
+			rs->ca_file = a.ca_file;
+		}
 		if (cc->fp_count) {
 			rs->fps = cc->fps;
 			rs->fp_count = cc->fp_count;

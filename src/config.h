@@ -28,15 +28,17 @@ struct peer_id {
  * Per-remote credentials, from a <connection> block: a remote plus the
  * client cert/key, CA or peer-fingerprint, and tls-crypt key it should use,
  * letting one uvpn talk to several stock servers each with its own identity.
- * A NULL/empty field inherits the corresponding global default.  All
- * pointers reference the config-file buffer (process lifetime).
+ * cert/key/ca may be given as a file path or as a nested inline PEM block
+ * (<cert>...</cert> etc.; inline wins, as globally); either form overrides the
+ * global default, and a field left unset inherits it.  All pointers reference
+ * the config-file buffer (process lifetime).
  */
 struct conn_creds {
 	const char *host; /* required */
 	int port; /* 0 = use the global --port */
-	const char *cert_file;
-	const char *key_file;
-	const char *ca_file;
+	const char *cert_file, *cert_inline;
+	const char *key_file, *key_inline;
+	const char *ca_file, *ca_inline;
 	const char *tls_crypt; /* file or base64; NULL = inherit global */
 	uint8_t fps[MAX_FPS][32];
 	int fp_count; /* 0 = inherit the global peer-fingerprints */

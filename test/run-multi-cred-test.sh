@@ -256,6 +256,9 @@ start_servers() {
 # Build the uvpn config: two <connection> blocks, each with its own identity.
 write_conn_config() {
     CONF="$CRED_DIR/uvpn-conn.conf"
+    # Two <connection> blocks covering BOTH credential forms: S1 references
+    # its cert/key by file path, S2 carries them as nested inline <cert>/<key>
+    # blocks (no files) — the Android/inline case.
     cat > "$CONF" <<EOF
 dev tun0
 port $VPN_PORT
@@ -273,10 +276,14 @@ tls-crypt $CRED_DIR/tc1.key
 
 <connection>
 remote $S2_TRANSPORT $VPN_PORT
-cert $CRED_DIR/cl2.crt
-key $CRED_DIR/cl2.key
 peer-fingerprint SHA256:$(fp s2)
 tls-crypt $CRED_DIR/tc2.key
+<cert>
+$(cat "$CRED_DIR/cl2.crt")
+</cert>
+<key>
+$(cat "$CRED_DIR/cl2.key")
+</key>
 </connection>
 EOF
 }
