@@ -1225,11 +1225,16 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 	if (!X509_digest(cert, EVP_sha256(), digest, &dlen) || dlen != 32)
 		return 0;
 
-	/* Accept the certificate if it matches ANY configured fingerprint */
+	/* Accept the certificate if it matches ANY configured fingerprint;
+	 * record which one so a runtime revocation can target this session.
+	 */
 	for (int i = 0; i < sess->cfg.peer_fingerprint_count; i++) {
 		if (CRYPTO_memcmp(digest, sess->cfg.peer_fingerprints[i], 32) ==
-		    0)
+		    0) {
+			memcpy(sess->matched_fp, digest, 32);
+			sess->matched_fp_set = true;
 			return 1;
+		}
 	}
 
 	plogmsg(sess->peer_name, "peer certificate matches no configured fingerprint\n");

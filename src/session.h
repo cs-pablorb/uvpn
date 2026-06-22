@@ -170,6 +170,13 @@ struct session {
 	bool rawkey_mode;
 	char matched_peer_name[64];
 
+	/* Cert mode: the peer-fingerprint this session authenticated against
+	 * (recorded by the verify callback), so a runtime trust revocation can
+	 * find and tear down the affected session.
+	 */
+	bool matched_fp_set;
+	uint8_t matched_fp[32];
+
 	/* OpenSSL context */
 	SSL_CTX *ssl_ctx;
 	SSL *ssl;
