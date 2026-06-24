@@ -1,4 +1,4 @@
-From 52110f54a938198e5d0c7eecbea24a8301c14891 Mon Sep 17 00:00:00 2001
+From 8ccc27357a9ee11ca6cdb269b34a254a50a244ff Mon Sep 17 00:00:00 2001
 From: Antonio Quartulli <antonio@clavenza.it>
 Date: Wed, 17 Jun 2026 01:28:27 +0200
 Subject: [PATCH] Ed25519 support in the OpenSSL compatibility layer
@@ -19,11 +19,11 @@ those gaps, each mirroring the adjacent RSA/ECC/X25519 case:
   Ed25519 SubjectPublicKeyInfo.  i2d_PublicKey intentionally emits the full
   SPKI here (rather than the bare key) because i2d_PUBKEY aliases it and the
   PEM_write_PUBKEY / d2i_PUBKEY round-trip relies on it.
-- pkcs8_encode (src/pk.c): return the already-PKCS#8 cached DER for Ed25519
-  (as the DH case does) after checking it is present, so
-  i2d_PKCS8_PRIV_KEY_INFO works and a public-only key (e.g. one obtained
-  from X509_get_pubkey, which caches only the raw public key) is rejected
-  rather than emitted as a bogus private key.
+- pkcs8_encode (src/pk.c): build the Ed25519 PKCS#8 PrivateKeyInfo from the
+  key object with wc_Ed25519PrivateKeyToDer() (gated on HAVE_ED25519_KEY_EXPORT,
+  else NOT_COMPILED_IN), so i2d_PKCS8_PRIV_KEY_INFO works. A public-only key
+  (e.g. from X509_get_pubkey) has privKeySet == 0 and is rejected rather than
+  emitted as a bogus private key.
 - d2iTryEd25519Key (wolfcrypt/src/evp_pk.c): derive the public key after
   decoding a PKCS#8 private key (v1 carries only the seed) so the decoded
   EVP_PKEY is complete.
@@ -63,17 +63,17 @@ generation are on by default with --enable-ed25519).
 
 Signed-off-by: Antonio Quartulli <antonio@clavenza.it>
 ---
- src/pk.c                  |  48 ++++++++-
+ src/pk.c                  |  31 +++++-
  src/ssl.c                 |   3 +
  src/x509.c                | 142 +++++++++++++++++++++++-
  tests/api.c               | 222 ++++++++++++++++++++++++++++++++++++++
  wolfcrypt/src/evp.c       |  51 +++++++++
  wolfcrypt/src/evp_pk.c    |  80 ++++++++++++++
  wolfssl/openssl/ed25519.h |   3 +-
- 7 files changed, 542 insertions(+), 7 deletions(-)
+ 7 files changed, 525 insertions(+), 7 deletions(-)
 
 diff --git a/src/pk.c b/src/pk.c
-index bfc039e5d..a2e131cfb 100644
+index bfc039e5d..91db16fe1 100644
 --- a/src/pk.c
 +++ b/src/pk.c
 @@ -5518,8 +5518,8 @@ int wolfSSL_ED25519_verify(const unsigned char *msg, unsigned int msgSz,
@@ -97,50 +97,33 @@ index bfc039e5d..a2e131cfb 100644
  
  /*******************************************************************************
   * END OF ED25519 API
-@@ -7373,6 +7374,47 @@ int pkcs8_encode(WOLFSSL_EVP_PKEY* pkey, byte* key, word32* keySz)
+@@ -7373,6 +7374,30 @@ int pkcs8_encode(WOLFSSL_EVP_PKEY* pkey, byte* key, word32* keySz)
          curveOid = NULL;
          oidSz = 0;
      }
 +#endif
 +#if defined(HAVE_ED25519)
 +    else if (pkey->type == WC_EVP_PKEY_ED25519) {
-+        if (keySz == NULL)
++    #if defined(HAVE_ED25519_KEY_EXPORT)
++        /* Build the PKCS#8 PrivateKeyInfo from the key object. A public-only
++         * key (e.g. from wolfSSL_X509_get_pubkey()) has no private half to
++         * encode (privKeySet == 0) and is rejected. */
++        if (keySz == NULL || pkey->ed25519 == NULL ||
++                !pkey->ed25519->privKeySet)
 +            return BAD_FUNC_ARG;
 +
-+        /* Only a cache larger than the raw key size is the PKCS#8
-+         * PrivateKeyInfo set by the keygen/decode paths; return it as-is
-+         * (same as the DH special case above). A bare ED25519_KEY_SIZE
-+         * cache is not PKCS#8: EVP_PKEY_new_raw_private_key() stores the raw
-+         * private seed there and wolfSSL_X509_get_pubkey() the raw public
-+         * key, so it must not be emitted as if it were PKCS#8 DER. */
-+        if (pkey->pkey.ptr != NULL && pkey->pkey_sz > ED25519_KEY_SIZE) {
-+            *keySz = (word32)pkey->pkey_sz;
-+            if (key == NULL)
-+                return LENGTH_ONLY_E;
++        ret = wc_Ed25519PrivateKeyToDer(pkey->ed25519, NULL, 0);
++        if (ret <= 0)
++            return (ret < 0) ? ret : BAD_FUNC_ARG;
 +
-+            XMEMCPY(key, pkey->pkey.ptr, (size_t)pkey->pkey_sz);
-+            return pkey->pkey_sz;
-+        }
++        *keySz = (word32)ret;
++        if (key == NULL)
++            return LENGTH_ONLY_E;
 +
-+    #if defined(HAVE_ED25519_KEY_EXPORT)
-+        /* Otherwise build a real PKCS#8 wrapper from the private key. A
-+         * public-only key (e.g. from wolfSSL_X509_get_pubkey()) has no
-+         * private half to encode and falls through to the error below. */
-+        if (pkey->ed25519 != NULL && pkey->ed25519->privKeySet) {
-+            ret = wc_Ed25519PrivateKeyToDer(pkey->ed25519, NULL, 0);
-+            if (ret <= 0)
-+                return (ret < 0) ? ret : BAD_FUNC_ARG;
-+
-+            *keySz = (word32)ret;
-+            if (key == NULL)
-+                return LENGTH_ONLY_E;
-+
-+            return wc_Ed25519PrivateKeyToDer(pkey->ed25519, key, *keySz);
-+        }
++        return wc_Ed25519PrivateKeyToDer(pkey->ed25519, key, *keySz);
++    #else
++        return NOT_COMPILED_IN;
 +    #endif /* HAVE_ED25519_KEY_EXPORT */
-+
-+        /* No PKCS#8 cache and no private key to build one from. */
-+        return BAD_FUNC_ARG;
 +    }
  #endif
      else {
