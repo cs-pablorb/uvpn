@@ -1,4 +1,4 @@
-From 7fb530f3b67cc26d220a7293d1ed90b85b2b8497 Mon Sep 17 00:00:00 2001
+From 52110f54a938198e5d0c7eecbea24a8301c14891 Mon Sep 17 00:00:00 2001
 From: Antonio Quartulli <antonio@clavenza.it>
 Date: Wed, 17 Jun 2026 01:28:27 +0200
 Subject: [PATCH] Ed25519 support in the OpenSSL compatibility layer
@@ -8,15 +8,22 @@ the TLS 1.3 stack already authenticates with Ed25519 certificates, but the
 OpenSSL-compatibility surface was missing the dispatch for several common
 operations, so an application driving Ed25519 purely through the OpenSSL
 API (EVP_PKEY_keygen, i2d_PUBKEY, X509_sign of an in-memory self-signed
-cert, then loading it into an SSL_CTX) could not use it.  Fill those gaps,
-each mirroring the adjacent RSA/ECC/X25519 case:
+cert, X509_verify, then loading it into an SSL_CTX) could not use it.  Fill
+those gaps, each mirroring the adjacent RSA/ECC/X25519 case:
 
 - EVP_PKEY_keygen (wolfcrypt/src/evp.c): generate an Ed25519 key and cache
-  the PKCS#8 PrivateKeyInfo DER, like the EC/RSA cases.
+  the PKCS#8 PrivateKeyInfo DER, like the EC/RSA cases; if the DER cannot be
+  cached the freshly generated key is freed so a failed keygen never leaves
+  a partial key behind.
 - wolfSSL_i2d_PublicKey / i2d_PUBKEY (wolfcrypt/src/evp_pk.c): encode an
-  Ed25519 SubjectPublicKeyInfo.
-- pkcs8_encode (src/pk.c): return the already-PKCS#8 cached DER for
-  Ed25519 (as the DH case does), so i2d_PKCS8_PRIV_KEY_INFO works.
+  Ed25519 SubjectPublicKeyInfo.  i2d_PublicKey intentionally emits the full
+  SPKI here (rather than the bare key) because i2d_PUBKEY aliases it and the
+  PEM_write_PUBKEY / d2i_PUBKEY round-trip relies on it.
+- pkcs8_encode (src/pk.c): return the already-PKCS#8 cached DER for Ed25519
+  (as the DH case does) after checking it is present, so
+  i2d_PKCS8_PRIV_KEY_INFO works and a public-only key (e.g. one obtained
+  from X509_get_pubkey, which caches only the raw public key) is rejected
+  rather than emitted as a bogus private key.
 - d2iTryEd25519Key (wolfcrypt/src/evp_pk.c): derive the public key after
   decoding a PKCS#8 private key (v1 carries only the seed) so the decoded
   EVP_PKEY is complete.
@@ -25,57 +32,135 @@ each mirroring the adjacent RSA/ECC/X25519 case:
   STRING, which the RSA/ECC sequence-counting heuristic cannot classify).
 - X509_sign / X509_resign_cert / sigTypeFromPKEY / wolfssl_x509_make_der
   (src/x509.c): sign a certificate with an Ed25519 key (NULL digest),
-  resolving the signature OID as ED25519k and building the SubjectPublicKey
-  from an ed25519_key.
+  resolving the signature type as CTC_ED25519 and building the
+  SubjectPublicKey from an ed25519_key.
+- X509_verify (src/x509.c): verify a certificate's signature with an
+  Ed25519 EVP_PKEY, exporting the raw public key for the check (the cached
+  DER is a PKCS#8 private blob, not the public key the verify path wants).
 - X509_set_pubkey / X509_get_pubkey (src/x509.c): set and retrieve an
   Ed25519 public key, keeping the X.509 public-key buffer as the raw key
   bytes to match how DecodeCert/StoreKey store it.
 
-tests/api.c gains test_wolfSSL_EVP_PKEY_ED25519_openssl, which exercises
-the whole sequence (keygen, i2d_PUBKEY, i2d_PKCS8_PRIV_KEY_INFO,
-d2i_AutoPrivateKey, self-signed X509_sign with a NULL digest, X509_get_pubkey
-round-trip, and loading the key+cert into an SSL_CTX).
+Ed25519 object lifetime goes through the existing wolfSSL_ED25519_new /
+wolfSSL_ED25519_free helpers.  Their guards (wolfssl/openssl/ed25519.h,
+src/pk.c) and the ssl.c include of openssl/ed25519.h are widened to also
+cover OPENSSL_EXTRA_X509_SMALL, since the X509 paths above build in that
+configuration too.  The individual operations are gated on
+HAVE_ED25519_KEY_IMPORT / HAVE_ED25519_KEY_EXPORT / HAVE_ED25519_MAKE_KEY
+so a build that disables one of those sub-features still compiles.
 
-Requires --enable-ed25519 --enable-certgen.
+tests/api.c gains test_wolfSSL_EVP_PKEY_ED25519_openssl, which exercises
+the whole sequence: keygen, i2d_PUBKEY, the raw-key constructors
+(EVP_PKEY_new_raw_public_key / EVP_PKEY_new_raw_private_key), the PKCS#8
+round-trip (EVP_PKEY2PKCS8, i2d_PKCS8_PKEY, d2i_AutoPrivateKey) including a
+check that the decoded key re-exports the same SPKI, a negative check that
+PKCS#8 export of a public-only key fails cleanly, a self-signed X509_sign
+with a NULL digest followed by X509_verify of the result, an X509_get_pubkey
+round-trip, and loading the key+cert into an SSL_CTX.
+
+Requires --enable-ed25519 --enable-certgen (key import/export and key
+generation are on by default with --enable-ed25519).
 
 Signed-off-by: Antonio Quartulli <antonio@clavenza.it>
 ---
- src/pk.c               |  16 ++++++
- src/x509.c             | 122 ++++++++++++++++++++++++++++++++++++++++-
- tests/api.c            | 112 +++++++++++++++++++++++++++++++++++++
- wolfcrypt/src/evp.c    |  49 +++++++++++++++++
- wolfcrypt/src/evp_pk.c |  73 ++++++++++++++++++++++++
- 5 files changed, 371 insertions(+), 1 deletion(-)
+ src/pk.c                  |  48 ++++++++-
+ src/ssl.c                 |   3 +
+ src/x509.c                | 142 +++++++++++++++++++++++-
+ tests/api.c               | 222 ++++++++++++++++++++++++++++++++++++++
+ wolfcrypt/src/evp.c       |  51 +++++++++
+ wolfcrypt/src/evp_pk.c    |  80 ++++++++++++++
+ wolfssl/openssl/ed25519.h |   3 +-
+ 7 files changed, 542 insertions(+), 7 deletions(-)
 
 diff --git a/src/pk.c b/src/pk.c
-index bfc039e5d..c94cc4aa4 100644
+index bfc039e5d..a2e131cfb 100644
 --- a/src/pk.c
 +++ b/src/pk.c
-@@ -7373,6 +7373,22 @@ int pkcs8_encode(WOLFSSL_EVP_PKEY* pkey, byte* key, word32* keySz)
+@@ -5518,8 +5518,8 @@ int wolfSSL_ED25519_verify(const unsigned char *msg, unsigned int msgSz,
+ 
+ #endif /* OPENSSL_EXTRA && HAVE_ED25519 */
+ 
+-#if (defined(OPENSSL_EXTRA) || defined(WOLFSSL_WPAS_SMALL)) && \
+-    defined(HAVE_ED25519)
++#if (defined(OPENSSL_EXTRA) || defined(WOLFSSL_WPAS_SMALL) || \
++    defined(OPENSSL_EXTRA_X509_SMALL)) && defined(HAVE_ED25519)
+ /* Allocate and initialize a new ed25519_key.
+  *
+  * @param [in] heap   Heap hint for memory allocation.
+@@ -5570,7 +5570,8 @@ void wolfSSL_ED25519_free(ed25519_key* key)
+     #endif
+     }
+ }
+-#endif /* (OPENSSL_EXTRA || WOLFSSL_WPAS_SMALL) && HAVE_ED25519 */
++#endif /* (OPENSSL_EXTRA || WOLFSSL_WPAS_SMALL || OPENSSL_EXTRA_X509_SMALL) &&
++        * HAVE_ED25519 */
+ 
+ /*******************************************************************************
+  * END OF ED25519 API
+@@ -7373,6 +7374,47 @@ int pkcs8_encode(WOLFSSL_EVP_PKEY* pkey, byte* key, word32* keySz)
          curveOid = NULL;
          oidSz = 0;
      }
 +#endif
 +#if defined(HAVE_ED25519)
 +    else if (pkey->type == WC_EVP_PKEY_ED25519) {
-+        /* The cached DER is already a PKCS#8 PrivateKeyInfo (set when the
-+         * key was generated or decoded), so return it as-is — same as the
-+         * DH special case above. */
 +        if (keySz == NULL)
 +            return BAD_FUNC_ARG;
 +
-+        *keySz = (word32)pkey->pkey_sz;
-+        if (key == NULL)
-+            return LENGTH_ONLY_E;
++        /* Only a cache larger than the raw key size is the PKCS#8
++         * PrivateKeyInfo set by the keygen/decode paths; return it as-is
++         * (same as the DH special case above). A bare ED25519_KEY_SIZE
++         * cache is not PKCS#8: EVP_PKEY_new_raw_private_key() stores the raw
++         * private seed there and wolfSSL_X509_get_pubkey() the raw public
++         * key, so it must not be emitted as if it were PKCS#8 DER. */
++        if (pkey->pkey.ptr != NULL && pkey->pkey_sz > ED25519_KEY_SIZE) {
++            *keySz = (word32)pkey->pkey_sz;
++            if (key == NULL)
++                return LENGTH_ONLY_E;
 +
-+        XMEMCPY(key, pkey->pkey.ptr, (size_t)pkey->pkey_sz);
-+        return pkey->pkey_sz;
++            XMEMCPY(key, pkey->pkey.ptr, (size_t)pkey->pkey_sz);
++            return pkey->pkey_sz;
++        }
++
++    #if defined(HAVE_ED25519_KEY_EXPORT)
++        /* Otherwise build a real PKCS#8 wrapper from the private key. A
++         * public-only key (e.g. from wolfSSL_X509_get_pubkey()) has no
++         * private half to encode and falls through to the error below. */
++        if (pkey->ed25519 != NULL && pkey->ed25519->privKeySet) {
++            ret = wc_Ed25519PrivateKeyToDer(pkey->ed25519, NULL, 0);
++            if (ret <= 0)
++                return (ret < 0) ? ret : BAD_FUNC_ARG;
++
++            *keySz = (word32)ret;
++            if (key == NULL)
++                return LENGTH_ONLY_E;
++
++            return wc_Ed25519PrivateKeyToDer(pkey->ed25519, key, *keySz);
++        }
++    #endif /* HAVE_ED25519_KEY_EXPORT */
++
++        /* No PKCS#8 cache and no private key to build one from. */
++        return BAD_FUNC_ARG;
 +    }
  #endif
      else {
          ret = NOT_COMPILED_IN;
+diff --git a/src/ssl.c b/src/ssl.c
+index c2a5827c9..efbff03e7 100644
+--- a/src/ssl.c
++++ b/src/ssl.c
+@@ -63,6 +63,9 @@
+     || defined(OPENSSL_EXTRA_X509_SMALL)                    \
+     || defined(HAVE_WEBSERVER) || defined(WOLFSSL_KEY_GEN))
+     #include <wolfssl/openssl/evp.h>
++    /* ed25519 compat helpers (wolfSSL_ED25519_new/free) are used by the X509
++     * Ed25519 paths, which also build under OPENSSL_EXTRA_X509_SMALL. */
++    #include <wolfssl/openssl/ed25519.h>
+     /* openssl headers end, wolfssl internal headers next */
+ #endif
+ 
 diff --git a/src/x509.c b/src/x509.c
-index fd87b1da4..43bb7d01e 100644
+index fd87b1da4..975692c2a 100644
 --- a/src/x509.c
 +++ b/src/x509.c
 @@ -6481,6 +6481,11 @@ WOLFSSL_EVP_PKEY* wolfSSL_X509_get_pubkey(WOLFSSL_X509* x509)
@@ -83,31 +168,23 @@ index fd87b1da4..43bb7d01e 100644
                  key->type = WC_EVP_PKEY_DILITHIUM;
              }
 +        #endif
-+        #if defined(HAVE_ED25519)
++        #if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_IMPORT)
 +            else if (x509->pubKeyOID == ED25519k) {
 +                key->type = WC_EVP_PKEY_ED25519;
 +            }
          #endif
              else {
                  key->type = WC_EVP_PKEY_EC;
-@@ -6572,6 +6577,37 @@ WOLFSSL_EVP_PKEY* wolfSSL_X509_get_pubkey(WOLFSSL_X509* x509)
+@@ -6572,6 +6577,29 @@ WOLFSSL_EVP_PKEY* wolfSSL_X509_get_pubkey(WOLFSSL_X509* x509)
                  }
              }
              #endif /* NO_DSA */
 +
 +            /* decode Ed25519 key */
-+            #if defined(HAVE_ED25519)
++            #if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_IMPORT)
 +            if (key->type == WC_EVP_PKEY_ED25519) {
-+                key->ed25519 = (ed25519_key*)XMALLOC(sizeof(ed25519_key),
-+                    x509->heap, DYNAMIC_TYPE_ED25519);
++                key->ed25519 = wolfSSL_ED25519_new(x509->heap, INVALID_DEVID);
 +                if (key->ed25519 == NULL) {
-+                    wolfSSL_EVP_PKEY_free(key);
-+                    return NULL;
-+                }
-+                if (wc_ed25519_init_ex(key->ed25519, x509->heap,
-+                        INVALID_DEVID) != 0) {
-+                    XFREE(key->ed25519, x509->heap, DYNAMIC_TYPE_ED25519);
-+                    key->ed25519 = NULL;
 +                    wolfSSL_EVP_PKEY_free(key);
 +                    return NULL;
 +                }
@@ -128,7 +205,69 @@ index fd87b1da4..43bb7d01e 100644
          }
      }
      return key;
-@@ -12225,6 +12261,14 @@ static int CertFromX509(Cert* cert, WOLFSSL_X509* x509)
+@@ -9010,6 +9038,12 @@ static int verifyX509orX509REQ(WOLFSSL_X509* x509, WOLFSSL_EVP_PKEY* pkey,
+     const byte* der;
+     int derSz = 0;
+     int type;
++    const byte* pubKey;
++    int pubKeySz;
++#if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_EXPORT)
++    byte edPubKey[ED25519_PUB_KEY_SIZE];
++    word32 edPubKeySz = (word32)sizeof(edPubKey);
++#endif
+ 
+     (void)req;
+ 
+@@ -9023,6 +9057,10 @@ static int verifyX509orX509REQ(WOLFSSL_X509* x509, WOLFSSL_EVP_PKEY* pkey,
+         return WOLFSSL_FATAL_ERROR;
+     }
+ 
++    /* Most key types verify against the cached public-key DER. */
++    pubKey   = (const byte*)pkey->pkey.ptr;
++    pubKeySz = pkey->pkey_sz;
++
+     switch (pkey->type) {
+         case WC_EVP_PKEY_RSA:
+             type = RSAk;
+@@ -9036,6 +9074,23 @@ static int verifyX509orX509REQ(WOLFSSL_X509* x509, WOLFSSL_EVP_PKEY* pkey,
+             type = DSAk;
+             break;
+ 
++    #if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_EXPORT)
++        case WC_EVP_PKEY_ED25519:
++            /* The signature check needs the raw public key; for Ed25519
++             * pkey->pkey.ptr holds a PKCS#8 private blob (or nothing), so
++             * export the public key from the ed25519_key instead. */
++            if (pkey->ed25519 == NULL ||
++                    wc_ed25519_export_public(pkey->ed25519, edPubKey,
++                        &edPubKeySz) != 0) {
++                WOLFSSL_MSG("Unable to export Ed25519 public key");
++                return WOLFSSL_FATAL_ERROR;
++            }
++            pubKey   = edPubKey;
++            pubKeySz = (int)edPubKeySz;
++            type     = ED25519k;
++            break;
++    #endif
++
+         default:
+             WOLFSSL_MSG("Unknown pkey key type");
+             return WOLFSSL_FATAL_ERROR;
+@@ -9044,11 +9099,11 @@ static int verifyX509orX509REQ(WOLFSSL_X509* x509, WOLFSSL_EVP_PKEY* pkey,
+ #ifdef WOLFSSL_CERT_REQ
+     if (req)
+         ret = CheckCSRSignaturePubKey(der, (word32)derSz, x509->heap,
+-                (unsigned char*)pkey->pkey.ptr, pkey->pkey_sz, type);
++                (unsigned char*)pubKey, pubKeySz, type);
+     else
+ #endif
+         ret = CheckCertSignaturePubKey(der, (word32)derSz, x509->heap,
+-                (unsigned char*)pkey->pkey.ptr, pkey->pkey_sz, type);
++                (unsigned char*)pubKey, pubKeySz, type);
+     if (ret == 0) {
+         return WOLFSSL_SUCCESS;
+     }
+@@ -12225,6 +12280,14 @@ static int CertFromX509(Cert* cert, WOLFSSL_X509* x509)
          int hashType;
          int sigType = WOLFSSL_FAILURE;
  
@@ -136,14 +275,14 @@ index fd87b1da4..43bb7d01e 100644
 +        /* Ed25519 carries its own hash, so md is unused (and may be NULL).
 +         * Resolve it before touching md. */
 +        if (pkey->type == WC_EVP_PKEY_ED25519) {
-+            return ED25519k;
++            return CTC_ED25519;
 +        }
 +    #endif
 +
          /* Convert key type and hash algorithm to a signature algorithm */
          if (wolfSSL_EVP_get_hashinfo(md, &hashType, NULL)
              == WC_NO_ERR_TRACE(WOLFSSL_FAILURE))
-@@ -12337,6 +12381,9 @@ static int CertFromX509(Cert* cert, WOLFSSL_X509* x509)
+@@ -12337,6 +12400,9 @@ static int CertFromX509(Cert* cert, WOLFSSL_X509* x509)
      #ifndef NO_DSA
          DsaKey* dsa = NULL;
      #endif
@@ -153,14 +292,13 @@ index fd87b1da4..43bb7d01e 100644
      #if defined(HAVE_FALCON)
          falcon_key* falcon = NULL;
      #endif
-@@ -12472,6 +12519,36 @@ static int CertFromX509(Cert* cert, WOLFSSL_X509* x509)
+@@ -12472,6 +12538,28 @@ static int CertFromX509(Cert* cert, WOLFSSL_X509* x509)
              key = (void*)dsa;
          }
      #endif
-+    #if defined(HAVE_ED25519)
++    #if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_IMPORT)
 +        if (x509->pubKeyOID == ED25519k) {
-+            ed25519 = (ed25519_key*)XMALLOC(sizeof(ed25519_key), NULL,
-+                                            DYNAMIC_TYPE_ED25519);
++            ed25519 = wolfSSL_ED25519_new(NULL, INVALID_DEVID);
 +            if (ed25519 == NULL) {
 +                WOLFSSL_MSG("Failed to allocate memory for ed25519_key");
 +                XFREE(cert, NULL, DYNAMIC_TYPE_CERT);
@@ -168,19 +306,12 @@ index fd87b1da4..43bb7d01e 100644
 +            }
 +
 +            type = ED25519_TYPE;
-+            ret = wc_ed25519_init(ed25519);
-+            if (ret != 0) {
-+                XFREE(ed25519, NULL, DYNAMIC_TYPE_ED25519);
-+                XFREE(cert, NULL, DYNAMIC_TYPE_CERT);
-+                return ret;
-+            }
 +            /* The X.509 public key buffer holds the raw Ed25519 key. */
 +            ret = wc_ed25519_import_public(x509->pubKey.buffer,
 +                                           x509->pubKey.length, ed25519);
 +            if (ret != 0) {
 +                WOLFSSL_ERROR_VERBOSE(ret);
-+                wc_ed25519_free(ed25519);
-+                XFREE(ed25519, NULL, DYNAMIC_TYPE_ED25519);
++                wolfSSL_ED25519_free(ed25519);
 +                XFREE(cert, NULL, DYNAMIC_TYPE_CERT);
 +                return ret;
 +            }
@@ -190,20 +321,19 @@ index fd87b1da4..43bb7d01e 100644
      #if defined(HAVE_FALCON)
          if ((x509->pubKeyOID == FALCON_LEVEL1k) ||
              (x509->pubKeyOID == FALCON_LEVEL5k)) {
-@@ -12723,6 +12800,12 @@ cleanup:
+@@ -12723,6 +12811,11 @@ cleanup:
              XFREE(ecc, NULL, DYNAMIC_TYPE_ECC);
          }
      #endif
 +    #if defined(HAVE_ED25519)
 +        if (x509->pubKeyOID == ED25519k) {
-+            wc_ed25519_free(ed25519);
-+            XFREE(ed25519, NULL, DYNAMIC_TYPE_ED25519);
++            wolfSSL_ED25519_free(ed25519);
 +        }
 +    #endif
      #ifndef NO_DSA
          if (x509->pubKeyOID == DSAk) {
              wc_FreeDsaKey(dsa);
-@@ -12807,6 +12890,12 @@ cleanup:
+@@ -12807,6 +12900,12 @@ cleanup:
              key = pkey->ecc->internal;
          }
      #endif
@@ -216,23 +346,33 @@ index fd87b1da4..43bb7d01e 100644
  
          /* Sign the certificate (request) body. */
          ret = wc_InitRng(&rng);
-@@ -12895,7 +12984,14 @@ int wolfSSL_X509_sign(WOLFSSL_X509* x509, WOLFSSL_EVP_PKEY* pkey,
+@@ -12895,11 +12994,24 @@ int wolfSSL_X509_sign(WOLFSSL_X509* x509, WOLFSSL_EVP_PKEY* pkey,
  
      WOLFSSL_ENTER("wolfSSL_X509_sign");
  
 -    if (x509 == NULL || pkey == NULL || md == NULL) {
-+    /* Ed25519 signs with a NULL digest (the key has a built-in hash); every
-+     * other key type requires an explicit md. */
-+    if (x509 == NULL || pkey == NULL ||
-+            (md == NULL
-+        #if defined(HAVE_ED25519)
-+                && pkey->type != WC_EVP_PKEY_ED25519
-+        #endif
-+            )) {
++    if (x509 == NULL || pkey == NULL) {
          ret = WOLFSSL_FAILURE;
          goto out;
      }
-@@ -16408,6 +16504,30 @@ int wolfSSL_X509_set_pubkey(WOLFSSL_X509 *cert, WOLFSSL_EVP_PKEY *pkey)
+ 
++    /* Most key types require an explicit digest.  Ed25519 is the exception:
++     * it signs with a NULL digest (the key has a built-in hash).  Kept as a
++     * dedicated block since other algorithms may grow similar edge cases. */
++    if (md == NULL) {
++    #if defined(HAVE_ED25519)
++        if (pkey->type != WC_EVP_PKEY_ED25519)
++    #endif
++        {
++            ret = WOLFSSL_FAILURE;
++            goto out;
++        }
++    }
++
+     x509->sigOID = wolfSSL_sigTypeFromPKEY((WOLFSSL_EVP_MD*)md, pkey);
+     if ((ret = wolfssl_x509_make_der(x509, 0, der, &derSz, 0)) !=
+             WOLFSSL_SUCCESS) {
+@@ -16408,6 +16520,30 @@ int wolfSSL_X509_set_pubkey(WOLFSSL_X509 *cert, WOLFSSL_EVP_PKEY *pkey)
              cert->pubKeyOID = ECDSAk;
          }
          break;
@@ -264,10 +404,10 @@ index fd87b1da4..43bb7d01e 100644
      default:
          return WOLFSSL_FAILURE;
 diff --git a/tests/api.c b/tests/api.c
-index d34a5afef..84a274a5d 100644
+index 32b90b9a0..3dd6049fd 100644
 --- a/tests/api.c
 +++ b/tests/api.c
-@@ -10074,6 +10074,117 @@ static int test_wolfSSL_PKCS8(void)
+@@ -10282,6 +10282,227 @@ static int test_wolfSSL_PKCS8(void)
      return EXPECT_RESULT();
  }
  
@@ -281,6 +421,7 @@ index d34a5afef..84a274a5d 100644
 +    EXPECT_DECLS;
 +#if defined(OPENSSL_EXTRA) && defined(HAVE_ED25519) && \
 +    defined(HAVE_ED25519_KEY_EXPORT) && defined(HAVE_ED25519_KEY_IMPORT) && \
++    defined(HAVE_ED25519_MAKE_KEY) && \
 +    defined(WOLFSSL_CERT_GEN) && !defined(NO_CERTS)
 +    WOLFSSL_EVP_PKEY_CTX* ctx = NULL;
 +    WOLFSSL_EVP_PKEY* pkey = NULL;
@@ -304,6 +445,66 @@ index d34a5afef..84a274a5d 100644
 +    /* (2) Encode the public key as SubjectPublicKeyInfo. */
 +    ExpectIntGT((spkiSz = wolfSSL_i2d_PUBKEY(pkey, &spki)), 0);
 +
++    /* (2b) Raw-key constructors populate the EVP_PKEY differently from
++     * keygen/decode (no cached PKCS#8 DER), so exercise them directly: a
++     * public-only raw key must serialize to the same SPKI, and a raw private
++     * seed must import as an Ed25519 key. */
++    {
++        /* RFC 8032 Ed25519 test-vector 1 secret seed. */
++        static const unsigned char ed25519Seed[ED25519_KEY_SIZE] = {
++            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60,
++            0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
++            0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19,
++            0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60
++        };
++        WOLFSSL_EVP_PKEY* rawPub = NULL;
++        WOLFSSL_EVP_PKEY* rawPriv = NULL;
++        unsigned char* rawSpki = NULL;
++        int rawSpkiSz = 0;
++
++        /* An Ed25519 SPKI is a 12-byte header followed by the raw public key,
++         * which is what new_raw_public_key() wants. */
++        ExpectIntEQ(spkiSz, (int)(ED25519_PUB_KEY_SIZE + 12));
++        if ((spki != NULL) && (spkiSz == (int)(ED25519_PUB_KEY_SIZE + 12))) {
++            ExpectNotNull(rawPub = wolfSSL_EVP_PKEY_new_raw_public_key(
++                EVP_PKEY_ED25519, NULL, spki + 12, ED25519_PUB_KEY_SIZE));
++            ExpectIntGT((rawSpkiSz = wolfSSL_i2d_PUBKEY(rawPub, &rawSpki)), 0);
++            ExpectIntEQ(rawSpkiSz, spkiSz);
++            if ((rawSpki != NULL) && (rawSpkiSz == spkiSz)) {
++                ExpectIntEQ(XMEMCMP(spki, rawSpki, (size_t)spkiSz), 0);
++            }
++        }
++
++        ExpectNotNull(rawPriv = wolfSSL_EVP_PKEY_new_raw_private_key(
++            EVP_PKEY_ED25519, NULL, ed25519Seed, ED25519_KEY_SIZE));
++
++        /* A raw private key caches the bare 32-byte seed, not PKCS#8, so
++         * pkcs8_encode() must build the PKCS#8 wrapper from the key object
++         * rather than emit the seed as-is. */
++#if defined(OPENSSL_ALL) && !defined(NO_BIO) && !defined(NO_PWDBASED) && \
++    defined(HAVE_PKCS8)
++        if (rawPriv != NULL) {
++            WOLFSSL_BIO* rawBio = NULL;
++            WOLFSSL_EVP_PKEY* decRaw = NULL;
++
++            ExpectNotNull(rawBio = BIO_new(BIO_s_mem()));
++            ExpectIntGT(PEM_write_bio_PKCS8PrivateKey(rawBio, rawPriv, NULL,
++                NULL, 0, NULL, NULL), 0);
++            /* The emitted PEM must be a real PKCS#8 PrivateKeyInfo: reading it
++             * back recovers an Ed25519 key only if the seed was wrapped, not
++             * emitted as the bare 32 bytes. */
++            ExpectNotNull(decRaw = PEM_read_bio_PrivateKey(rawBio, NULL, NULL,
++                NULL));
++            wolfSSL_EVP_PKEY_free(decRaw);
++            BIO_free(rawBio);
++        }
++#endif
++
++        XFREE(rawSpki, NULL, DYNAMIC_TYPE_PUBLIC_KEY);
++        wolfSSL_EVP_PKEY_free(rawPub);
++        wolfSSL_EVP_PKEY_free(rawPriv);
++    }
++
 +    /* (3) Encode the private key as PKCS#8 PrivateKeyInfo and (7) decode it
 +     * back.  These compat helpers (EVP_PKEY2PKCS8, i2d_PKCS8_PKEY,
 +     * d2i_AutoPrivateKey) are only built with OPENSSL_ALL. */
@@ -320,7 +521,21 @@ index d34a5afef..84a274a5d 100644
 +        tmp = p8der;
 +        ExpectNotNull(decPriv = wolfSSL_d2i_AutoPrivateKey(NULL, &tmp, p8Sz));
 +
-+        XFREE(p8der, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
++        /* The PKCS#8-decoded private key must re-export the same public key /
++         * SPKI, not merely decode to non-NULL. */
++        {
++            unsigned char* decSpki = NULL;
++            int decSpkiSz = 0;
++
++            ExpectIntGT((decSpkiSz = wolfSSL_i2d_PUBKEY(decPriv, &decSpki)), 0);
++            ExpectIntEQ(decSpkiSz, spkiSz);
++            if ((spki != NULL) && (decSpki != NULL) && (decSpkiSz == spkiSz)) {
++                ExpectIntEQ(XMEMCMP(spki, decSpki, (size_t)spkiSz), 0);
++            }
++            XFREE(decSpki, NULL, DYNAMIC_TYPE_PUBLIC_KEY);
++        }
++
++        XFREE(p8der, NULL, DYNAMIC_TYPE_ASN1);
 +        wolfSSL_EVP_PKEY_free(decPriv);
 +        wolfSSL_EVP_PKEY_free((WOLFSSL_EVP_PKEY*)p8);
 +    }
@@ -343,6 +558,11 @@ index d34a5afef..84a274a5d 100644
 +    ExpectTrue(wolfSSL_X509_set_notAfter(x509, notAfter));
 +    ExpectIntGT(wolfSSL_X509_sign(x509, pkey, NULL), 0);
 +
++    /* (5b) The self-signed certificate verifies under its own key, proving
++     * the generated Ed25519 signature, OID and public-key encoding are
++     * usable. */
++    ExpectIntEQ(wolfSSL_X509_verify(x509, pkey), WOLFSSL_SUCCESS);
++
 +    /* (8) The certificate's public key round-trips to the same SPKI. */
 +    ExpectNotNull(certPub = wolfSSL_X509_get_pubkey(x509));
 +    ExpectIntGT((spki2Sz = wolfSSL_i2d_PUBKEY(certPub, &spki2)), 0);
@@ -350,6 +570,36 @@ index d34a5afef..84a274a5d 100644
 +    if ((spki != NULL) && (spki2 != NULL) && (spkiSz == spki2Sz)) {
 +        ExpectIntEQ(XMEMCMP(spki, spki2, (size_t)spkiSz), 0);
 +    }
++
++    /* (8b) PKCS#8 private-key export from a public-only key (certPub holds
++     * only the raw public key) must fail cleanly rather than emit the raw
++     * public bytes or cached non-PKCS#8 data as if they were a private key. */
++#if defined(OPENSSL_ALL) || defined(WOLFSSL_WPAS_SMALL)
++    ExpectNull(wolfSSL_EVP_PKEY2PKCS8(certPub));
++#endif
++
++    /* (8c) The PKCS#8 PEM writer drives pkcs8_encode() directly (unlike
++     * EVP_PKEY2PKCS8 above, which re-decodes the cached DER): the generated
++     * key carries a cached PKCS#8 PrivateKeyInfo and must write, while the
++     * public-only key has no private half and must fail rather than emit its
++     * raw public bytes wrapped as a bogus PKCS#8 private key. */
++#if defined(OPENSSL_ALL) && !defined(NO_BIO) && !defined(NO_PWDBASED) && \
++    defined(HAVE_PKCS8)
++    {
++        WOLFSSL_BIO* pkcs8Bio = NULL;
++
++        ExpectNotNull(pkcs8Bio = BIO_new(BIO_s_mem()));
++        ExpectIntGT(PEM_write_bio_PKCS8PrivateKey(pkcs8Bio, pkey, NULL, NULL, 0,
++            NULL, NULL), 0);
++        BIO_free(pkcs8Bio);
++
++        pkcs8Bio = NULL;
++        ExpectNotNull(pkcs8Bio = BIO_new(BIO_s_mem()));
++        ExpectIntEQ(PEM_write_bio_PKCS8PrivateKey(pkcs8Bio, certPub, NULL, NULL,
++            0, NULL, NULL), 0);
++        BIO_free(pkcs8Bio);
++    }
++#endif
 +
 +    /* (6) Load the generated key and cert into an SSL_CTX. */
 +#if !defined(NO_TLS) && \
@@ -369,8 +619,8 @@ index d34a5afef..84a274a5d 100644
 +    }
 +#endif
 +
-+    XFREE(spki, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
-+    XFREE(spki2, HEAP_HINT, DYNAMIC_TYPE_OPENSSL);
++    XFREE(spki, NULL, DYNAMIC_TYPE_PUBLIC_KEY);
++    XFREE(spki2, NULL, DYNAMIC_TYPE_PUBLIC_KEY);
 +    wolfSSL_ASN1_TIME_free(notBefore);
 +    wolfSSL_ASN1_TIME_free(notAfter);
 +    wolfSSL_X509_NAME_free(name);
@@ -385,7 +635,7 @@ index d34a5afef..84a274a5d 100644
  static int test_wolfSSL_PKCS8_ED25519(void)
  {
      EXPECT_DECLS;
-@@ -35068,6 +35179,7 @@ TEST_CASE testCases[] = {
+@@ -35302,6 +35523,7 @@ TEST_CASE testCases[] = {
      /* PKCS8 testing */
      TEST_DECL(test_wolfSSL_no_password_cb),
      TEST_DECL(test_wolfSSL_PKCS8),
@@ -394,37 +644,32 @@ index d34a5afef..84a274a5d 100644
      TEST_DECL(test_wolfSSL_PKCS8_ED448),
  
 diff --git a/wolfcrypt/src/evp.c b/wolfcrypt/src/evp.c
-index 500128833..6278dc70e 100644
+index 500128833..b41b8052c 100644
 --- a/wolfcrypt/src/evp.c
 +++ b/wolfcrypt/src/evp.c
-@@ -3820,6 +3820,9 @@ int wolfSSL_EVP_PKEY_keygen(WOLFSSL_EVP_PKEY_CTX *ctx,
+@@ -3820,6 +3820,10 @@ int wolfSSL_EVP_PKEY_keygen(WOLFSSL_EVP_PKEY_CTX *ctx,
              #endif
              #ifdef HAVE_CURVE448
                   ctx->pkey->type != WC_EVP_PKEY_X448 &&
 +            #endif
-+            #if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_EXPORT)
++            #if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_EXPORT) && \
++                defined(HAVE_ED25519_MAKE_KEY)
 +                 ctx->pkey->type != WC_EVP_PKEY_ED25519 &&
              #endif
                   ctx->pkey->type != WC_EVP_PKEY_DH)) {
              WOLFSSL_MSG("Key not set or key type not supported");
-@@ -3932,6 +3935,52 @@ int wolfSSL_EVP_PKEY_keygen(WOLFSSL_EVP_PKEY_CTX *ctx,
+@@ -3932,6 +3936,53 @@ int wolfSSL_EVP_PKEY_keygen(WOLFSSL_EVP_PKEY_CTX *ctx,
                  ret = WOLFSSL_SUCCESS;
              }
              break;
 +#endif
-+#if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_EXPORT)
++#if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_EXPORT) && \
++    defined(HAVE_ED25519_MAKE_KEY)
 +        case WC_EVP_PKEY_ED25519:
 +            if (pkey->ed25519 == NULL) {
-+                pkey->ed25519 = (ed25519_key*)XMALLOC(sizeof(ed25519_key),
-+                    pkey->heap, DYNAMIC_TYPE_ED25519);
++                pkey->ed25519 = wolfSSL_ED25519_new(pkey->heap, INVALID_DEVID);
 +                if (pkey->ed25519 == NULL) {
 +                    ret = MEMORY_E;
-+                    break;
-+                }
-+                if (wc_ed25519_init_ex(pkey->ed25519, pkey->heap,
-+                        INVALID_DEVID) != 0) {
-+                    XFREE(pkey->ed25519, pkey->heap, DYNAMIC_TYPE_ED25519);
-+                    pkey->ed25519 = NULL;
 +                    break;
 +                }
 +                pkey->ownEd25519 = 1;
@@ -442,10 +687,8 @@ index 500128833..6278dc70e 100644
 +                    if (edDer != NULL) {
 +                        if (wc_Ed25519PrivateKeyToDer(pkey->ed25519, edDer,
 +                                (word32)edDerSz) == edDerSz) {
-+                            if (pkey->pkey.ptr != NULL) {
-+                                XFREE(pkey->pkey.ptr, pkey->heap,
-+                                    DYNAMIC_TYPE_OPENSSL);
-+                            }
++                            XFREE(pkey->pkey.ptr, pkey->heap,
++                                DYNAMIC_TYPE_OPENSSL);
 +                            pkey->pkey.ptr = (char*)edDer;
 +                            pkey->pkey_sz = edDerSz;
 +                            ret = WOLFSSL_SUCCESS;
@@ -456,33 +699,46 @@ index 500128833..6278dc70e 100644
 +                    }
 +                }
 +            }
++            /* If the key was generated but could not be fully cached (DER
++             * export failed), do not leave a half-initialized key behind on a
++             * FAILURE return: the cleanup below only runs when we own pkey, so
++             * free the key we allocated here. */
++            if (ret != WOLFSSL_SUCCESS && pkey->ownEd25519) {
++                wolfSSL_ED25519_free(pkey->ed25519);
++                pkey->ed25519 = NULL;
++                pkey->ownEd25519 = 0;
++            }
 +            break;
  #endif
          default:
              break;
 diff --git a/wolfcrypt/src/evp_pk.c b/wolfcrypt/src/evp_pk.c
-index 777f012e3..04b1e5213 100644
+index 777f012e3..4de441bfe 100644
 --- a/wolfcrypt/src/evp_pk.c
 +++ b/wolfcrypt/src/evp_pk.c
-@@ -283,6 +283,17 @@ static int d2iTryEd25519Key(WOLFSSL_EVP_PKEY** out, const unsigned char* mem,
+@@ -283,6 +283,21 @@ static int d2iTryEd25519Key(WOLFSSL_EVP_PKEY** out, const unsigned char* mem,
          return WOLFSSL_FATAL_ERROR;
      }
  
++#ifdef HAVE_ED25519_MAKE_KEY
 +    /* A PKCS#8 v1 PrivateKeyInfo carries only the private seed, so the
-+     * decoded key has no public part.  Derive it (it is deterministic from
-+     * the seed) so the resulting EVP_PKEY is complete and callers can later
-+     * export/embed the public key. */
++     * decoded key has no public part.  Derive it (deterministic from the
++     * seed; wc_ed25519_make_public sets pubKeySet on success) so the
++     * resulting EVP_PKEY is complete and callers can later export/embed the
++     * public key.  Best-effort: on failure the key is left private-only. */
 +    if (priv && !edKey->pubKeySet) {
 +        if (wc_ed25519_make_public(edKey, edKey->p, ED25519_PUB_KEY_SIZE)
-+                == 0) {
-+            edKey->pubKeySet = 1;
++                != 0) {
++            WOLFSSL_MSG("wc_ed25519_make_public failed; "
++                        "EVP_PKEY has no public part");
 +        }
 +    }
++#endif /* HAVE_ED25519_MAKE_KEY */
 +
      /* Create an EVP PKEY object holding the input DER bytes. If the caller
       * already populated the EVP PKEY with the input bytes (pkey.ptr set),
       * skip the allocate/copy. */
-@@ -1601,6 +1612,16 @@ WOLFSSL_EVP_PKEY* wolfSSL_d2i_AutoPrivateKey(WOLFSSL_EVP_PKEY** pkey,
+@@ -1601,6 +1616,16 @@ WOLFSSL_EVP_PKEY* wolfSSL_d2i_AutoPrivateKey(WOLFSSL_EVP_PKEY** pkey,
  
      /* Take off PKCS#8 wrapper if found. */
      if ((len = ToTraditionalInline_ex(der, &idx, keyLen, &algId)) >= 0) {
@@ -499,10 +755,10 @@ index 777f012e3..04b1e5213 100644
          der += idx;
          keyLen = (word32)len;
      }
-@@ -2387,6 +2408,54 @@ static int wolfssl_i_i2d_ecpublickey(const WOLFSSL_EVP_PKEY* key,
-  * @return  WOLFSSL_FATAL_ERROR when key type not supported.
-  * @return  WOLFSSL_FATAL_ERROR when dynamic memory allocation fails.
-  */
+@@ -2378,6 +2403,54 @@ static int wolfssl_i_i2d_ecpublickey(const WOLFSSL_EVP_PKEY* key,
+ }
+ #endif
+ 
 +#if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_EXPORT)
 +/* Encode an Ed25519 public key as DER SubjectPublicKeyInfo.  Follows the
 + * i2d output convention: der == NULL returns the size only; *der == NULL
@@ -551,20 +807,37 @@ index 777f012e3..04b1e5213 100644
 +}
 +#endif /* HAVE_ED25519 && HAVE_ED25519_KEY_EXPORT */
 +
- int wolfSSL_i2d_PublicKey(const WOLFSSL_EVP_PKEY *key, unsigned char **der)
- {
-     int ret;
-@@ -2405,6 +2474,10 @@ int wolfSSL_i2d_PublicKey(const WOLFSSL_EVP_PKEY *key, unsigned char **der)
+ /* Encode the WOLFSSL_EVP_PKEY object as public key DER.
+  *
+  * @param [in]  key  WOLFSLS_EVP_PKEY object to encode.
+@@ -2405,6 +2478,13 @@ int wolfSSL_i2d_PublicKey(const WOLFSSL_EVP_PKEY *key, unsigned char **der)
      #ifdef HAVE_ECC
          case WC_EVP_PKEY_EC:
              return wolfssl_i_i2d_ecpublickey(key, key->ecc, der);
 +    #endif
 +    #if defined(HAVE_ED25519) && defined(HAVE_ED25519_KEY_EXPORT)
++        /* Emit a SubjectPublicKeyInfo (withAlg=1): wolfSSL_i2d_PUBKEY aliases
++         * to this function (below), and the SPKI form is what the
++         * PEM_write_bio_PUBKEY / d2i_PUBKEY round-trip expects for Ed25519. */
 +        case WC_EVP_PKEY_ED25519:
 +            return wolfssl_i_i2d_ed25519_pubkey(key->ed25519, der);
      #endif
          default:
              ret = WOLFSSL_FATAL_ERROR;
+diff --git a/wolfssl/openssl/ed25519.h b/wolfssl/openssl/ed25519.h
+index 1c95e71ee..00e9f4e7a 100644
+--- a/wolfssl/openssl/ed25519.h
++++ b/wolfssl/openssl/ed25519.h
+@@ -42,7 +42,8 @@ int wolfSSL_ED25519_verify(const unsigned char *msg, unsigned int msgSz,
+                            const unsigned char *pub, unsigned int pubSz,
+                            const unsigned char *sig, unsigned int sigSz);
+ 
+-#if defined(OPENSSL_EXTRA) || defined(WOLFSSL_WPAS_SMALL)
++#if defined(OPENSSL_EXTRA) || defined(WOLFSSL_WPAS_SMALL) || \
++    defined(OPENSSL_EXTRA_X509_SMALL)
+ #ifndef WC_ED25519KEY_TYPE_DEFINED
+     typedef struct ed25519_key ed25519_key;
+     #define WC_ED25519KEY_TYPE_DEFINED
 -- 
 2.53.0
 
