@@ -794,6 +794,14 @@ static void on_peer_stats(uint32_t peer_id, const struct dco_peer_stats *st,
 	ctx->stats_tx_pkts += st->vpn_tx_packets;
 }
 
+/* "udco" when the data plane runs in userspace, "kernel" otherwise.  Reliable
+ * once the backend is selected: dco_get_version() reports "userspace" for udco.
+ */
+static const char *dco_backend_label(void)
+{
+	return strcmp(dco_get_version(), "userspace") == 0 ? "udco" : "kernel";
+}
+
 static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
 			void *user_data)
 {
@@ -805,13 +813,14 @@ static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
 		return; /* already torn down (e.g. our own dco_del_peer echo) */
 
 	plogmsg(ctx->slots[slot]->peer_name,
-		"kernel deleted peer %u (reason %d)\n", peer_id, (int)reason);
+		"%s deleted peer %u (reason %d)\n", dco_backend_label(),
+		peer_id, (int)reason);
 
 	session_destroy(ctx, slot, true);
 	schedule_reconnect(ctx, slot);
 }
 
-/* The kernel asks for a key rotation (data-channel packet-id space for
+/* The data plane asks for a key rotation (data-channel packet-id space for
  * the current key is running out): renegotiate ahead of the timer.
  */
 static void on_key_swap_needed(uint32_t peer_id, int key_id, void *user_data)
@@ -825,7 +834,8 @@ static void on_key_swap_needed(uint32_t peer_id, int key_id, void *user_data)
 		return;
 
 	plogmsg(ctx->slots[slot]->peer_name,
-		"kernel requests key rotation for peer %u\n", peer_id);
+		"%s requests key rotation for peer %u\n", dco_backend_label(),
+		peer_id);
 	session_rekey_start(ctx->slots[slot]);
 }
 
@@ -1036,7 +1046,7 @@ int uvpn_main(int argc, char **argv)
 		return tls_wrap_genkey_main();
 
 	logmsg("uvpn " UVPN_VERSION "+" UVPN_GIT
-	       " starting up — mesh OpenVPN control channel over kernel DCO\n");
+	       " starting up — mesh OpenVPN control channel over DCO\n");
 
 	if (parse_args(argc, argv, &a) < 0) {
 		usage(argv[0]);
@@ -1207,7 +1217,7 @@ int uvpn_main(int argc, char **argv)
 	/* Local VPN address + link up (per-peer routes come later) */
 	if (configure_local_tun(&a) < 0)
 		goto err_udp;
-	logmsg("uvpn: tunnel %s is up\n", a.dev);
+	logmsg("uvpn: tunnel %s is up (%s data plane)\n", a.dev, dco_backend_label());
 
 	/* Pull mode: a dedicated UDP socket per remote (see struct
 	 * remote_slot for the peer-id collision rationale)
