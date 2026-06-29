@@ -2,7 +2,8 @@
 /*
  * uvpn — key derivation (OpenVPN PRF and key material expansion)
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 #ifndef UVPN_CRYPTO_H
 #define UVPN_CRYPTO_H

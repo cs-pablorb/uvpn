@@ -3,7 +3,8 @@
  * uvpn — minimal P2P OpenVPN implementation
  * Protocol constants and packet header helpers
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 #ifndef UVPN_PROTO_H
 #define UVPN_PROTO_H

@@ -6,7 +6,8 @@
  * touches the X.509/PKCS#8 OpenSSL surface beyond what session.c needs for
  * the TLS handshake; crypto.c stays on the classic shared API.
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
 #include <stdio.h>

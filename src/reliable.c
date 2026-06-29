@@ -2,7 +2,8 @@
 /*
  * uvpn — reliability layer (ARQ) for the control channel
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
 #include <arpa/inet.h>

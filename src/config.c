@@ -16,7 +16,8 @@
  * (the latter holding one fingerprint per line, as in OpenVPN 2.6) and
  * <peer> (raw-key auth: a 'name' and a 'pubkey' line per trusted peer).
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
 #define _GNU_SOURCE

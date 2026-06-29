@@ -12,7 +12,8 @@
  * Encoding: pubkey = base64 of the DER SubjectPublicKeyInfo; privkey =
  * base64 of the DER PKCS#8 PrivateKeyInfo.  Single line each.
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 #ifndef UVPN_RAWKEY_H
 #define UVPN_RAWKEY_H

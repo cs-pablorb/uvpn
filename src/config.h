@@ -2,7 +2,8 @@
 /*
  * uvpn — configuration parsing (command line and config file)
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 #ifndef UVPN_CONFIG_H
 #define UVPN_CONFIG_H

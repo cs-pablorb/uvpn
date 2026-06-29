@@ -2,7 +2,8 @@
 /*
  * uvpn — minimal mesh-capable OpenVPN daemon
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  *
  * Every instance binds --port and accepts inbound connections; it
  * additionally initiates one session per --remote.  Peers exchange

@@ -2,7 +2,8 @@
 /*
  * uvpn — tls-crypt control-channel packet wrapping
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 #ifndef UVPN_TLS_WRAP_H
 #define UVPN_TLS_WRAP_H

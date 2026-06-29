@@ -20,7 +20,8 @@
  * bind(): an Android embedder must VpnService.protect() the fd there so
  * tunnel transport escapes the VPN's own routes.
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 #ifndef UVPN_PLATFORM_H
 #define UVPN_PLATFORM_H

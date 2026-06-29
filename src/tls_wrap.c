@@ -11,7 +11,8 @@
  *   IV       = auth_tag[0:16]
  *   ciph     = AES-256-CTR(Ke, IV, plaintext_payload)
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
 #include <arpa/inet.h>

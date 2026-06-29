@@ -2,7 +2,8 @@
 /*
  * uvpn — timestamped logging to stderr (or an embedder-provided sink)
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
 #define _GNU_SOURCE

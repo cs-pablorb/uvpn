@@ -2,7 +2,8 @@
 /*
  * uvpn — per-peer connection state machine
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 #ifndef UVPN_SESSION_H
 #define UVPN_SESSION_H

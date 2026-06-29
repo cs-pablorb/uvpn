@@ -3,7 +3,8 @@
  * uvpn — platform operations: default ip(8) implementation and the
  * managed-tun (embedder-owned device) implementation
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
 #include <stdio.h>
