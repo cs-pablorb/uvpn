@@ -26,6 +26,7 @@
 /* Forward declarations */
 typedef struct dco_context dco_context_t;
 struct peer_id; /* config.h: a trusted raw-key peer (name + pubkey) */
+struct conn; /* transport.h: a session's UDP/TCP link */
 
 /* ------------------------------------------------------------------ */
 /* Session configuration (caller fills in before session_init())        */
@@ -38,8 +39,14 @@ struct session_cfg {
 	 */
 	bool is_initiator;
 
-	/* Network */
+	/* Network.  udp_fd is the transport socket fd: for UDP the shared (or
+	 * per-remote) datagram socket, for TCP the connected stream fd.  When
+	 * @tcp, control packets are sent through @conn (framed onto the shared
+	 * control+data stream) rather than a bare sendto().
+	 */
 	int udp_fd;
+	bool tcp;
+	struct conn *conn; /* transport handle; non-NULL only when @tcp */
 	struct sockaddr_storage peer_addr;
 	socklen_t peer_addrlen;
 

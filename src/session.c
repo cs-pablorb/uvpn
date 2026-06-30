@@ -32,9 +32,27 @@
 #include "platform.h"
 #include "rawkey.h"
 #include "session.h"
+#include "transport.h"
 
 /* Index used to attach the session pointer to the SSL_CTX */
 static int g_ssl_ctx_idx = -1;
+
+/*
+ * Send one already-wrapped control packet to the peer.  UDP sends a datagram
+ * straight to peer_addr (unchanged); TCP hands it to the connection's framed,
+ * ordered send queue (shared with the data channel).  Returns 0 on success,
+ * -1 on a transport error.
+ */
+static int link_send(struct session *sess, const uint8_t *buf, int len)
+{
+	if (sess->cfg.tcp)
+		return conn_send(sess->cfg.conn, buf, (size_t)len);
+
+	ssize_t n = sendto(sess->cfg.udp_fd, buf, (size_t)len, 0,
+			   (const struct sockaddr *)&sess->cfg.peer_addr,
+			   sess->cfg.peer_addrlen);
+	return n < 0 ? -1 : 0;
+}
 
 /* ------------------------------------------------------------------ */
 /* Timestamped trace logging (ms since first call)                      */
@@ -155,12 +173,9 @@ static int send_control_pkt(struct session *sess, uint8_t opcode,
 		return -1;
 	}
 
-	/* Send over UDP */
-	ssize_t n = sendto(sess->cfg.udp_fd, out, (size_t)out_len, 0,
-			   (const struct sockaddr *)&sess->cfg.peer_addr,
-			   sess->cfg.peer_addrlen);
-	if (n < 0) {
-		plogmsg(sess->peer_name, "sendto: %s\n", strerror(errno));
+	/* Send over the transport (UDP datagram or framed onto the TCP stream) */
+	if (link_send(sess, out, out_len) < 0) {
+		plogmsg(sess->peer_name, "link send: %s\n", strerror(errno));
 		return -1;
 	}
 	trace("TX op=%u pid=%u payload=%zu wire=%d", opcode, packet_id,
@@ -194,9 +209,7 @@ static int send_ack_pkt(struct session *sess)
 	if (out_len < 0)
 		return -1;
 
-	sendto(sess->cfg.udp_fd, out, (size_t)out_len, 0,
-	       (const struct sockaddr *)&sess->cfg.peer_addr,
-	       sess->cfg.peer_addrlen);
+	link_send(sess, out, out_len);
 	trace("TX ACK-only");
 	return 0;
 }
@@ -676,7 +689,12 @@ static int install_keys(struct session *sess)
 					       sess->cfg.dco_peer_id,
 			sess->cfg.udp_fd,
 			NULL, /* local addr: let kernel pick */
-			(const struct sockaddr *)&sess->cfg.peer_addr,
+			/* TCP infers the remote from the connected socket; the
+			 * kernel rejects a remote address on a TCP peer and udco
+			 * does not need one.
+			 */
+			sess->cfg.tcp ? NULL :
+				(const struct sockaddr *)&sess->cfg.peer_addr,
 			sess->peer_vpn4_set ? &sess->peer_vpn4 : NULL,
 			sess->peer_vpn6_set ? &sess->peer_vpn6 : NULL);
 		if (ret < 0) {
