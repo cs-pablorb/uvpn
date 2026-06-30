@@ -38,9 +38,11 @@
 #include "config.h"
 #include "log.h"
 #include "platform.h"
+#include "proto.h"
 #include "rawkey.h"
 #include "session.h"
 #include "tls_wrap.h"
+#include "transport.h"
 #include "version.h" /* UVPN_GIT, generated at build time */
 
 #ifndef UVPN_VERSION
@@ -90,7 +92,7 @@ static void on_signal(int sig)
  * @family is the bound socket's family: on a dual-stack AF_INET6
  * socket, IPv4 destinations must resolve to v4-mapped IPv6 addresses.
  */
-static int resolve_remote(const char *host, int port, int family,
+static int resolve_remote(const char *host, int port, int family, int socktype,
 			  struct sockaddr_storage *addr, socklen_t *addrlen)
 {
 	char port_str[8];
@@ -98,7 +100,7 @@ static int resolve_remote(const char *host, int port, int family,
 	snprintf(port_str, sizeof(port_str), "%d", port);
 
 	struct addrinfo hints = {
-		.ai_socktype = SOCK_DGRAM,
+		.ai_socktype = socktype,
 		.ai_family = family,
 		.ai_flags = family == AF_INET6 ? AI_V4MAPPED : 0,
 	};
@@ -216,6 +218,7 @@ struct remote_slot {
 	bool owned; /* creds were heap-allocated by a runtime add (free them) */
 	const char *host; /* remote host (IP literal or hostname) */
 	int port; /* remote UDP port */
+	int proto; /* enum uvpn_proto, resolved (per-remote or global) */
 	char label[80]; /* "host:port" / "[host]:port", for log messages */
 	int slot; /* index into slots[], -1 when down */
 	int backoff; /* current reconnect backoff, seconds */
@@ -244,6 +247,7 @@ struct remote_slot {
 struct app_ctx {
 	struct session *slots[MAX_SESSIONS]; /* NULL = free */
 	bool was_active[MAX_SESSIONS];
+	struct conn *conns[MAX_SESSIONS]; /* per-session transport; NULL = none */
 
 	struct remote_slot remotes[MAX_REMOTES];
 	int remote_count;
@@ -252,8 +256,10 @@ struct app_ctx {
 
 	/* shared immutable config */
 	const struct args *args;
-	int udp_fd;
-	int udp_family; /* AF_INET or AF_INET6 (dual-stack) */
+	int proto; /* enum uvpn_proto: this instance's listener transport */
+	int udp_fd; /* shared UDP socket (UDP listener mode); -1 in TCP mode */
+	int tcp_listen_fd; /* TCP listener (TCP mode); -1 in UDP mode */
+	int udp_family; /* AF_INET or AF_INET6 (dual-stack); also resolve family */
 	dco_context_t *dco;
 	struct tls_wrap_key initiator_key, responder_key;
 
@@ -305,6 +311,10 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 
 	rs->host = cc->host;
 	rs->port = cc->port ? cc->port : a->port;
+	/* per-remote proto wins, else the global --proto, else UDP */
+	rs->proto = cc->proto != UVPN_PROTO_UNSET ? cc->proto :
+		    a->proto != UVPN_PROTO_UNSET	  ? a->proto :
+							    UVPN_PROTO_UDP;
 	snprintf(rs->label, sizeof(rs->label),
 		 strchr(rs->host, ':') ? "[%s]:%d" : "%s:%d", rs->host, rs->port);
 	rs->slot = -1;
@@ -431,12 +441,15 @@ static void remote_free_creds(struct remote_slot *rs)
 /*
  * Create a session in a free slot.  @remote is the index of the
  * initiating remote (-1 for responder sessions): in pull mode it
- * selects the remote's dedicated P2P device and socket.
+ * selects the remote's dedicated P2P device and socket.  @conn is the
+ * TCP transport (already connected/accepted) for a TCP session, or NULL
+ * for UDP (which uses the shared/per-remote datagram socket).  On success
+ * the session owns @conn; on failure session_create frees it.
  * Returns the slot index, -1 on error.
  */
 static int session_create(struct app_ctx *ctx, bool is_initiator,
 			  const struct sockaddr *peer, socklen_t plen,
-			  int remote)
+			  int remote, struct conn *conn)
 {
 	int slot = find_free_slot(ctx);
 
@@ -444,13 +457,22 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		logmsg(
 			"uvpn: session table full (%d), dropping peer\n",
 			MAX_SESSIONS);
+		if (conn) {
+			conn_free(conn);
+			free(conn);
+		}
 		return -1;
 	}
 
 	struct session *sess = calloc(1, sizeof(*sess));
 
-	if (!sess)
+	if (!sess) {
+		if (conn) {
+			conn_free(conn);
+			free(conn);
+		}
 		return -1;
+	}
 
 	/* An initiated remote (remote >= 0) carries its own resolved
 	 * credentials and tls-crypt keys (per-<connection> overrides merged
@@ -464,7 +486,12 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 
 	struct session_cfg cfg = {
 		.is_initiator = is_initiator,
-		.udp_fd = rs ? rs->udp_fd : ctx->udp_fd,
+		/* TCP: the connected stream fd; UDP: the shared/per-remote
+		 * datagram socket.  conn is non-NULL only for TCP.
+		 */
+		.udp_fd = conn ? conn->fd : (rs ? rs->udp_fd : ctx->udp_fd),
+		.tcp = conn != NULL,
+		.conn = conn,
 		.peer_addrlen = plen,
 		/* an initiated remote logs under its configured host[:port]; a
 		 * responder (remote < 0) logs under its source address
@@ -510,10 +537,17 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 	if (session_init(sess, &cfg) < 0 || session_start(sess) < 0) {
 		session_free(sess);
 		free(sess);
+		if (conn) {
+			conn_free(conn);
+			free(conn);
+		}
 		return -1;
 	}
 
 	ctx->slots[slot] = sess;
+	ctx->conns[slot] = conn; /* NULL for UDP */
+	if (conn)
+		conn->owner_slot = slot;
 	ctx->was_active[slot] = false;
 	return slot;
 }
@@ -534,9 +568,18 @@ static void session_destroy(struct app_ctx *ctx, int slot, bool from_kernel)
 	ctx->slots[slot] = NULL;
 	ctx->was_active[slot] = false;
 
+	/* Teardown sends EXIT through the conn (still open), then drops the
+	 * DCO peer; only afterwards do we close the transport.
+	 */
 	session_teardown(sess, from_kernel);
 	session_free(sess);
 	free(sess);
+
+	if (ctx->conns[slot]) {
+		conn_free(ctx->conns[slot]);
+		free(ctx->conns[slot]);
+		ctx->conns[slot] = NULL;
+	}
 }
 
 /* Schedule a reconnect for the remote owning @slot (if any) */
@@ -562,17 +605,35 @@ static int remote_connect(struct app_ctx *ctx, int r)
 	struct remote_slot *rs = &ctx->remotes[r];
 	struct sockaddr_storage addr;
 	socklen_t addrlen;
+	bool tcp = rs->proto == UVPN_PROTO_TCP;
 
 	plogmsg(rs->label, "connecting\n");
 
-	if (resolve_remote(rs->host, rs->port, ctx->udp_family, &addr,
-			   &addrlen) < 0)
+	if (resolve_remote(rs->host, rs->port, ctx->udp_family,
+			   tcp ? SOCK_STREAM : SOCK_DGRAM, &addr, &addrlen) < 0)
 		return -1;
 
-	int slot =
-		session_create(ctx, true, (struct sockaddr *)&addr, addrlen, r);
+	/* TCP gets its own connecting socket per remote (a stream socket can
+	 * neither be the shared listener nor be reused across peers); UDP
+	 * sessions ride the shared (or pull per-remote) datagram socket.
+	 */
+	struct conn *conn = NULL;
+
+	if (tcp) {
+		conn = calloc(1, sizeof(*conn));
+		if (!conn)
+			return -1;
+		if (conn_tcp_connect(conn, (struct sockaddr *)&addr, addrlen) <
+		    0) {
+			free(conn);
+			return -1;
+		}
+	}
+
+	int slot = session_create(ctx, true, (struct sockaddr *)&addr, addrlen,
+				  r, conn);
 	if (slot < 0)
-		return -1;
+		return -1; /* session_create freed conn on failure */
 
 	rs->slot = slot;
 	rs->retry_at = 0;
@@ -724,8 +785,11 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 		const struct conn_creds *cc;
 
 		if (d < na.remote_count) {
-			bare = (struct conn_creds){ .host = na.remotes[d],
-						    .port = na.remote_ports[d] };
+			bare = (struct conn_creds){
+				.host = na.remotes[d],
+				.port = na.remote_ports[d],
+				.proto = na.remote_protos[d],
+			};
 			cc = &bare;
 		} else {
 			cc = &na.connections[d - na.remote_count];
@@ -854,6 +918,22 @@ static void on_peer_float(uint32_t peer_id, const struct sockaddr *addr,
 	ctx->slots[slot]->cfg.peer_addrlen = addrlen;
 }
 
+/* udco hands a data packet back for transmission (TCP peers only).  Route it
+ * to the peer's connection, where it is length-prefixed and queued onto the
+ * shared control+data stream.  Never fires for UDP peers or the kernel
+ * backend.  Returns 0 on enqueue, negative errno to drop.
+ */
+static int on_data_tx(uint32_t peer_id, const void *buf, size_t len,
+		      void *user_data)
+{
+	struct app_ctx *ctx = user_data;
+	int slot = slot_by_peer_id(ctx, peer_id);
+
+	if (slot < 0 || !ctx->conns[slot])
+		return -ENOENT; /* peer torn down mid-flight */
+	return conn_send(ctx->conns[slot], buf, len);
+}
+
 /* ------------------------------------------------------------------ */
 /* Inbound packet demux                                                 */
 /* ------------------------------------------------------------------ */
@@ -970,7 +1050,70 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 		schedule_reconnect(ctx, addr_slot);
 	}
 
-	return session_create(ctx, false, src, srclen, -1);
+	/* UDP responder: rides the shared datagram socket (no conn).  TCP
+	 * responders are created from accept() instead, with their own conn.
+	 */
+	return session_create(ctx, false, src, srclen, -1, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* TCP transport: dispatch, accept, reaping                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Dispatch one complete packet pulled off a TCP stream (conn_tcp_recv
+ * callback).  No demux is needed: one connection serves exactly one peer.
+ * Data packets go to the DCO backend (a no-op for the kernel, where they
+ * never surface); everything else is control traffic for the session.
+ */
+static void on_conn_pkt(void *arg, struct conn *c, uint8_t *pkt, size_t len)
+{
+	struct app_ctx *ctx = arg;
+	uint8_t op = pkt[0] >> P_OPCODE_SHIFT;
+
+	if (op == P_DATA_V2 || op == P_DATA_V1) {
+		dco_rx(ctx->dco, c->fd, pkt, len,
+		       (struct sockaddr *)&c->peer, c->peerlen);
+	} else if (c->owner_slot >= 0 && ctx->slots[c->owner_slot]) {
+		session_recv_packet(ctx->slots[c->owner_slot], pkt, len,
+				    (struct sockaddr *)&c->peer, c->peerlen);
+	}
+}
+
+/* Accept all pending inbound TCP connections, each becoming a responder
+ * session on its own connection (no demux). */
+static void accept_tcp(struct app_ctx *ctx)
+{
+	for (;;) {
+		struct conn *conn = calloc(1, sizeof(*conn));
+
+		if (!conn)
+			return;
+
+		int r = conn_tcp_accept(conn, ctx->tcp_listen_fd);
+
+		if (r < 0) { /* -EAGAIN (drained) or a fatal accept error */
+			free(conn);
+			return;
+		}
+		/* session_create takes ownership of conn (frees it on failure) */
+		session_create(ctx, false, (struct sockaddr *)&conn->peer,
+			       conn->peerlen, -1, conn);
+	}
+}
+
+/* Tear down any TCP session whose connection has died (EOF, error, or a
+ * framing violation marked it CONN_DEAD), and schedule a reconnect. */
+static void reap_dead_conns(struct app_ctx *ctx)
+{
+	for (int i = 0; i < MAX_SESSIONS; i++) {
+		if (!ctx->conns[i] || ctx->conns[i]->state != CONN_DEAD)
+			continue;
+		plogmsg(ctx->slots[i] ? ctx->slots[i]->peer_name : NULL,
+			"tcp connection closed\n");
+		session_destroy(ctx, i, false);
+		schedule_reconnect(ctx, i);
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -1102,6 +1245,10 @@ int uvpn_main(int argc, char **argv)
 
 	ctx.args = &a;
 	ctx.next_peer_id = 1;
+	ctx.udp_fd = -1;
+	ctx.tcp_listen_fd = -1;
+	/* This instance's listener transport (the global --proto, default UDP) */
+	ctx.proto = a.proto != UVPN_PROTO_UNSET ? a.proto : UVPN_PROTO_UDP;
 	/* Load the global tls-crypt key (both directional variants).  It is
 	 * the default for bare remotes and inbound responders; <connection>
 	 * blocks may override it per remote.  Loaded here (before the remote
@@ -1138,6 +1285,7 @@ int uvpn_main(int argc, char **argv)
 		struct conn_creds bare = {
 			.host = a.remotes[i],
 			.port = a.remote_ports[i],
+			.proto = a.remote_protos[i],
 		};
 		struct remote_slot *rs = &ctx.remotes[ctx.remote_count];
 
@@ -1155,12 +1303,16 @@ int uvpn_main(int argc, char **argv)
 		ctx.remote_count++;
 	}
 
-	/* DCO callbacks */
+	/* DCO callbacks.  data_tx is registered unconditionally: it only ever
+	 * fires for udco TCP peers (the kernel backend and UDP peers never call
+	 * it), so a single registration serves every transport/backend mix.
+	 */
 	struct dco_callbacks dco_cbs = {
 		.peer_del = on_peer_del,
 		.peer_float = on_peer_float,
 		.key_swap_needed = on_key_swap_needed,
 		.peer_stats = on_peer_stats,
+		.data_tx = on_data_tx,
 	};
 
 	/* Create the ovpn interface in multi-peer mode */
@@ -1209,9 +1361,20 @@ int uvpn_main(int argc, char **argv)
 		return 1;
 	}
 
-	ctx.udp_fd = create_udp_socket(a.port, &ctx.udp_family);
-	if (ctx.udp_fd < 0)
-		goto err_dco;
+	/* Bind the listener for this instance's transport.  TCP and UDP use
+	 * different socket types, so exactly one of udp_fd / tcp_listen_fd is
+	 * created; ctx.udp_family is the address family used for resolving
+	 * remotes (dual-stack AF_INET6 with v4-mapping, or AF_INET fallback).
+	 */
+	if (ctx.proto == UVPN_PROTO_TCP) {
+		ctx.tcp_listen_fd = conn_tcp_listen(a.port, &ctx.udp_family);
+		if (ctx.tcp_listen_fd < 0)
+			goto err_dco;
+	} else {
+		ctx.udp_fd = create_udp_socket(a.port, &ctx.udp_family);
+		if (ctx.udp_fd < 0)
+			goto err_dco;
+	}
 
 	/* (tls-crypt keys were loaded with the remote table, above.) */
 
@@ -1221,12 +1384,15 @@ int uvpn_main(int argc, char **argv)
 	logmsg("uvpn: tunnel %s is up (%s data plane)\n", a.dev, dco_backend_label());
 
 	/* Pull mode: a dedicated UDP socket per remote (see struct
-	 * remote_slot for the peer-id collision rationale)
+	 * remote_slot for the peer-id collision rationale).  A TCP remote
+	 * needs none: its own connection is already per-remote.
 	 */
 	for (int i = 0; a.pull && i < ctx.remote_count; i++) {
 		struct remote_slot *rs = &ctx.remotes[i];
 		int fam;
 
+		if (rs->proto == UVPN_PROTO_TCP)
+			continue;
 		rs->udp_fd = create_udp_socket(0, &fam); /* ephemeral port */
 		if (rs->udp_fd < 0)
 			goto err_pull;
@@ -1243,16 +1409,15 @@ int uvpn_main(int argc, char **argv)
 		}
 	}
 
-	/* Event loop: main socket + DCO fd, then per pulled remote its
-	 * dedicated socket
+	/* Event loop: the listener + DCO fd, then per pulled remote its
+	 * dedicated UDP socket, then per TCP session its stream socket.
+	 * Rebuilt every iteration (cheap) so reload/connect/teardown changes
+	 * appear without disturbing the others.  pfd_remote[] maps a poll slot
+	 * to a pull-remote index, pfd_conn[] to a session slot (TCP conn).
 	 */
-	/* fds[0]=main socket, fds[1]=DCO fd, then one per used pull remote.
-	 * Rebuilt every iteration (cheap) so a remote added/removed by a
-	 * reload appears/disappears without disturbing the others; pfd_remote[]
-	 * maps each pull entry back to its remote index.
-	 */
-	struct pollfd fds[2 + MAX_REMOTES];
-	int pfd_remote[2 + MAX_REMOTES];
+	struct pollfd fds[2 + MAX_REMOTES + MAX_SESSIONS];
+	int pfd_remote[2 + MAX_REMOTES + MAX_SESSIONS];
+	int pfd_conn[2 + MAX_REMOTES + MAX_SESSIONS];
 
 	time_t last_stats_at = 0; /* cumulative-counter poll cadence */
 
@@ -1264,18 +1429,38 @@ int uvpn_main(int argc, char **argv)
 
 		int nfds = 0;
 
-		fds[nfds].fd = ctx.udp_fd;
+		/* fds[0]: the listener (UDP datagram socket or TCP acceptor) */
+		fds[nfds].fd = ctx.proto == UVPN_PROTO_TCP ? ctx.tcp_listen_fd :
+							     ctx.udp_fd;
 		fds[nfds].events = POLLIN;
-		pfd_remote[nfds++] = -1;
+		pfd_remote[nfds] = -1;
+		pfd_conn[nfds] = -1;
+		nfds++;
 		fds[nfds].fd = dco_get_fd(ctx.dco);
 		fds[nfds].events = POLLIN;
-		pfd_remote[nfds++] = -1;
+		pfd_remote[nfds] = -1;
+		pfd_conn[nfds] = -1;
+		nfds++;
 		for (int i = 0; i < MAX_REMOTES; i++) {
 			if (!ctx.remotes[i].used || ctx.remotes[i].udp_fd < 0)
 				continue; /* udp_fd >= 0 only for pull remotes */
 			fds[nfds].fd = ctx.remotes[i].udp_fd;
 			fds[nfds].events = POLLIN;
-			pfd_remote[nfds++] = i;
+			pfd_remote[nfds] = i;
+			pfd_conn[nfds] = -1;
+			nfds++;
+		}
+		for (int i = 0; i < MAX_SESSIONS; i++) {
+			struct conn *c = ctx.conns[i];
+
+			if (!c || !c->tcp || c->state == CONN_DEAD)
+				continue;
+			fds[nfds].fd = c->fd;
+			fds[nfds].events = POLLIN |
+					   (conn_want_write(c) ? POLLOUT : 0);
+			pfd_remote[nfds] = -1;
+			pfd_conn[nfds] = i;
+			nfds++;
 		}
 
 		int n = poll(fds, (nfds_t)nfds, 1000 /* 1-second tick */);
@@ -1287,36 +1472,45 @@ int uvpn_main(int argc, char **argv)
 			break;
 		}
 
-		/* Incoming UDP (control plane) */
+		/* fds[0]: the listener.  TCP accepts new connections; UDP reads
+		 * the shared control-plane socket and demuxes.
+		 */
 		if (fds[0].revents & POLLIN) {
-			/* Larger than MAX_PKT_SIZE so an oversized datagram is
-			 * delivered intact (and dropped by the auth check) instead
-			 * of being silently truncated by recvfrom().
-			 */
-			uint8_t pkt[MAX_PKT_SIZE + 512];
-			struct sockaddr_storage src;
-			socklen_t srclen = sizeof(src);
-			ssize_t len = recvfrom(ctx.udp_fd, pkt, sizeof(pkt), 0,
-					       (struct sockaddr *)&src,
-					       &srclen);
-			/* Data packets belong to the DCO backend: with the
-			 * kernel module they never surface here; with the
-			 * userspace backend dco_rx() consumes them.
-			 */
-			if (len > 0 && (pkt[0] >> P_OPCODE_SHIFT == P_DATA_V2 ||
-					pkt[0] >> P_OPCODE_SHIFT == P_DATA_V1)) {
-				dco_rx(ctx.dco, ctx.udp_fd, pkt, (size_t)len,
-				       (struct sockaddr *)&src, srclen);
-			} else if (len > 0) {
-				int slot = demux(&ctx, pkt, (size_t)len,
-						 (struct sockaddr *)&src,
-						 srclen);
-				if (slot >= 0)
-					session_recv_packet(
-						ctx.slots[slot], pkt,
-						(size_t)len,
-						(struct sockaddr *)&src,
-						srclen);
+			if (ctx.proto == UVPN_PROTO_TCP) {
+				accept_tcp(&ctx);
+			} else {
+				/* Larger than MAX_PKT_SIZE so an oversized
+				 * datagram arrives intact (and fails the auth
+				 * check) instead of being silently truncated.
+				 */
+				uint8_t pkt[MAX_PKT_SIZE + 512];
+				struct sockaddr_storage src;
+				socklen_t srclen = sizeof(src);
+				ssize_t len = recvfrom(ctx.udp_fd, pkt,
+						       sizeof(pkt), 0,
+						       (struct sockaddr *)&src,
+						       &srclen);
+				/* Data packets belong to the DCO backend: with
+				 * the kernel module they never surface here;
+				 * with udco dco_rx() consumes them.
+				 */
+				if (len > 0 &&
+				    (pkt[0] >> P_OPCODE_SHIFT == P_DATA_V2 ||
+				     pkt[0] >> P_OPCODE_SHIFT == P_DATA_V1)) {
+					dco_rx(ctx.dco, ctx.udp_fd, pkt,
+					       (size_t)len,
+					       (struct sockaddr *)&src, srclen);
+				} else if (len > 0) {
+					int slot = demux(&ctx, pkt, (size_t)len,
+							 (struct sockaddr *)&src,
+							 srclen);
+					if (slot >= 0)
+						session_recv_packet(
+							ctx.slots[slot], pkt,
+							(size_t)len,
+							(struct sockaddr *)&src,
+							srclen);
+				}
 			}
 		}
 
@@ -1324,14 +1518,15 @@ int uvpn_main(int argc, char **argv)
 		if (fds[1].revents & POLLIN)
 			dco_process_events(ctx.dco);
 
-		/* Per-remote sockets (pull mode).  No demux needed: each
-		 * socket talks to exactly one server.  pfd_remote[k] maps the
-		 * poll slot back to its remote index.
-		 */
+		/* Per-remote (pull UDP) and per-session (TCP) sockets. */
 		for (int k = 2; k < nfds; k++) {
-			struct remote_slot *rs = &ctx.remotes[pfd_remote[k]];
+			if (pfd_remote[k] >= 0) {
+				/* Pull-mode UDP socket: one server, no demux. */
+				struct remote_slot *rs =
+					&ctx.remotes[pfd_remote[k]];
 
-			if (fds[k].revents & POLLIN) {
+				if (!(fds[k].revents & POLLIN))
+					continue;
 				uint8_t pkt[MAX_PKT_SIZE + 512];
 				struct sockaddr_storage src;
 				socklen_t srclen = sizeof(src);
@@ -1344,14 +1539,37 @@ int uvpn_main(int argc, char **argv)
 				     pkt[0] >> P_OPCODE_SHIFT == P_DATA_V1))
 					dco_rx(ctx.dco, rs->udp_fd, pkt,
 					       (size_t)len,
-					       (struct sockaddr *)&src,
-					       srclen);
+					       (struct sockaddr *)&src, srclen);
 				else if (len > 0 && rs->slot >= 0)
 					session_recv_packet(
 						ctx.slots[rs->slot], pkt,
 						(size_t)len,
 						(struct sockaddr *)&src,
 						srclen);
+			} else if (pfd_conn[k] >= 0) {
+				/* TCP connection: connect completion, queued-TX
+				 * flush, and framed RX.  A peer dco event above
+				 * may have freed this conn (slot now NULL).
+				 */
+				struct conn *c = ctx.conns[pfd_conn[k]];
+				short re = fds[k].revents;
+
+				if (!c)
+					continue;
+				if (re & (POLLERR | POLLHUP | POLLNVAL)) {
+					if (c->state == CONN_CONNECTING)
+						conn_tcp_connected(c);
+					else
+						c->state = CONN_DEAD;
+				}
+				if (c->state != CONN_DEAD && (re & POLLOUT)) {
+					if (c->state == CONN_CONNECTING)
+						conn_tcp_connected(c);
+					else
+						conn_flush(c);
+				}
+				if (c->state == CONN_OPEN && (re & POLLIN))
+					conn_tcp_recv(c, on_conn_pkt, &ctx);
 			}
 		}
 
@@ -1422,6 +1640,11 @@ int uvpn_main(int argc, char **argv)
 						ctx.stats_tx_pkts);
 		}
 
+		/* Reap TCP sessions whose connection died (EOF/error/bad
+		 * framing during recv, flush, or a control send this tick).
+		 */
+		reap_dead_conns(&ctx);
+
 		/* Reconnect scheduler */
 		for (int i = 0; i < MAX_REMOTES; i++) {
 			struct remote_slot *rs = &ctx.remotes[i];
@@ -1451,7 +1674,10 @@ err_pull:
 		remote_free_creds(&ctx.remotes[i]);
 	}
 err_udp:
-	close(ctx.udp_fd);
+	if (ctx.udp_fd >= 0)
+		close(ctx.udp_fd);
+	if (ctx.tcp_listen_fd >= 0)
+		close(ctx.tcp_listen_fd);
 err_dco:
 	dco_free(ctx.dco);
 	return 0;
