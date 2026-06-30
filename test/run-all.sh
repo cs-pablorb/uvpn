@@ -16,7 +16,9 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TESTS=(
     run-test
+    run-tcp-test
     run-interop-test
+    run-tcp-interop-test
     run-server-interop-test
     run-multi-server-test
     run-multi-cred-test
