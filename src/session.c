@@ -258,6 +258,27 @@ static void flush_tls_output(struct session *sess)
 /* ------------------------------------------------------------------ */
 
 /*
+ * OCC options-string proto token (e.g. "UDPv4", "TCPv4_CLIENT"), reflecting
+ * this session's transport, address family and role.  Stock OpenVPN compares
+ * it in its options-consistency check, where a TCP client/server pair is
+ * treated as consistent; uvpn itself does not validate the peer's copy.  A
+ * v4-mapped IPv6 transport address counts as IPv4, as stock reports it.
+ */
+static const char *occ_proto(const struct session *sess)
+{
+	const struct sockaddr_in6 *s6 =
+		(const struct sockaddr_in6 *)&sess->cfg.peer_addr;
+	bool v6 = sess->cfg.peer_addr.ss_family == AF_INET6 &&
+		  !IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr);
+
+	if (!sess->cfg.tcp)
+		return v6 ? "UDPv6" : "UDPv4";
+	if (sess->cfg.is_initiator)
+		return v6 ? "TCPv6_CLIENT" : "TCPv4_CLIENT";
+	return v6 ? "TCPv6_SERVER" : "TCPv4_SERVER";
+}
+
+/*
  * Build and write the key_method_2 TLS payload for this side,
  * wire-identical to stock OpenVPN's key_method_2_write():
  *
@@ -302,8 +323,14 @@ static int km2_write(struct session *sess)
 	memcpy(buf + pos, r2, 32);
 	pos += 32;
 
-	/* Options string: announce AES-256-GCM + DATA_V2 */
-	const char *opts = "V4,dev-type tun,link-mtu 1549,tun-mtu 1500,proto UDPv4,auth SHA256,keysize 256,key-method 2,tls-client";
+	/* Options string: announce AES-256-GCM + DATA_V2.  The proto token
+	 * reflects the actual transport/family/role (see occ_proto).
+	 */
+	char opts[160];
+
+	snprintf(opts, sizeof(opts),
+		 "V4,dev-type tun,link-mtu 1549,tun-mtu 1500,proto %s,auth SHA256,keysize 256,key-method 2,tls-client",
+		 occ_proto(sess));
 	uint16_t opts_len = (uint16_t)(strlen(opts) + 1); /* include NUL */
 	uint16_t opts_net = htons(opts_len);
 
