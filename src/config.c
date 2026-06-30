@@ -137,7 +137,7 @@ static int add_fingerprint(struct args *a, const char *str)
 	return 0;
 }
 
-static int add_remote(struct args *a, const char *host, int port)
+static int add_remote(struct args *a, const char *host, int port, int proto)
 {
 	if (a->remote_count >= MAX_REMOTES) {
 		logmsg("config: too many remotes (max %d)\n",
@@ -146,8 +146,31 @@ static int add_remote(struct args *a, const char *host, int port)
 	}
 	a->remotes[a->remote_count] = host;
 	a->remote_ports[a->remote_count] = port;
+	a->remote_protos[a->remote_count] = proto;
 	a->remote_count++;
 	return 0;
+}
+
+/*
+ * Parse a transport-protocol token, accepting OpenVPN's spellings.  uvpn is
+ * role-symmetric, so the client/server suffix carries no extra meaning here:
+ * any tcp* spelling selects TCP, any udp* spelling UDP.  Returns 0 and sets
+ * *out on success, -1 on an unrecognised token.
+ */
+static int parse_proto(const char *s, int *out)
+{
+	if (!strcmp(s, "udp") || !strcmp(s, "udp4") || !strcmp(s, "udp6")) {
+		*out = UVPN_PROTO_UDP;
+		return 0;
+	}
+	if (!strcmp(s, "tcp") || !strcmp(s, "tcp4") || !strcmp(s, "tcp6") ||
+	    !strcmp(s, "tcp-client") || !strcmp(s, "tcp4-client") ||
+	    !strcmp(s, "tcp6-client") || !strcmp(s, "tcp-server") ||
+	    !strcmp(s, "tcp4-server") || !strcmp(s, "tcp6-server")) {
+		*out = UVPN_PROTO_TCP;
+		return 0;
+	}
+	return -1;
 }
 
 static bool is_number(const char *s)
@@ -191,21 +214,36 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		return 1;
 	} else if (!strcmp(opt, "remote")) {
 		NEED(1);
-		/* OpenVPN style: "remote HOST [PORT]", space-separated.  The
-		 * port is a separate token (not "HOST:PORT"); when omitted the
-		 * --port default applies.  An IPv6 host is given bare (no
-		 * brackets).  A trailing proto token is left for the caller to
-		 * ignore.
+		/* OpenVPN style: "remote HOST [PORT] [PROTO]", space-separated.
+		 * The port is a separate token (not "HOST:PORT"); when omitted
+		 * the --port default applies.  An IPv6 host is given bare (no
+		 * brackets).  An optional trailing proto token (udp/tcp...)
+		 * sets this remote's transport, overriding the global --proto.
 		 */
+		int consumed = 1, port = 0, proto = UVPN_PROTO_UNSET;
+
 		if (nrest >= 2 && is_number(rest[1])) {
-			if (add_remote(a, rest[0], atoi(rest[1])) < 0)
-				return -1;
-			return 2;
+			port = atoi(rest[1]);
+			consumed = 2;
 		}
-		return add_remote(a, rest[0], 0) < 0 ? -1 : 1;
+		/* Optionally consume a trailing proto token (udp/tcp...).  Only
+		 * when it actually parses as one: on the command line the next
+		 * token is usually the following "--option", which must be left
+		 * for the main loop (a config file ignores any surplus).
+		 */
+		if (nrest > consumed && parse_proto(rest[consumed], &proto) == 0)
+			consumed++;
+		return add_remote(a, rest[0], port, proto) < 0 ? -1 : consumed;
 	} else if (!strcmp(opt, "port")) {
 		NEED(1);
 		a->port = atoi(rest[0]);
+		return 1;
+	} else if (!strcmp(opt, "proto")) {
+		NEED(1);
+		if (parse_proto(rest[0], &a->proto) < 0) {
+			logmsg("config: unknown proto '%s'\n", rest[0]);
+			return -1;
+		}
 		return 1;
 	} else if (!strcmp(opt, "dev")) {
 		NEED(1);
@@ -491,7 +529,9 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			}
 
 			if (!strcmp(l, "remote")) {
-				/* "HOST [PORT]": split an optional numeric port */
+				/* "HOST [PORT] [PROTO]": split off an optional
+				 * numeric port and an optional proto token.
+				 */
 				char *sp = val;
 
 				while (*sp && !isspace((unsigned char)*sp))
@@ -500,10 +540,39 @@ static int store_inline(struct args *a, const char *tag, char *content)
 					*sp++ = '\0';
 					while (isspace((unsigned char)*sp))
 						sp++;
-					if (is_number(sp))
+					/* sp -> first extra token; split a
+					 * possible second (proto) token off it
+					 */
+					char *tok2 = sp;
+
+					while (*tok2 && !isspace((unsigned char)*tok2))
+						tok2++;
+					if (*tok2) {
+						*tok2++ = '\0';
+						while (isspace((unsigned char)*tok2))
+							tok2++;
+					}
+					if (is_number(sp)) {
 						cc->port = atoi(sp);
+						if (*tok2 &&
+						    parse_proto(tok2, &cc->proto) < 0) {
+							logmsg("config: <connection>: unknown proto '%s'\n",
+								tok2);
+							return -1;
+						}
+					} else if (parse_proto(sp, &cc->proto) < 0) {
+						logmsg("config: <connection>: unknown proto '%s'\n",
+							sp);
+						return -1;
+					}
 				}
 				cc->host = val;
+			} else if (!strcmp(l, "proto")) {
+				if (parse_proto(val, &cc->proto) < 0) {
+					logmsg("config: <connection>: unknown proto '%s'\n",
+						val);
+					return -1;
+				}
 			} else if (!strcmp(l, "cert")) {
 				cc->cert_file = val;
 			} else if (!strcmp(l, "key")) {

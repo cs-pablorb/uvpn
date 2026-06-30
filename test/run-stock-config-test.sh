@@ -4,11 +4,11 @@
 # uvpn ignores any option (and inline block) it does not support, so an
 # existing stock OpenVPN config can be handed to it as-is.  This test
 # builds a config full of stock directives uvpn does NOT implement
-# (proto, nobind, persist-*, cipher, auth, verb, comp-lzo, an unknown
-# <tls-auth> inline block, a "remote host port proto" line with a
-# trailing token, ...) sprinkled around the handful uvpn does use, and
-# checks that node A still parses it and forms a tunnel to a plain
-# node B.
+# (nobind, persist-*, cipher, auth, verb, comp-lzo, an unknown
+# <tls-auth> inline block, surplus trailing args, ...) sprinkled around
+# the handful uvpn does use (incl. proto and "remote host port proto",
+# which uvpn now understands), and checks that node A still parses it and
+# forms a tunnel to a plain node B.
 #
 #   [uvpn-sca] node A  transport 10.7.0.1  VPN 10.8.0.1  (stock config)
 #   [uvpn-scb] node B  transport 10.7.0.2  VPN 10.8.0.2  (plain config)
@@ -106,8 +106,9 @@ write_stock_config() {
 		# and uvpn now maps "client" to "pull" (see run-server-interop).
 		echo "tls-client"
 		echo "dev tun0"
-		echo "proto udp"
-		echo "remote $B_XPORT $VPN_PORT udp"   # trailing proto token
+		echo "proto udp"                       # uvpn understands this
+		# proto token consumed; the 4th token is surplus and ignored
+		echo "remote $B_XPORT $VPN_PORT udp surplus-ignored"
 		echo "nobind"
 		echo "persist-key"
 		echo "persist-tun"
@@ -183,13 +184,13 @@ parse_checks() {
 	echo "[stock-cfg] --- Config-parse checks ---"
 	grep -q "tunnel tun0 is up" "$A_LOG" \
 		|| { echo "[stock-cfg] ERROR: A never brought the tunnel up"; return 1; }
-	grep -q "ignoring unsupported option 'proto'" "$A_LOG" \
-		|| { echo "[stock-cfg] ERROR: A did not ignore 'proto'"; return 1; }
+	grep -q "ignoring unsupported option 'comp-lzo'" "$A_LOG" \
+		|| { echo "[stock-cfg] ERROR: A did not ignore 'comp-lzo'"; return 1; }
 	grep -q "ignoring unsupported <tls-auth> block" "$A_LOG" \
 		|| { echo "[stock-cfg] ERROR: A did not ignore the <tls-auth> block"; return 1; }
 	grep -q "ignoring extra arguments after 'remote'" "$A_LOG" \
-		|| { echo "[stock-cfg] ERROR: A did not tolerate the trailing 'udp'"; return 1; }
-	echo "[stock-cfg] Config parsed: unsupported option/block/extra-arg all ignored."
+		|| { echo "[stock-cfg] ERROR: A did not tolerate the surplus remote arg"; return 1; }
+	echo "[stock-cfg] Config parsed: proto understood; unsupported option/block/extra-arg ignored."
 }
 
 echo "=================================================="

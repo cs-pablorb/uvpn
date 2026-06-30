@@ -15,6 +15,18 @@
 #define MAX_PEERS 16
 
 /*
+ * Transport protocol.  UNSET (the zero-initialised default) means "inherit":
+ * a per-remote UNSET falls back to the global --proto, and a global UNSET
+ * falls back to UDP.  TCP carries every packet (control and data) over one
+ * byte stream with OpenVPN's 2-byte big-endian length prefix.
+ */
+enum uvpn_proto {
+	UVPN_PROTO_UNSET = 0,
+	UVPN_PROTO_UDP,
+	UVPN_PROTO_TCP,
+};
+
+/*
  * A trusted peer in raw-key (WireGuard-style) authentication: its public
  * key (base64 DER SPKI) and the local name to identify it by — the role a
  * certificate's common name would play.  Both point into the config-file
@@ -37,6 +49,7 @@ struct peer_id {
 struct conn_creds {
 	const char *host; /* required */
 	int port; /* 0 = use the global --port */
+	int proto; /* enum uvpn_proto; UNSET = inherit the global --proto */
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
 	const char *ca_file, *ca_inline;
@@ -60,6 +73,7 @@ struct args {
 	 */
 	const char *remotes[MAX_REMOTES];
 	int remote_ports[MAX_REMOTES];
+	int remote_protos[MAX_REMOTES]; /* enum uvpn_proto; UNSET = inherit */
 	int remote_count;
 	/* Per-remote credentials from <connection> blocks (a uvpn extension).
 	 * Each becomes an initiated remote using its own cert/key/CA/tls-crypt,
@@ -68,6 +82,7 @@ struct args {
 	struct conn_creds connections[MAX_REMOTES];
 	int connection_count;
 	int port;
+	int proto; /* enum uvpn_proto; global default, UNSET = UDP */
 	const char *dev;
 	const char *tls_crypt_file, *tls_crypt_inline;
 	const char *cert_file, *cert_inline;
