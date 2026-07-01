@@ -295,6 +295,12 @@ struct session {
 		bool installed;
 	} pushed_routes[MAX_PUSHED_ROUTES];
 	int pushed_route_count;
+#define MAX_PUSHED_DNS 8
+	/* server-pushed DNS resolvers, kept so the per-session summary
+	 * (platform->server_info) can report what this server pushed
+	 */
+	char pushed_dns[MAX_PUSHED_DNS][INET6_ADDRSTRLEN];
+	int pushed_dns_count;
 	/* server pushed redirect-gateway: which default route(s) to send
 	 * through the tunnel.  Per OpenVPN: redirect-gateway alone means IPv4
 	 * only; the "!ipv4" flag drops IPv4, the "ipv6" flag adds IPv6.

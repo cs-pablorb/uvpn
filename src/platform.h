@@ -62,6 +62,15 @@ struct platform_ops {
 	 */
 	void (*configured)(const char *ifname);
 
+	/* one-shot per session: a summary of what THIS server pushed — its VPN
+	 * address(es), routes and DNS, as space-separated token strings (empty
+	 * when none), tagged with the server's display name (@server).  Lets an
+	 * embedder show one info section per connected server.  Optional (may be
+	 * NULL); a multi-server session fires it once per server.
+	 */
+	void (*server_info)(const char *server, const char *addr,
+			    const char *routes, const char *dns);
+
 	/* periodic (every few seconds) cumulative tunnel-payload counters,
 	 * summed across the active peers; the consumer derives throughput
 	 * from successive deltas

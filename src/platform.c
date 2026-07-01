@@ -199,6 +199,13 @@ static void mt_configured(const char *ifname)
 	logmsg("managed-tun: configured %s\n", ifname);
 }
 
+static void mt_server_info(const char *server, const char *addr,
+			   const char *routes, const char *dns)
+{
+	logmsg("managed-tun: server-info %s addr=[%s] routes=[%s] dns=[%s]\n",
+	       server, addr, routes, dns);
+}
+
 static void mt_stats(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
 		     uint64_t tx_pkts)
 {
@@ -222,6 +229,7 @@ static const struct platform_ops managed_tun_ops = {
 	.dns_add = mt_dns_add,
 	.redirect_gateway = mt_redirect_gateway,
 	.configured = mt_configured,
+	.server_info = mt_server_info,
 	.stats = mt_stats,
 	.socket_created = mt_socket_created,
 	.auth_pending = mt_auth_pending,

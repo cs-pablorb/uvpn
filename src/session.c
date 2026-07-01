@@ -722,6 +722,42 @@ static void session_clear_snat(struct session *sess)
 		g_canon6_set = false;
 }
 
+/* Report to the embedder a summary of what this server pushed — its VPN
+ * address(es), routes (incl. a redirect-gateway default) and DNS — as
+ * space-separated token strings (empty when none), so a multi-server UI can
+ * show one info section per connected server. */
+static void report_server_info(struct session *sess)
+{
+	char addr[128] = "", routes[1024] = "", dns[512] = "";
+
+	if (!platform->server_info)
+		return;
+
+	if (sess->addr4_pushed)
+		snprintf(addr + strlen(addr), sizeof(addr) - strlen(addr),
+			 "%s/%d ", sess->pushed_addr4, sess->pushed_prefix4);
+	if (sess->addr6_pushed)
+		snprintf(addr + strlen(addr), sizeof(addr) - strlen(addr),
+			 "%s/%d ", sess->pushed_addr6, sess->pushed_prefix6);
+
+	for (int i = 0; i < sess->pushed_route_count; i++)
+		snprintf(routes + strlen(routes), sizeof(routes) - strlen(routes),
+			 "%s/%d ", sess->pushed_routes[i].dst,
+			 sess->pushed_routes[i].prefix);
+	if (sess->redirect_gw4)
+		snprintf(routes + strlen(routes), sizeof(routes) - strlen(routes),
+			 "%s", "0.0.0.0/0 ");
+	if (sess->redirect_gw6)
+		snprintf(routes + strlen(routes), sizeof(routes) - strlen(routes),
+			 "%s", "::/0 ");
+
+	for (int i = 0; i < sess->pushed_dns_count; i++)
+		snprintf(dns + strlen(dns), sizeof(dns) - strlen(dns), "%s ",
+			 sess->pushed_dns[i]);
+
+	platform->server_info(sess->peer_name, addr, routes, dns);
+}
+
 /* ------------------------------------------------------------------ */
 /* Key installation into DCO                                            */
 /* ------------------------------------------------------------------ */
@@ -928,6 +964,7 @@ static int install_keys(struct session *sess)
 	 * embedder establishes its device on
 	 */
 	if (!sess->configured_reported) {
+		report_server_info(sess);
 		platform->configured(sess->cfg.ifname);
 		sess->configured_reported = true;
 	}
@@ -1222,6 +1259,9 @@ static int apply_push_reply(struct session *sess, char *opts)
 			   !strncmp(o, "dhcp-option DNS6 ", 17)) {
 			const char *addr = o + (o[15] == ' ' ? 16 : 17);
 
+			if (sess->pushed_dns_count < MAX_PUSHED_DNS)
+				snprintf(sess->pushed_dns[sess->pushed_dns_count++],
+					 INET6_ADDRSTRLEN, "%s", addr);
 			platform->dns_add(addr);
 		} else if (!strncmp(o, "redirect-gateway", 16)) {
 			/* default redirects IPv4; the "!ipv4" flag disables
