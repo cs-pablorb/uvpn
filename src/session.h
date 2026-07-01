@@ -145,6 +145,11 @@ struct session_cfg {
 /* Session state machine                                                */
 /* ------------------------------------------------------------------ */
 
+/* Seconds a session may sit in the handshake before being reaped; also the
+ * floor for the pending-auth window the server may request (cap below).
+ */
+#define UVPN_HANDSHAKE_WINDOW 30
+
 typedef enum {
 	SESS_INIT = 0,
 	SESS_RESET_SENT, /* initiator: sent HARD_RESET, awaiting reply     */
@@ -152,6 +157,7 @@ typedef enum {
 	SESS_TLS_HANDSHAKE, /* TLS handshake in progress                      */
 	SESS_KEY_EXCHANGE, /* TLS up; exchanging key_method_2 material       */
 	SESS_PULL, /* pull mode: waiting for the server's PUSH_REPLY */
+	SESS_AUTH_PENDING, /* server deferred auth; waiting on off-band MFA  */
 	SESS_ACTIVE, /* data-channel keys installed in DCO             */
 	SESS_ERROR,
 } sess_state_t;
@@ -218,6 +224,16 @@ struct session {
 
 	/* Pull mode: when the last PUSH_REQUEST went out (resend timer) */
 	time_t last_push_req;
+
+	/* Pending auth (off-band MFA): wall-clock deadline by which the
+	 * browser/challenge auth must complete, else the session is reaped
+	 * (overrides the normal handshake-age timeout); 0 = not pending.
+	 * auth_pending_reported guards the one-shot platform->auth_pending();
+	 * cr_pending is set while a CR_TEXT response is awaited from the user.
+	 */
+	time_t pending_auth_until;
+	bool auth_pending_reported;
+	bool cr_pending;
 
 	/* Pull mode: the local VPN address(es) installed on the tun from
 	 * the server's PUSH_REPLY — one per family (ifconfig /
@@ -351,6 +367,13 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 void session_tick(struct session *sess);
 
 /*
+ * session_send_cr_response - answer a pending crtext challenge.
+ * Sends CR_RESPONSE,<base64(@text)> on the control channel; valid only
+ * while the session awaits a response (cr_pending).  Returns 0, -1 on error.
+ */
+int session_send_cr_response(struct session *sess, const char *text);
+
+/*
  * session_is_active - true when the data-channel is up.
  */
 static inline bool session_is_active(const struct session *sess)
@@ -360,12 +383,18 @@ static inline bool session_is_active(const struct session *sess)
 
 /*
  * session_handshake_stalled - true when the session has not reached
- * ACTIVE within @max_secs of its creation.
+ * ACTIVE within @max_secs of its creation.  While waiting on off-band
+ * auth (pending_auth_until set) the server's longer deadline applies
+ * instead, so a browser/MFA flow is not reaped at the normal timeout.
  */
 static inline bool session_handshake_stalled(const struct session *sess,
 					     time_t now, int max_secs)
 {
-	return sess->state != SESS_ACTIVE && now - sess->created_at >= max_secs;
+	if (sess->state == SESS_ACTIVE)
+		return false;
+	if (sess->pending_auth_until)
+		return now >= sess->pending_auth_until;
+	return now - sess->created_at >= max_secs;
 }
 
 #endif /* UVPN_SESSION_H */

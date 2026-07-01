@@ -375,19 +375,32 @@ static int km2_write(struct session *sess)
 	 *                peer-id; REQUEST_PUSH lets a --mode server peer
 	 *                send its PUSH_REPLY without waiting for our
 	 *                PUSH_REQUEST; CC_EXIT_NOTIFY announces that we
-	 *                understand control-channel EXIT.
+	 *                understand control-channel EXIT.  When pulling, add
+	 *                AUTH_PENDING_KW (16) -> 182 so a --mode server may
+	 *                send "AUTH_PENDING,timeout N" for off-band MFA.
 	 *   IV_ID        the peer-id the remote must stamp on data packets
 	 *                sent to us (our locally-chosen DCO peer id);
 	 *                uvpn extension, ignored by stock OpenVPN
 	 *   IV_IPV4/6    our VPN IP, so the remote can install a host route
 	 *                and the kernel inner-IP mapping (optional)
+	 *   IV_SSO       (pull only) off-band auth methods we can surface:
+	 *                a URL for the browser (openurl/webauth) or an inline
+	 *                text challenge (crtext, answered via CR_RESPONSE)
 	 */
-	char peerinfo[256];
+	bool pulling = sess->cfg.pull && sess->cfg.is_initiator;
+	char peerinfo[320];
 	int pi = snprintf(peerinfo, sizeof(peerinfo),
-			  "IV_VER=2.7.0-micro\nIV_PLAT=linux\nIV_PROTO=166\nIV_CIPHERS=AES-256-GCM:CHACHA20-POLY1305\nIV_ID=%u\n",
-			  sess->cfg.dco_peer_id);
+			  "IV_VER=2.7.0-micro\nIV_PLAT=linux\nIV_PROTO=%d\nIV_CIPHERS=AES-256-GCM:CHACHA20-POLY1305\nIV_ID=%u\n",
+			  pulling ? 182 : 166, sess->cfg.dco_peer_id);
 	if (pi < 0 || (size_t)pi >= sizeof(peerinfo))
 		return -1;
+	if (pulling) {
+		int w = snprintf(peerinfo + pi, sizeof(peerinfo) - (size_t)pi,
+				 "IV_SSO=openurl,webauth,crtext\n");
+		if (w < 0 || (size_t)(pi + w) >= sizeof(peerinfo))
+			return -1;
+		pi += w;
+	}
 	if (sess->cfg.local_vpn_ip4) {
 		int w = snprintf(peerinfo + pi, sizeof(peerinfo) - (size_t)pi,
 				 "IV_IPV4=%s\n", sess->cfg.local_vpn_ip4);
@@ -880,6 +893,40 @@ static void send_push_request(struct session *sess)
 		trace("TX PUSH_REQUEST");
 	}
 	sess->last_push_req = time(NULL);
+}
+
+/*
+ * crtext (off-band MFA): send the user's challenge response as the control
+ * message CR_RESPONSE,<base64(text)>, exactly as stock OpenVPN's management
+ * "cr-response" does.  Fire-and-forget: the session stays in
+ * SESS_AUTH_PENDING waiting for the server's PUSH_REPLY/AUTH_FAILED.
+ */
+int session_send_cr_response(struct session *sess, const char *text)
+{
+	size_t tlen = strlen(text);
+
+	if (!sess->cr_pending)
+		return -1; /* no challenge outstanding */
+	if (tlen > 512)
+		return -1; /* a challenge answer is a short code/string */
+
+	char out[768];
+	int pfx = snprintf(out, sizeof(out), "CR_RESPONSE,");
+	/* EVP_EncodeBlock writes base64 + NUL and returns the length sans NUL */
+	int b64 = EVP_EncodeBlock((uint8_t *)(out + pfx),
+				  (const uint8_t *)text, (int)tlen);
+
+	if (b64 < 0)
+		return -1;
+	int total = pfx + b64 + 1; /* include the NUL, as for other ctrl msgs */
+
+	if (SSL_write(sess->ssl, out, total) <= 0)
+		return -1;
+	flush_tls_output(sess);
+	sess->cr_pending = false;
+	plogmsg(sess->peer_name, "sent challenge response\n");
+	trace("TX CR_RESPONSE");
+	return 0;
 }
 
 /* Dotted-quad netmask to prefix length; -1 if not a valid netmask */
@@ -1643,6 +1690,100 @@ int session_start(struct session *sess)
 	return 0;
 }
 
+/* Off-band auth can take a human a while (open a browser, complete SSO), so
+ * the pending window is much longer than the normal handshake timeout, yet
+ * still hard-capped so a server cannot pin a slot indefinitely.
+ */
+#define UVPN_AUTH_PENDING_DEFAULT 60 /* bare AUTH_PENDING (no timeout given) */
+#define UVPN_AUTH_PENDING_MAX 600 /* hard cap on the server-requested window */
+
+/*
+ * Length of the pending-auth window from an AUTH_PENDING control string:
+ * the server's ",timeout N" (or a default when bare), clamped to
+ * [1, UVPN_AUTH_PENDING_MAX].
+ */
+static int pending_auth_secs(const char *rec)
+{
+	const char *t = strstr(rec, "timeout ");
+	long n = t ? strtol(t + 8, NULL, 10) : 0;
+
+	if (n < 1)
+		n = UVPN_AUTH_PENDING_DEFAULT;
+	if (n > UVPN_AUTH_PENDING_MAX)
+		n = UVPN_AUTH_PENDING_MAX;
+	return (int)n;
+}
+
+/*
+ * Pull mode: read and dispatch the server's post-key-exchange control
+ * messages.  TLS coalesces records, so walk every NUL-terminated string in
+ * the read buffer (AUTH_PENDING and INFO_PRE typically arrive together):
+ *   PUSH_REPLY,...   apply + activate
+ *   AUTH_FAILED      give up
+ *   AUTH_PENDING[,timeout N]   defer (off-band MFA), extend the reap window
+ *   INFO_PRE,<EXTRA> / INFO,<EXTRA>   surface a URL/challenge once
+ * Shared by the SESS_PULL and SESS_AUTH_PENDING states.
+ */
+static void handle_pull_messages(struct session *sess)
+{
+	char buf[2048];
+	int n = SSL_read(sess->ssl, buf, sizeof(buf) - 1);
+
+	if (n <= 0)
+		return;
+	buf[n] = '\0';
+
+	for (int off = 0; off < n; off += (int)strlen(buf + off) + 1) {
+		char *rec = buf + off;
+
+		if (*rec == '\0')
+			continue;
+
+		if (strncmp(rec, "PUSH_REPLY,", 11) == 0) {
+			trace("RX PUSH_REPLY");
+			if (apply_push_reply(sess, rec + 11) < 0 ||
+			    session_activate(sess) < 0)
+				sess->state = SESS_ERROR;
+			return; /* keys installed (or failed): done */
+		} else if (strncmp(rec, "AUTH_FAILED", 11) == 0) {
+			plogmsg(sess->peer_name,
+				"server rejected authentication\n");
+			sess->state = SESS_ERROR;
+			return;
+		} else if (strncmp(rec, "AUTH_PENDING", 12) == 0 &&
+			   (rec[12] == '\0' || rec[12] == ',')) {
+			int secs = pending_auth_secs(rec);
+
+			sess->pending_auth_until = time(NULL) + secs;
+			if (sess->state != SESS_AUTH_PENDING) {
+				trace("STATE: PULL -> AUTH_PENDING (%ds)", secs);
+				sess->state = SESS_AUTH_PENDING;
+			}
+		} else if (strncmp(rec, "INFO_PRE,", 9) == 0 ||
+			   strncmp(rec, "INFO,", 5) == 0) {
+			const char *extra = rec + (rec[4] == '_' ? 9 : 5);
+			bool cr = strncmp(extra, "CR_TEXT:", 8) == 0;
+
+			/* Surface only methods we can complete: a URL (browser)
+			 * or an inline text challenge (answered via CR_RESPONSE).
+			 */
+			if (cr || strncmp(extra, "WEB_AUTH:", 9) == 0 ||
+			    strncmp(extra, "OPEN_URL:", 9) == 0) {
+				if (cr)
+					sess->cr_pending = true;
+				if (!sess->auth_pending_reported &&
+				    platform->auth_pending) {
+					platform->auth_pending(sess->peer_name,
+							       extra);
+					sess->auth_pending_reported = true;
+				}
+			} else {
+				trace("RX INFO ignored");
+			}
+		}
+	}
+}
+
 /* ------------------------------------------------------------------ */
 /* Drive the TLS handshake and key-exchange state machine               */
 /* ------------------------------------------------------------------ */
@@ -1730,30 +1871,13 @@ static void drive_state_machine(struct session *sess)
 		break;
 	}
 
-	case SESS_PULL: {
-		/* Wait for the server's PUSH_REPLY (a NUL-terminated control
-		 * message over TLS); everything else is ignored except an
-		 * explicit AUTH_FAILED.
-		 */
-		char msg[1024];
-		int n = SSL_read(sess->ssl, msg, sizeof(msg) - 1);
-
-		if (n <= 0)
-			break;
-		msg[n] = '\0';
-
-		if (strncmp(msg, "PUSH_REPLY,", 11) == 0) {
-			trace("RX PUSH_REPLY (%d bytes)", n);
-			if (apply_push_reply(sess, msg + 11) < 0 ||
-			    session_activate(sess) < 0)
-				sess->state = SESS_ERROR;
-		} else if (strncmp(msg, "AUTH_FAILED", 11) == 0) {
-			plogmsg(sess->peer_name,
-				"server rejected authentication\n");
-			sess->state = SESS_ERROR;
-		}
+	/* Pull: wait for PUSH_REPLY, or a deferred-auth (AUTH_PENDING + URL/
+	 * challenge); SESS_AUTH_PENDING is the same wait once auth is deferred.
+	 */
+	case SESS_PULL:
+	case SESS_AUTH_PENDING:
+		handle_pull_messages(sess);
 		break;
-	}
 
 	case SESS_ACTIVE: {
 		/*
@@ -1812,6 +1936,10 @@ static int rekey_begin(struct session *sess)
 	sess->key_id = next_key_id(sess->key_id);
 	sess->rekeying = true;
 	sess->created_at = time(NULL); /* restart the handshake-age timeout */
+	/* renegs skip the pull/auth exchange; clear any pending-auth state */
+	sess->pending_auth_until = 0;
+	sess->auth_pending_reported = false;
+	sess->cr_pending = false;
 
 	reliable_init(&sess->rel_send);
 	reliable_init(&sess->rel_recv);
@@ -2139,7 +2267,8 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 	 * rather than waiting for the next session_tick().
 	 */
 	if (sess->state == SESS_TLS_HANDSHAKE ||
-	    sess->state == SESS_KEY_EXCHANGE || sess->state == SESS_PULL)
+	    sess->state == SESS_KEY_EXCHANGE || sess->state == SESS_PULL ||
+	    sess->state == SESS_AUTH_PENDING)
 		flush_tls_output(sess);
 
 	if (opcode == P_ACK_V1)
@@ -2217,12 +2346,16 @@ void session_tick(struct session *sess)
 	 * previous flush_tls_output() call and data was left in the BIO.
 	 */
 	if (sess->state == SESS_TLS_HANDSHAKE ||
-	    sess->state == SESS_KEY_EXCHANGE || sess->state == SESS_PULL) {
+	    sess->state == SESS_KEY_EXCHANGE || sess->state == SESS_PULL ||
+	    sess->state == SESS_AUTH_PENDING) {
 		flush_tls_output(sess);
 		drive_state_machine(sess);
 	}
 
-	/* Pull: ask again until the server pushes our options */
+	/* Pull: ask again until the server pushes our options.  Stops once
+	 * auth is deferred (SESS_AUTH_PENDING): the server withholds the reply
+	 * on purpose and pushes it unsolicited (REQUEST_PUSH) when ready.
+	 */
 	if (sess->state == SESS_PULL && now - sess->last_push_req >= 2)
 		send_push_request(sess);
 
