@@ -657,17 +657,20 @@ static void peer_route(struct session *sess, bool add, const char *ip,
 /*
  * An embedder's tun (Android's VpnService) carries a single address and
  * cannot express a per-route source (unlike the daemon's `ip route ... src`),
- * so the OS sources every off-subnet packet from that one address.  For a
- * multi-server pull session that means the second server would drop our
- * traffic (wrong inner source).  Record the first assigned address per family
- * as the canonical (tun) address; map every later session's own assigned
- * address onto it in the data plane (dco_peer_set_snat), so the wire still
- * carries each server's address.  Only in managed-tun mode — the daemon uses
- * per-route src hints and dco_peer_set_snat is a no-op on the kernel backend.
+ * so the OS sources every packet from that one address.  For a multi-server
+ * pull session that means a server would drop our traffic (wrong inner
+ * source).  So the tun uses a FIXED placeholder source address and EVERY
+ * server's traffic is source-NAT'd from it to that server's own pushed address
+ * (dco_peer_set_snat): TX rewrites the source placeholder -> pushed, RX the
+ * destination back.  A constant placeholder (never on the wire — SNAT rewrites
+ * it away) makes all servers symmetric, so removing any one live leaves the
+ * others intact.  MUST match the app's placeholder (UvpnVpnService
+ * PLACEHOLDER_V4/V6); 192.0.0.8 is the RFC 7600 dummy address.  Only in
+ * managed-tun mode — the daemon uses per-route src hints and dco_peer_set_snat
+ * is a no-op on the kernel backend.
  */
-static bool g_canon4_set, g_canon6_set;
-static struct in_addr g_canon4;
-static struct in6_addr g_canon6;
+#define UVPN_MT_PLACEHOLDER4 "192.0.0.8"
+#define UVPN_MT_PLACEHOLDER6 "fd00:6e:706e::1"
 
 static void session_apply_snat(struct session *sess)
 {
@@ -675,51 +678,21 @@ static void session_apply_snat(struct session *sess)
 		return;
 
 	if (sess->addr4_pushed) {
-		struct in_addr a;
+		struct in_addr ph, a;
 
-		if (inet_pton(AF_INET, sess->pushed_addr4, &a) == 1) {
-			if (!g_canon4_set) {
-				g_canon4 = a;
-				g_canon4_set = true;
-			} else if (memcmp(&a, &g_canon4, 4) != 0) {
-				dco_peer_set_snat(sess->cfg.dco,
-						  sess->cfg.dco_peer_id, AF_INET,
-						  &g_canon4, &a);
-			}
-		}
+		if (inet_pton(AF_INET, UVPN_MT_PLACEHOLDER4, &ph) == 1 &&
+		    inet_pton(AF_INET, sess->pushed_addr4, &a) == 1)
+			dco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
+					  AF_INET, &ph, &a);
 	}
 	if (sess->addr6_pushed) {
-		struct in6_addr a;
+		struct in6_addr ph, a;
 
-		if (inet_pton(AF_INET6, sess->pushed_addr6, &a) == 1) {
-			if (!g_canon6_set) {
-				g_canon6 = a;
-				g_canon6_set = true;
-			} else if (memcmp(&a, &g_canon6, 16) != 0) {
-				dco_peer_set_snat(sess->cfg.dco,
-						  sess->cfg.dco_peer_id, AF_INET6,
-						  &g_canon6, &a);
-			}
-		}
+		if (inet_pton(AF_INET6, UVPN_MT_PLACEHOLDER6, &ph) == 1 &&
+		    inet_pton(AF_INET6, sess->pushed_addr6, &a) == 1)
+			dco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
+					  AF_INET6, &ph, &a);
 	}
-}
-
-/* Drop the canonical address when the session that owns it goes away, so a
- * fresh session (e.g. after a full disconnect) is not mapped onto a stale one.
- */
-static void session_clear_snat(struct session *sess)
-{
-	struct in_addr a4;
-	struct in6_addr a6;
-
-	if (g_canon4_set && sess->addr4_pushed &&
-	    inet_pton(AF_INET, sess->pushed_addr4, &a4) == 1 &&
-	    memcmp(&a4, &g_canon4, 4) == 0)
-		g_canon4_set = false;
-	if (g_canon6_set && sess->addr6_pushed &&
-	    inet_pton(AF_INET6, sess->pushed_addr6, &a6) == 1 &&
-	    memcmp(&a6, &g_canon6, 16) == 0)
-		g_canon6_set = false;
 }
 
 /* Report to the embedder a summary of what this server pushed — its VPN
@@ -1381,11 +1354,6 @@ void session_teardown(struct session *sess, bool from_kernel)
 			r->installed = false;
 		}
 	}
-
-	/* Release the managed-tun canonical address if this session held it,
-	 * before the pushed addresses below are forgotten.
-	 */
-	session_clear_snat(sess);
 
 	/* Remove the address(es) installed from a PUSH_REPLY: a reconnect
 	 * may be assigned different ones
