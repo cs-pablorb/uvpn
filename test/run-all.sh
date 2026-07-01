@@ -30,6 +30,7 @@ TESTS=(
     run-reorder-test
     run-managed-tun-test
     run-auth-test
+    run-authpending-test
     run-routed-subnet-test
     run-redirect-test
     run-rawkey-test
