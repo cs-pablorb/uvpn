@@ -822,6 +822,8 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 	}
 
 	/* Remotes no longer in the config: tear down without touching others. */
+	bool removed_any = false;
+
 	for (int i = 0; i < MAX_REMOTES; i++) {
 		struct remote_slot *rs = &ctx->remotes[i];
 
@@ -834,10 +836,20 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 			close(rs->udp_fd);
 		remote_free_creds(rs);
 		memset(rs, 0, sizeof(*rs)); /* used = false */
+		removed_any = true;
 	}
 
 	/* Reconcile the inbound mesh trust set (add/revoke peers). */
 	reload_trust(ctx, &na);
+
+	/* A removal shrinks the tun's address/route set; the teardown above
+	 * already emitted the addr_del/route_del callbacks, so nudge the embedder
+	 * to re-establish its device with what remains (a no-op for a pure add,
+	 * whose new session fires configured on its own).  Runs on the poll
+	 * thread, keeping the embedder's re-establish on the uvpn thread.
+	 */
+	if (removed_any && platform->configured)
+		platform->configured(ctx->args->dev);
 }
 
 /* ------------------------------------------------------------------ */
