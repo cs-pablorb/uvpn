@@ -111,6 +111,13 @@ static void ip_stats(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
 	(void)tx_pkts;
 }
 
+static void ip_auth_pending(const char *peer, const char *extra)
+{
+	/* the daemon cannot open a browser; log the URL/challenge so a human
+	 * running it can act on it (and reply on stdin for CR_TEXT) */
+	logmsg("uvpn: %s: off-band authentication required: %s\n", peer, extra);
+}
+
 static const struct platform_ops ip_ops = {
 	.link_up = ip_link_up,
 	.addr_add = ip_addr_add,
@@ -122,6 +129,7 @@ static const struct platform_ops ip_ops = {
 	.configured = ip_configured,
 	.stats = ip_stats,
 	.socket_created = ip_socket_created,
+	.auth_pending = ip_auth_pending,
 };
 
 /* ------------------------------------------------------------------ */
@@ -199,6 +207,12 @@ static void mt_stats(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
 	       (unsigned long long)rx_pkts, (unsigned long long)tx_pkts);
 }
 
+static void mt_auth_pending(const char *peer, const char *extra)
+{
+	/* parseable line the embedder forwards to its UI (browser/code) */
+	logmsg("managed-tun: auth-pending %s %s\n", peer, extra);
+}
+
 static const struct platform_ops managed_tun_ops = {
 	.link_up = mt_link_up,
 	.addr_add = mt_addr_add,
@@ -210,6 +224,7 @@ static const struct platform_ops managed_tun_ops = {
 	.configured = mt_configured,
 	.stats = mt_stats,
 	.socket_created = mt_socket_created,
+	.auth_pending = mt_auth_pending,
 };
 
 /* ------------------------------------------------------------------ */

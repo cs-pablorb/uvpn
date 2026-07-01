@@ -71,6 +71,18 @@ struct platform_ops {
 
 	/* a UDP transport socket was created and bound */
 	void (*socket_created)(int fd);
+
+	/* The server deferred authentication and requires off-band MFA.
+	 * @extra is the raw INFO_PRE payload, exactly as stock OpenVPN emits
+	 * to its management interface as >INFOMSG, so an embedder dispatches
+	 * on the prefix:
+	 *   "WEB_AUTH:<flags>:<url>" / "OPEN_URL:<url>"  open the URL (browser);
+	 *   "CR_TEXT:<flags>:<challenge>"                prompt for a code, then
+	 *                                                call uvpn_submit_cr_response().
+	 * Fired at most once per session.  webauth/openurl need no response
+	 * (the server pushes PUSH_REPLY/AUTH_FAILED unsolicited).
+	 */
+	void (*auth_pending)(const char *peer, const char *extra);
 };
 
 /* The active table; never NULL (defaults to the "ip" ops). */
