@@ -94,4 +94,11 @@ void platform_use_managed_tun(void);
 /* Install a custom table (embedder/JNI); pass NULL to restore defaults. */
 void platform_set_ops(const struct platform_ops *ops);
 
+/* True unless the standalone daemon's default ("ip" ops) is active, i.e. the
+ * tun device is embedder-owned (managed-tun or a custom table).  Such a device
+ * carries a single address and cannot express a per-route source, so a
+ * multi-server session needs data-plane source-NAT instead (dco_peer_set_snat).
+ */
+bool platform_is_managed_tun(void);
+
 #endif /* UVPN_PLATFORM_H */

@@ -240,3 +240,8 @@ void platform_set_ops(const struct platform_ops *ops)
 {
 	platform = ops ? ops : &ip_ops;
 }
+
+bool platform_is_managed_tun(void)
+{
+	return platform != &ip_ops;
+}
