@@ -375,9 +375,15 @@ static int km2_write(struct session *sess)
 	 *                peer-id; REQUEST_PUSH lets a --mode server peer
 	 *                send its PUSH_REPLY without waiting for our
 	 *                PUSH_REQUEST; CC_EXIT_NOTIFY announces that we
-	 *                understand control-channel EXIT.  When pulling, add
-	 *                AUTH_PENDING_KW (16) -> 182 so a --mode server may
-	 *                send "AUTH_PENDING,timeout N" for off-band MFA.
+	 *                understand control-channel EXIT.  When pulling, DROP
+	 *                NCP_P2P and add AUTH_PENDING_KW (16) -> 150: a
+	 *                --mode server that sees NCP_P2P treats the peer as a
+	 *                point-to-point node ("will not negotiate ciphers with
+	 *                this server"), which mis-keys the data channel even
+	 *                though the control channel and PUSH succeed (observed
+	 *                against OpenVPN Access Server); without it we present
+	 *                as a normal pull client, and AUTH_PENDING_KW lets the
+	 *                server send "AUTH_PENDING,timeout N" for off-band MFA.
 	 *   IV_ID        the peer-id the remote must stamp on data packets
 	 *                sent to us (our locally-chosen DCO peer id);
 	 *                uvpn extension, ignored by stock OpenVPN
@@ -391,7 +397,7 @@ static int km2_write(struct session *sess)
 	char peerinfo[320];
 	int pi = snprintf(peerinfo, sizeof(peerinfo),
 			  "IV_VER=2.7.0-micro\nIV_PLAT=linux\nIV_PROTO=%d\nIV_CIPHERS=AES-256-GCM:CHACHA20-POLY1305\nIV_ID=%u\n",
-			  pulling ? 182 : 166, sess->cfg.dco_peer_id);
+			  pulling ? 150 : 166, sess->cfg.dco_peer_id);
 	if (pi < 0 || (size_t)pi >= sizeof(peerinfo))
 		return -1;
 	if (pulling) {
@@ -645,6 +651,78 @@ static void peer_route(struct session *sess, bool add, const char *ip,
 }
 
 /* ------------------------------------------------------------------ */
+/* Managed-tun source-NAT (multi-server on an embedder-owned device)    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * An embedder's tun (Android's VpnService) carries a single address and
+ * cannot express a per-route source (unlike the daemon's `ip route ... src`),
+ * so the OS sources every off-subnet packet from that one address.  For a
+ * multi-server pull session that means the second server would drop our
+ * traffic (wrong inner source).  Record the first assigned address per family
+ * as the canonical (tun) address; map every later session's own assigned
+ * address onto it in the data plane (dco_peer_set_snat), so the wire still
+ * carries each server's address.  Only in managed-tun mode — the daemon uses
+ * per-route src hints and dco_peer_set_snat is a no-op on the kernel backend.
+ */
+static bool g_canon4_set, g_canon6_set;
+static struct in_addr g_canon4;
+static struct in6_addr g_canon6;
+
+static void session_apply_snat(struct session *sess)
+{
+	if (!platform_is_managed_tun())
+		return;
+
+	if (sess->addr4_pushed) {
+		struct in_addr a;
+
+		if (inet_pton(AF_INET, sess->pushed_addr4, &a) == 1) {
+			if (!g_canon4_set) {
+				g_canon4 = a;
+				g_canon4_set = true;
+			} else if (memcmp(&a, &g_canon4, 4) != 0) {
+				dco_peer_set_snat(sess->cfg.dco,
+						  sess->cfg.dco_peer_id, AF_INET,
+						  &g_canon4, &a);
+			}
+		}
+	}
+	if (sess->addr6_pushed) {
+		struct in6_addr a;
+
+		if (inet_pton(AF_INET6, sess->pushed_addr6, &a) == 1) {
+			if (!g_canon6_set) {
+				g_canon6 = a;
+				g_canon6_set = true;
+			} else if (memcmp(&a, &g_canon6, 16) != 0) {
+				dco_peer_set_snat(sess->cfg.dco,
+						  sess->cfg.dco_peer_id, AF_INET6,
+						  &g_canon6, &a);
+			}
+		}
+	}
+}
+
+/* Drop the canonical address when the session that owns it goes away, so a
+ * fresh session (e.g. after a full disconnect) is not mapped onto a stale one.
+ */
+static void session_clear_snat(struct session *sess)
+{
+	struct in_addr a4;
+	struct in6_addr a6;
+
+	if (g_canon4_set && sess->addr4_pushed &&
+	    inet_pton(AF_INET, sess->pushed_addr4, &a4) == 1 &&
+	    memcmp(&a4, &g_canon4, 4) == 0)
+		g_canon4_set = false;
+	if (g_canon6_set && sess->addr6_pushed &&
+	    inet_pton(AF_INET6, sess->pushed_addr6, &a6) == 1 &&
+	    memcmp(&a6, &g_canon6, 16) == 0)
+		g_canon6_set = false;
+}
+
+/* ------------------------------------------------------------------ */
 /* Key installation into DCO                                            */
 /* ------------------------------------------------------------------ */
 
@@ -743,6 +821,11 @@ static int install_keys(struct session *sess)
 			return -1;
 		}
 		sess->dco_peer_registered = true;
+
+		/* Managed-tun multi-server: map this session's assigned address
+		 * onto the device's single canonical one in the data plane.
+		 */
+		session_apply_snat(sess);
 	}
 
 	/* Install the keys.  The initial negotiation fills the primary slot
@@ -1258,6 +1341,11 @@ void session_teardown(struct session *sess, bool from_kernel)
 			r->installed = false;
 		}
 	}
+
+	/* Release the managed-tun canonical address if this session held it,
+	 * before the pushed addresses below are forgotten.
+	 */
+	session_clear_snat(sess);
 
 	/* Remove the address(es) installed from a PUSH_REPLY: a reconnect
 	 * may be assigned different ones
