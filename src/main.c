@@ -23,6 +23,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <poll.h>
@@ -53,7 +54,8 @@
 #endif
 
 #define MAX_SESSIONS 32
-#define HANDSHAKE_TIMEOUT 30 /* seconds before a stalled session dies */
+/* seconds before a stalled session dies (one source of truth in session.h) */
+#define HANDSHAKE_TIMEOUT UVPN_HANDSHAKE_WINDOW
 #define BACKOFF_INITIAL 1 /* reconnect backoff, seconds            */
 #define BACKOFF_MAX 60
 
@@ -63,6 +65,12 @@
 
 static volatile sig_atomic_t g_stop;
 static volatile sig_atomic_t g_reload;
+
+/* Self-pipe for delivering an off-band crtext challenge response into the
+ * poll loop from another thread (the embedding uvpn_submit_cr_response API).
+ * The write side is a single atomic write of the NUL-terminated text.
+ */
+static int g_crresp_pipe[2] = { -1, -1 };
 
 /* auth-user-pass credentials, loaded once at startup (auth_creds_load) */
 static char g_auth_user[128];
@@ -844,6 +852,22 @@ static int slot_by_peer_id(const struct app_ctx *ctx, uint32_t peer_id)
 	return -1;
 }
 
+/* Route an off-band crtext response to the session awaiting one.  At most
+ * one session is in a pending crtext challenge at a time (the user is acting
+ * on it), so target the first such slot.
+ */
+static void deliver_cr_response(struct app_ctx *ctx, const char *text)
+{
+	for (int i = 0; i < MAX_SESSIONS; i++) {
+		struct session *s = ctx->slots[i];
+
+		if (s && s->cr_pending) {
+			session_send_cr_response(s, text);
+			return;
+		}
+	}
+}
+
 /* Fired synchronously from each dco_get_peer_stats() during a stats poll;
  * sums the tunnel-payload counters across the active peers.
  */
@@ -1409,15 +1433,20 @@ int uvpn_main(int argc, char **argv)
 		}
 	}
 
+	/* Self-pipe for off-band crtext responses from uvpn_submit_cr_response */
+	if (pipe2(g_crresp_pipe, O_NONBLOCK | O_CLOEXEC) < 0)
+		g_crresp_pipe[0] = g_crresp_pipe[1] = -1; /* feature unavailable */
+
 	/* Event loop: the listener + DCO fd, then per pulled remote its
-	 * dedicated UDP socket, then per TCP session its stream socket.
+	 * dedicated UDP socket, then per TCP session its stream socket, and
+	 * last the crtext self-pipe + (while a challenge is pending) stdin.
 	 * Rebuilt every iteration (cheap) so reload/connect/teardown changes
 	 * appear without disturbing the others.  pfd_remote[] maps a poll slot
 	 * to a pull-remote index, pfd_conn[] to a session slot (TCP conn).
 	 */
-	struct pollfd fds[2 + MAX_REMOTES + MAX_SESSIONS];
-	int pfd_remote[2 + MAX_REMOTES + MAX_SESSIONS];
-	int pfd_conn[2 + MAX_REMOTES + MAX_SESSIONS];
+	struct pollfd fds[2 + MAX_REMOTES + MAX_SESSIONS + 2];
+	int pfd_remote[2 + MAX_REMOTES + MAX_SESSIONS + 2];
+	int pfd_conn[2 + MAX_REMOTES + MAX_SESSIONS + 2];
 
 	time_t last_stats_at = 0; /* cumulative-counter poll cadence */
 
@@ -1461,6 +1490,29 @@ int uvpn_main(int argc, char **argv)
 			pfd_remote[nfds] = -1;
 			pfd_conn[nfds] = i;
 			nfds++;
+		}
+
+		/* crtext response sources: the embedding self-pipe (always) and,
+		 * while a session awaits a challenge answer, stdin (CLI use).
+		 */
+		int crresp_idx = -1, stdin_idx = -1;
+
+		if (g_crresp_pipe[0] >= 0) {
+			fds[nfds].fd = g_crresp_pipe[0];
+			fds[nfds].events = POLLIN;
+			pfd_remote[nfds] = pfd_conn[nfds] = -1;
+			crresp_idx = nfds++;
+		}
+		bool cr_waiting = false;
+
+		for (int i = 0; i < MAX_SESSIONS; i++)
+			if (ctx.slots[i] && ctx.slots[i]->cr_pending)
+				cr_waiting = true;
+		if (cr_waiting) {
+			fds[nfds].fd = STDIN_FILENO;
+			fds[nfds].events = POLLIN;
+			pfd_remote[nfds] = pfd_conn[nfds] = -1;
+			stdin_idx = nfds++;
 		}
 
 		int n = poll(fds, (nfds_t)nfds, 1000 /* 1-second tick */);
@@ -1573,6 +1625,31 @@ int uvpn_main(int argc, char **argv)
 			}
 		}
 
+		/* crtext challenge response: from the embedding self-pipe, or
+		 * from stdin for CLI use.  The text is delivered to the session
+		 * awaiting a response, which sends it as CR_RESPONSE.
+		 */
+		if (crresp_idx >= 0 && (fds[crresp_idx].revents & POLLIN)) {
+			char text[512];
+			ssize_t r = read(g_crresp_pipe[0], text, sizeof(text) - 1);
+
+			if (r > 0) {
+				text[r] = '\0';
+				deliver_cr_response(&ctx, text);
+			}
+		}
+		if (stdin_idx >= 0 && (fds[stdin_idx].revents & POLLIN)) {
+			char line[512];
+			ssize_t r = read(STDIN_FILENO, line, sizeof(line) - 1);
+
+			if (r > 0) {
+				line[r] = '\0';
+				line[strcspn(line, "\r\n")] = '\0';
+				if (line[0])
+					deliver_cr_response(&ctx, line);
+			}
+		}
+
 		/* Per-second housekeeping */
 		time_t now = time(NULL);
 
@@ -1603,12 +1680,15 @@ int uvpn_main(int argc, char **argv)
 			if (s->state == SESS_ERROR ||
 			    session_handshake_stalled(s, now,
 						      HANDSHAKE_TIMEOUT)) {
+				const char *why =
+					s->state == SESS_ERROR ? "failed" :
+					s->pending_auth_until ?
+						"off-band auth timed out" :
+						"timed out during handshake";
+
 				plogmsg(s->peer_name,
 					"session for peer %u %s\n",
-					s->cfg.dco_peer_id,
-					s->state == SESS_ERROR ?
-						"failed" :
-						"timed out during handshake");
+					s->cfg.dco_peer_id, why);
 				session_destroy(&ctx, i, false);
 				schedule_reconnect(&ctx, i);
 			}
@@ -1667,6 +1747,11 @@ int uvpn_main(int argc, char **argv)
 		if (ctx.slots[i])
 			session_destroy(&ctx, i, false);
 
+	if (g_crresp_pipe[0] >= 0)
+		close(g_crresp_pipe[0]);
+	if (g_crresp_pipe[1] >= 0)
+		close(g_crresp_pipe[1]);
+
 err_pull:
 	for (int i = 0; i < MAX_REMOTES; i++) {
 		if (ctx.remotes[i].udp_fd >= 0)
@@ -1700,6 +1785,22 @@ void uvpn_request_stop(void)
 void uvpn_request_reload(void)
 {
 	g_reload = 1;
+}
+
+/* Embedding API (JNI bridge): hand a crtext challenge response (the plaintext
+ * the user typed, e.g. a TOTP code) to the running daemon, which sends it as
+ * CR_RESPONSE on the pending session's control channel.  Callable from any
+ * thread: a single atomic write to the self-pipe the poll loop drains.
+ */
+void uvpn_submit_cr_response(const char *text)
+{
+	if (g_crresp_pipe[1] < 0 || !text)
+		return;
+	size_t len = strlen(text) + 1; /* include the NUL as the record sep */
+
+	if (len > 512)
+		return;
+	(void)!write(g_crresp_pipe[1], text, len);
 }
 
 #ifndef UVPN_NO_MAIN
