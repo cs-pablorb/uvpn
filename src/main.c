@@ -156,6 +156,27 @@ static int resolve_remote(const char *host, int port, int family, int socktype,
 /* UDP socket setup: always bind the listen port                        */
 /* ------------------------------------------------------------------ */
 
+/* Size the transport socket's send/receive buffers.  The userspace data plane
+ * (udco) carries data packets over this socket; the ~200 KB default rmem/wmem
+ * overflows on a fast link and the kernel drops datagrams (seen as TCP
+ * retransmits / UDP loss).  SO_*BUFFORCE bypasses the net.core.*mem_max cap
+ * when we hold CAP_NET_ADMIN (uvpn's netns), falling back to the capped
+ * SO_*BUF.  Only the udco data plane rides this socket (the kernel backend
+ * keeps data off it), so this is a udco throughput/loss knob and harmless
+ * otherwise.  Tunable via UVPN_UDP_BUF (bytes; 0 disables). */
+static void set_udp_buffers(int fd)
+{
+	const char *env = getenv("UVPN_UDP_BUF");
+	int sz = env ? atoi(env) : (4 * 1024 * 1024);
+
+	if (sz <= 0)
+		return;
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &sz, sizeof(sz)) < 0)
+		setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+	if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &sz, sizeof(sz)) < 0)
+		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+}
+
 static int create_udp_socket(int port, int *family)
 {
 	/* Dual-stack IPv6 socket with v4 fallback */
@@ -175,6 +196,7 @@ static int create_udp_socket(int port, int *family)
 		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 		if (bind(fd, (struct sockaddr *)&any6, sizeof(any6)) == 0) {
 			*family = AF_INET6;
+			set_udp_buffers(fd);
 			platform->socket_created(fd);
 			return fd;
 		}
@@ -198,6 +220,7 @@ static int create_udp_socket(int port, int *family)
 		close(fd);
 		return -1;
 	}
+	set_udp_buffers(fd);
 	platform->socket_created(fd);
 	*family = AF_INET;
 	return fd;
@@ -1093,6 +1116,85 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 }
 
 /* ------------------------------------------------------------------ */
+/* Batched UDP receive                                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * With the userspace data plane (udco), data packets surface on this socket
+ * and are processed inline here.  Reading one datagram per poll() wakeup caps
+ * throughput at one packet per event-loop turn and overflows the socket under
+ * load; drain the socket in recvmmsg() batches instead so one wakeup handles
+ * many packets.  A no-op-ish path for the kernel backend, where data never
+ * surfaces (only the occasional control datagram arrives).
+ */
+#define RX_BATCH 64
+
+static struct {
+	struct mmsghdr msgs[RX_BATCH];
+	struct iovec iov[RX_BATCH];
+	struct sockaddr_storage addr[RX_BATCH];
+	/* larger than MAX_PKT_SIZE so an oversized datagram arrives intact and
+	 * fails authentication instead of being silently truncated
+	 */
+	uint8_t buf[RX_BATCH][MAX_PKT_SIZE + 512];
+} g_rxb;
+
+static void rxb_init(void)
+{
+	for (int i = 0; i < RX_BATCH; i++) {
+		g_rxb.iov[i].iov_base = g_rxb.buf[i];
+		g_rxb.iov[i].iov_len = sizeof(g_rxb.buf[i]);
+		g_rxb.msgs[i].msg_hdr.msg_iov = &g_rxb.iov[i];
+		g_rxb.msgs[i].msg_hdr.msg_iovlen = 1;
+		g_rxb.msgs[i].msg_hdr.msg_name = &g_rxb.addr[i];
+	}
+}
+
+/* Drain @fd in batches, dispatching each datagram.  @rs != NULL is a pull-mode
+ * per-remote socket (one session, no demux); NULL is the shared socket. */
+static void drain_udp(struct app_ctx *ctx, int fd, struct remote_slot *rs)
+{
+	for (;;) {
+		for (int i = 0; i < RX_BATCH; i++)
+			g_rxb.msgs[i].msg_hdr.msg_namelen = sizeof(g_rxb.addr[i]);
+
+		int n = recvmmsg(fd, g_rxb.msgs, RX_BATCH, MSG_DONTWAIT, NULL);
+
+		if (n <= 0)
+			break;
+		for (int i = 0; i < n; i++) {
+			size_t len = g_rxb.msgs[i].msg_len;
+
+			if (len == 0)
+				continue;
+			uint8_t *pkt = g_rxb.buf[i];
+			struct sockaddr *src = (struct sockaddr *)&g_rxb.addr[i];
+			socklen_t srclen = g_rxb.msgs[i].msg_hdr.msg_namelen;
+			uint8_t op = pkt[0] >> P_OPCODE_SHIFT;
+
+			/* Data belongs to the DCO backend: with the kernel module
+			 * it never surfaces here; with udco dco_rx() consumes it.
+			 */
+			if (op == P_DATA_V2 || op == P_DATA_V1) {
+				dco_rx(ctx->dco, fd, pkt, len, src, srclen);
+			} else if (rs) {
+				if (rs->slot >= 0)
+					session_recv_packet(ctx->slots[rs->slot],
+							    pkt, len, src, srclen);
+			} else {
+				int slot = demux(ctx, pkt, len, src, srclen);
+
+				if (slot >= 0)
+					session_recv_packet(ctx->slots[slot], pkt,
+							    len, src, srclen);
+			}
+		}
+		if (n < RX_BATCH)
+			break; /* socket drained */
+	}
+}
+
+/* ------------------------------------------------------------------ */
 /* TCP transport: dispatch, accept, reaping                             */
 /* ------------------------------------------------------------------ */
 
@@ -1462,6 +1564,7 @@ int uvpn_main(int argc, char **argv)
 
 	time_t last_stats_at = 0; /* cumulative-counter poll cadence */
 
+	rxb_init();
 	while (!g_stop) {
 		if (g_reload) {
 			g_reload = 0;
@@ -1540,42 +1643,10 @@ int uvpn_main(int argc, char **argv)
 		 * the shared control-plane socket and demuxes.
 		 */
 		if (fds[0].revents & POLLIN) {
-			if (ctx.proto == UVPN_PROTO_TCP) {
+			if (ctx.proto == UVPN_PROTO_TCP)
 				accept_tcp(&ctx);
-			} else {
-				/* Larger than MAX_PKT_SIZE so an oversized
-				 * datagram arrives intact (and fails the auth
-				 * check) instead of being silently truncated.
-				 */
-				uint8_t pkt[MAX_PKT_SIZE + 512];
-				struct sockaddr_storage src;
-				socklen_t srclen = sizeof(src);
-				ssize_t len = recvfrom(ctx.udp_fd, pkt,
-						       sizeof(pkt), 0,
-						       (struct sockaddr *)&src,
-						       &srclen);
-				/* Data packets belong to the DCO backend: with
-				 * the kernel module they never surface here;
-				 * with udco dco_rx() consumes them.
-				 */
-				if (len > 0 &&
-				    (pkt[0] >> P_OPCODE_SHIFT == P_DATA_V2 ||
-				     pkt[0] >> P_OPCODE_SHIFT == P_DATA_V1)) {
-					dco_rx(ctx.dco, ctx.udp_fd, pkt,
-					       (size_t)len,
-					       (struct sockaddr *)&src, srclen);
-				} else if (len > 0) {
-					int slot = demux(&ctx, pkt, (size_t)len,
-							 (struct sockaddr *)&src,
-							 srclen);
-					if (slot >= 0)
-						session_recv_packet(
-							ctx.slots[slot], pkt,
-							(size_t)len,
-							(struct sockaddr *)&src,
-							srclen);
-				}
-			}
+			else
+				drain_udp(&ctx, ctx.udp_fd, NULL);
 		}
 
 		/* DCO kernel events (may destroy slots via on_peer_del) */
@@ -1591,25 +1662,7 @@ int uvpn_main(int argc, char **argv)
 
 				if (!(fds[k].revents & POLLIN))
 					continue;
-				uint8_t pkt[MAX_PKT_SIZE + 512];
-				struct sockaddr_storage src;
-				socklen_t srclen = sizeof(src);
-				ssize_t len = recvfrom(rs->udp_fd, pkt,
-						       sizeof(pkt), 0,
-						       (struct sockaddr *)&src,
-						       &srclen);
-				if (len > 0 &&
-				    (pkt[0] >> P_OPCODE_SHIFT == P_DATA_V2 ||
-				     pkt[0] >> P_OPCODE_SHIFT == P_DATA_V1))
-					dco_rx(ctx.dco, rs->udp_fd, pkt,
-					       (size_t)len,
-					       (struct sockaddr *)&src, srclen);
-				else if (len > 0 && rs->slot >= 0)
-					session_recv_packet(
-						ctx.slots[rs->slot], pkt,
-						(size_t)len,
-						(struct sockaddr *)&src,
-						srclen);
+				drain_udp(&ctx, rs->udp_fd, rs);
 			} else if (pfd_conn[k] >= 0) {
 				/* TCP connection: connect completion, queued-TX
 				 * flush, and framed RX.  A peer dco event above
