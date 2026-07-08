@@ -661,12 +661,12 @@ static void peer_route(struct session *sess, bool add, const char *ip,
  * pull session that means a server would drop our traffic (wrong inner
  * source).  So the tun uses a FIXED placeholder source address and EVERY
  * server's traffic is source-NAT'd from it to that server's own pushed address
- * (dco_peer_set_snat): TX rewrites the source placeholder -> pushed, RX the
+ * (ldco_peer_set_snat): TX rewrites the source placeholder -> pushed, RX the
  * destination back.  A constant placeholder (never on the wire — SNAT rewrites
  * it away) makes all servers symmetric, so removing any one live leaves the
  * others intact.  MUST match the app's placeholder (UvpnVpnService
  * PLACEHOLDER_V4/V6); 192.0.0.8 is the RFC 7600 dummy address.  Only in
- * managed-tun mode — the daemon uses per-route src hints and dco_peer_set_snat
+ * managed-tun mode — the daemon uses per-route src hints and ldco_peer_set_snat
  * is a no-op on the kernel backend.
  */
 #define UVPN_MT_PLACEHOLDER4 "192.0.0.8"
@@ -682,7 +682,7 @@ static void session_apply_snat(struct session *sess)
 
 		if (inet_pton(AF_INET, UVPN_MT_PLACEHOLDER4, &ph) == 1 &&
 		    inet_pton(AF_INET, sess->pushed_addr4, &a) == 1)
-			dco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
+			ldco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
 					  AF_INET, &ph, &a);
 	}
 	if (sess->addr6_pushed) {
@@ -690,7 +690,7 @@ static void session_apply_snat(struct session *sess)
 
 		if (inet_pton(AF_INET6, UVPN_MT_PLACEHOLDER6, &ph) == 1 &&
 		    inet_pton(AF_INET6, sess->pushed_addr6, &a) == 1)
-			dco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
+			ldco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
 					  AF_INET6, &ph, &a);
 	}
 }
@@ -808,7 +808,7 @@ static int install_keys(struct session *sess)
 				"peer %u announced no VPN IP — no data-plane reachability (MP mode routes by inner IP)\n",
 				sess->cfg.dco_peer_id);
 
-		int ret = dco_new_peer(
+		int ret = ldco_new_peer(
 			sess->cfg.dco, sess->cfg.dco_peer_id,
 			sess->peer_tx_id_set ? sess->peer_tx_id :
 					       sess->cfg.dco_peer_id,
@@ -825,7 +825,7 @@ static int install_keys(struct session *sess)
 			sess->peer_vpn4_set ? &sess->peer_vpn4 : NULL,
 			sess->peer_vpn6_set ? &sess->peer_vpn6 : NULL);
 		if (ret < 0) {
-			plogmsg(sess->peer_name, "dco_new_peer failed: %s\n",
+			plogmsg(sess->peer_name, "ldco_new_peer failed: %s\n",
 				strerror(-ret));
 			return -1;
 		}
@@ -844,21 +844,21 @@ static int install_keys(struct session *sess)
 	 * overwrites it (data packets carry the key_id, so the kernel picks
 	 * the right key on RX).
 	 */
-	dco_key_slot_t slot = sess->rekeying ? DCO_KEY_SLOT_SECONDARY :
-					       DCO_KEY_SLOT_PRIMARY;
-	int ret = dco_new_key(sess->cfg.dco, sess->cfg.dco_peer_id,
-			      sess->key_id, slot, DCO_CIPHER_AES_GCM, enc_key,
+	ldco_key_slot_t slot = sess->rekeying ? LDCO_KEY_SLOT_SECONDARY :
+					       LDCO_KEY_SLOT_PRIMARY;
+	int ret = ldco_new_key(sess->cfg.dco, sess->cfg.dco_peer_id,
+			      sess->key_id, slot, LDCO_CIPHER_AES_GCM, enc_key,
 			      CIPHER_KEY_LEN, enc_nonce, dec_key,
 			      CIPHER_KEY_LEN, dec_nonce);
 	if (ret < 0) {
-		plogmsg(sess->peer_name, "dco_new_key failed: %s\n",
+		plogmsg(sess->peer_name, "ldco_new_key failed: %s\n",
 			strerror(-ret));
 		return -1;
 	}
 	if (sess->rekeying) {
-		ret = dco_swap_keys(sess->cfg.dco, sess->cfg.dco_peer_id);
+		ret = ldco_swap_keys(sess->cfg.dco, sess->cfg.dco_peer_id);
 		if (ret < 0) {
-			plogmsg(sess->peer_name, "dco_swap_keys failed: %s\n",
+			plogmsg(sess->peer_name, "ldco_swap_keys failed: %s\n",
 				strerror(-ret));
 			return -1;
 		}
@@ -903,10 +903,10 @@ static int install_keys(struct session *sess)
 		struct in6_addr d6;
 
 		if (v6 && inet_pton(AF_INET6, r->dst, &d6) == 1)
-			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
+			ldco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
 				      NULL, &d6, r->prefix);
 		else if (!v6 && inet_pton(AF_INET, r->dst, &d4) == 1)
-			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id, &d4,
+			ldco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id, &d4,
 				      NULL, r->prefix);
 	}
 	/* redirect-gateway: a default route per requested family (IPv4 by
@@ -921,13 +921,13 @@ static int install_keys(struct session *sess)
 		if (rg4) {
 			struct in_addr any4 = { 0 };
 
-			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
+			ldco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
 				      &any4, NULL, 0);
 		}
 		if (rg6) {
 			struct in6_addr any6 = { 0 };
 
-			dco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
+			ldco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
 				      NULL, &any6, 0);
 		}
 	}
@@ -955,7 +955,7 @@ static int session_activate(struct session *sess)
 		return -1;
 
 	/* Configure DCO keepalive */
-	dco_set_peer(sess->cfg.dco, sess->cfg.dco_peer_id,
+	ldco_set_peer(sess->cfg.dco, sess->cfg.dco_peer_id,
 		     sess->cfg.keepalive_interval, sess->cfg.keepalive_timeout,
 		     0);
 
@@ -1377,11 +1377,11 @@ void session_teardown(struct session *sess, bool from_kernel)
 
 	if (sess->dco_peer_registered) {
 		if (!from_kernel) {
-			int ret = dco_del_peer(sess->cfg.dco,
+			int ret = ldco_del_peer(sess->cfg.dco,
 					       sess->cfg.dco_peer_id);
 			if (ret < 0 && ret != -ENOENT)
 				plogmsg(sess->peer_name,
-					"dco_del_peer(%u) failed: %s\n",
+					"ldco_del_peer(%u) failed: %s\n",
 					sess->cfg.dco_peer_id, strerror(-ret));
 		}
 		sess->dco_peer_registered = false;

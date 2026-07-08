@@ -291,7 +291,7 @@ struct app_ctx {
 	int udp_fd; /* shared UDP socket (UDP listener mode); -1 in TCP mode */
 	int tcp_listen_fd; /* TCP listener (TCP mode); -1 in UDP mode */
 	int udp_family; /* AF_INET or AF_INET6 (dual-stack); also resolve family */
-	dco_context_t *dco;
+	ldco_context_t *dco;
 	struct tls_wrap_key initiator_key, responder_key;
 
 	/* Per-poll traffic accumulator: zeroed before each stats poll, then
@@ -586,7 +586,7 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 /*
  * Destroy the session in @slot.  @from_kernel: the kernel already
  * removed the DCO peer (peer_del notification).
- * The slot is cleared BEFORE dco_del_peer runs so that the kernel's
+ * The slot is cleared BEFORE ldco_del_peer runs so that the kernel's
  * REASON_USERSPACE echo finds no matching slot.
  */
 static void session_destroy(struct app_ctx *ctx, int slot, bool from_kernel)
@@ -903,10 +903,10 @@ static void deliver_cr_response(struct app_ctx *ctx, const char *text)
 	}
 }
 
-/* Fired synchronously from each dco_get_peer_stats() during a stats poll;
+/* Fired synchronously from each ldco_get_peer_stats() during a stats poll;
  * sums the tunnel-payload counters across the active peers.
  */
-static void on_peer_stats(uint32_t peer_id, const struct dco_peer_stats *st,
+static void on_peer_stats(uint32_t peer_id, const struct ldco_peer_stats *st,
 			  void *user_data)
 {
 	struct app_ctx *ctx = user_data;
@@ -919,14 +919,14 @@ static void on_peer_stats(uint32_t peer_id, const struct dco_peer_stats *st,
 }
 
 /* "udco" when the data plane runs in userspace, "kernel" otherwise.  Reliable
- * once the backend is selected: dco_get_version() reports "userspace" for udco.
+ * once the backend is selected: ldco_get_version() reports "userspace" for udco.
  */
 static const char *dco_backend_label(void)
 {
-	return strcmp(dco_get_version(), "userspace") == 0 ? "udco" : "kernel";
+	return strcmp(ldco_get_version(), "userspace") == 0 ? "udco" : "kernel";
 }
 
-static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
+static void on_peer_del(uint32_t peer_id, ldco_del_peer_reason_t reason,
 			void *user_data)
 {
 	struct app_ctx *ctx = user_data;
@@ -934,7 +934,7 @@ static void on_peer_del(uint32_t peer_id, dco_del_peer_reason_t reason,
 	int slot = slot_by_peer_id(ctx, peer_id);
 
 	if (slot < 0)
-		return; /* already torn down (e.g. our own dco_del_peer echo) */
+		return; /* already torn down (e.g. our own ldco_del_peer echo) */
 
 	plogmsg(ctx->slots[slot]->peer_name,
 		"%s deleted peer %u (reason %d)\n", dco_backend_label(),
@@ -1173,10 +1173,10 @@ static void drain_udp(struct app_ctx *ctx, int fd, struct remote_slot *rs)
 			uint8_t op = pkt[0] >> P_OPCODE_SHIFT;
 
 			/* Data belongs to the DCO backend: with the kernel module
-			 * it never surfaces here; with udco dco_rx() consumes it.
+			 * it never surfaces here; with udco ldco_rx() consumes it.
 			 */
 			if (op == P_DATA_V2 || op == P_DATA_V1) {
-				dco_rx(ctx->dco, fd, pkt, len, src, srclen);
+				ldco_rx(ctx->dco, fd, pkt, len, src, srclen);
 			} else if (rs) {
 				if (rs->slot >= 0)
 					session_recv_packet(ctx->slots[rs->slot],
@@ -1210,7 +1210,7 @@ static void on_conn_pkt(void *arg, struct conn *c, uint8_t *pkt, size_t len)
 	uint8_t op = pkt[0] >> P_OPCODE_SHIFT;
 
 	if (op == P_DATA_V2 || op == P_DATA_V1) {
-		dco_rx(ctx->dco, c->fd, pkt, len,
+		ldco_rx(ctx->dco, c->fd, pkt, len,
 		       (struct sockaddr *)&c->peer, c->peerlen);
 	} else if (c->owner_slot >= 0 && ctx->slots[c->owner_slot]) {
 		session_recv_packet(ctx->slots[c->owner_slot], pkt, len,
@@ -1375,7 +1375,7 @@ int uvpn_main(int argc, char **argv)
 		 */
 		platform_use_managed_tun();
 		setenv("LIBDCO_BACKEND", "userspace", 1);
-		dco_userspace_set_tun_fd(a.tun_fd);
+		ldco_userspace_set_tun_fd(a.tun_fd);
 		logmsg("uvpn: managed-tun mode, fd %d\n", a.tun_fd);
 	}
 
@@ -1445,7 +1445,7 @@ int uvpn_main(int argc, char **argv)
 	 * fires for udco TCP peers (the kernel backend and UDP peers never call
 	 * it), so a single registration serves every transport/backend mix.
 	 */
-	struct dco_callbacks dco_cbs = {
+	struct ldco_callbacks dco_cbs = {
 		.peer_del = on_peer_del,
 		.peer_float = on_peer_float,
 		.key_swap_needed = on_key_swap_needed,
@@ -1455,7 +1455,7 @@ int uvpn_main(int argc, char **argv)
 
 	/* Create the ovpn interface in multi-peer mode */
 	if (a.dev) {
-		ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx);
+		ctx.dco = ldco_new(a.dev, LDCO_MODE_MP, &dco_cbs, &ctx);
 		if (!ctx.dco && errno == EEXIST) {
 			/* A previous instance crashed without cleaning up: its
 			 * ovpn interface (with stale peers and keys) is still
@@ -1471,7 +1471,7 @@ int uvpn_main(int argc, char **argv)
 				 "ip -d link show dev %s | grep -qw ovpn && ip link del dev %s",
 				 a.dev, a.dev);
 			if (system(cmd) == 0)
-				ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs,
+				ctx.dco = ldco_new(a.dev, LDCO_MODE_MP, &dco_cbs,
 						  &ctx);
 		}
 	} else {
@@ -1486,7 +1486,7 @@ int uvpn_main(int argc, char **argv)
 		for (int i = 0; i < 256; i++) {
 			snprintf(devname, sizeof(devname), "uvpn%d", i);
 			a.dev = devname;
-			ctx.dco = dco_new(a.dev, DCO_MODE_MP, &dco_cbs, &ctx);
+			ctx.dco = ldco_new(a.dev, LDCO_MODE_MP, &dco_cbs, &ctx);
 			if (ctx.dco || errno != EEXIST)
 				break;
 		}
@@ -1494,7 +1494,7 @@ int uvpn_main(int argc, char **argv)
 			logmsg("uvpn: using interface %s\n", a.dev);
 	}
 	if (!ctx.dco) {
-		logmsg("uvpn: dco_new(%s) failed: %s\n", a.dev,
+		logmsg("uvpn: ldco_new(%s) failed: %s\n", a.dev,
 			strerror(errno));
 		return 1;
 	}
@@ -1580,7 +1580,7 @@ int uvpn_main(int argc, char **argv)
 		pfd_remote[nfds] = -1;
 		pfd_conn[nfds] = -1;
 		nfds++;
-		fds[nfds].fd = dco_get_fd(ctx.dco);
+		fds[nfds].fd = ldco_get_fd(ctx.dco);
 		fds[nfds].events = POLLIN;
 		pfd_remote[nfds] = -1;
 		pfd_conn[nfds] = -1;
@@ -1651,7 +1651,7 @@ int uvpn_main(int argc, char **argv)
 
 		/* DCO kernel events (may destroy slots via on_peer_del) */
 		if (fds[1].revents & POLLIN)
-			dco_process_events(ctx.dco);
+			ldco_process_events(ctx.dco);
 
 		/* Per-remote (pull UDP) and per-session (TCP) sockets. */
 		for (int k = 2; k < nfds; k++) {
@@ -1773,7 +1773,7 @@ int uvpn_main(int argc, char **argv)
 				struct session *s = ctx.slots[i];
 
 				if (s && session_is_active(s)) {
-					dco_get_peer_stats(ctx.dco,
+					ldco_get_peer_stats(ctx.dco,
 							   s->cfg.dco_peer_id);
 					any = true;
 				}
@@ -1829,7 +1829,7 @@ err_udp:
 	if (ctx.tcp_listen_fd >= 0)
 		close(ctx.tcp_listen_fd);
 err_dco:
-	dco_free(ctx.dco);
+	ldco_free(ctx.dco);
 	return 0;
 }
 

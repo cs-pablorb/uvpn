@@ -24,7 +24,7 @@
 #include "tls_wrap.h"
 
 /* Forward declarations */
-typedef struct dco_context dco_context_t;
+typedef struct ldco_context ldco_context_t;
 struct peer_id; /* config.h: a trusted raw-key peer (name + pubkey) */
 struct conn; /* transport.h: a session's UDP/TCP link */
 
@@ -101,7 +101,7 @@ struct session_cfg {
 	struct tls_wrap_key wrap_key_responder;
 
 	/* DCO handle (must be initialised before session_init()) */
-	dco_context_t *dco;
+	ldco_context_t *dco;
 
 	/* Peer ID this session registers with DCO (locally unique).
 	 * Announced to the peer via IV_ID: it must stamp this id on the
@@ -336,7 +336,7 @@ void session_free(struct session *sess);
  *
  * Idempotent: a second call is a no-op.  Pass @from_kernel = true when
  * the kernel already deleted the peer (peer_del notification) so that
- * dco_del_peer() is not called again.
+ * ldco_del_peer() is not called again.
  */
 void session_teardown(struct session *sess, bool from_kernel);
 
