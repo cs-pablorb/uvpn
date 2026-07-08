@@ -1120,78 +1120,46 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 /* ------------------------------------------------------------------ */
 
 /*
- * With the userspace data plane (udco), data packets surface on this socket
- * and are processed inline here.  Reading one datagram per poll() wakeup caps
- * throughput at one packet per event-loop turn and overflows the socket under
- * load; drain the socket in recvmmsg() batches instead so one wakeup handles
- * many packets.  A no-op-ish path for the kernel backend, where data never
- * surfaces (only the occasional control datagram arrives).
+ * With the userspace data plane (udco), data packets surface on this socket.
+ * ldco_rx_socket() owns the receive fast path: it batch-drains the socket,
+ * decrypts and delivers data packets to the tun itself, and calls us back
+ * only for the (rare) control-channel datagrams, which we demux to their
+ * session.  On the kernel backend data never surfaces, so every datagram is a
+ * control packet.  Keeping this loop inside libdco means every userspace
+ * consumer shares one optimal implementation.
  */
-#define RX_BATCH 64
+struct udp_rx_cb {
+	struct app_ctx *ctx;
+	struct remote_slot *rs; /* pull-mode per-remote socket, NULL = shared */
+};
 
-static struct {
-	struct mmsghdr msgs[RX_BATCH];
-	struct iovec iov[RX_BATCH];
-	struct sockaddr_storage addr[RX_BATCH];
-	/* larger than MAX_PKT_SIZE so an oversized datagram arrives intact and
-	 * fails authentication instead of being silently truncated
-	 */
-	uint8_t buf[RX_BATCH][MAX_PKT_SIZE + 512];
-} g_rxb;
-
-static void rxb_init(void)
+static void on_udp_control(int fd, const uint8_t *pkt, size_t len,
+			   const struct sockaddr *src, socklen_t srclen,
+			   void *user_data)
 {
-	for (int i = 0; i < RX_BATCH; i++) {
-		g_rxb.iov[i].iov_base = g_rxb.buf[i];
-		g_rxb.iov[i].iov_len = sizeof(g_rxb.buf[i]);
-		g_rxb.msgs[i].msg_hdr.msg_iov = &g_rxb.iov[i];
-		g_rxb.msgs[i].msg_hdr.msg_iovlen = 1;
-		g_rxb.msgs[i].msg_hdr.msg_name = &g_rxb.addr[i];
+	struct udp_rx_cb *cb = user_data;
+
+	(void)fd;
+	if (cb->rs) {
+		if (cb->rs->slot >= 0)
+			session_recv_packet(cb->ctx->slots[cb->rs->slot], pkt,
+					    len, src, srclen);
+	} else {
+		int slot = demux(cb->ctx, pkt, len, src, srclen);
+
+		if (slot >= 0)
+			session_recv_packet(cb->ctx->slots[slot], pkt, len, src,
+					    srclen);
 	}
 }
 
-/* Drain @fd in batches, dispatching each datagram.  @rs != NULL is a pull-mode
- * per-remote socket (one session, no demux); NULL is the shared socket. */
+/* Drain @fd, dispatching each datagram.  @rs != NULL is a pull-mode per-remote
+ * socket (one session, no demux); NULL is the shared socket. */
 static void drain_udp(struct app_ctx *ctx, int fd, struct remote_slot *rs)
 {
-	for (;;) {
-		for (int i = 0; i < RX_BATCH; i++)
-			g_rxb.msgs[i].msg_hdr.msg_namelen = sizeof(g_rxb.addr[i]);
+	struct udp_rx_cb cb = { ctx, rs };
 
-		int n = recvmmsg(fd, g_rxb.msgs, RX_BATCH, MSG_DONTWAIT, NULL);
-
-		if (n <= 0)
-			break;
-		for (int i = 0; i < n; i++) {
-			size_t len = g_rxb.msgs[i].msg_len;
-
-			if (len == 0)
-				continue;
-			uint8_t *pkt = g_rxb.buf[i];
-			struct sockaddr *src = (struct sockaddr *)&g_rxb.addr[i];
-			socklen_t srclen = g_rxb.msgs[i].msg_hdr.msg_namelen;
-			uint8_t op = pkt[0] >> P_OPCODE_SHIFT;
-
-			/* Data belongs to the DCO backend: with the kernel module
-			 * it never surfaces here; with udco ldco_rx() consumes it.
-			 */
-			if (op == P_DATA_V2 || op == P_DATA_V1) {
-				ldco_rx(ctx->dco, fd, pkt, len, src, srclen);
-			} else if (rs) {
-				if (rs->slot >= 0)
-					session_recv_packet(ctx->slots[rs->slot],
-							    pkt, len, src, srclen);
-			} else {
-				int slot = demux(ctx, pkt, len, src, srclen);
-
-				if (slot >= 0)
-					session_recv_packet(ctx->slots[slot], pkt,
-							    len, src, srclen);
-			}
-		}
-		if (n < RX_BATCH)
-			break; /* socket drained */
-	}
+	ldco_rx_socket(ctx->dco, fd, on_udp_control, &cb);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1564,7 +1532,6 @@ int uvpn_main(int argc, char **argv)
 
 	time_t last_stats_at = 0; /* cumulative-counter poll cadence */
 
-	rxb_init();
 	while (!g_stop) {
 		if (g_reload) {
 			g_reload = 0;
