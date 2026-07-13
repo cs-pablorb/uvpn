@@ -1191,19 +1191,31 @@ static int apply_push_reply(struct session *sess, char *opts)
 				 "%s", o + 11);
 			sess->auth_token_set = true;
 		} else if (!strncmp(o, "auth-token-user ", 16)) {
-			/* base64-encoded username for token renegotiations */
-			int dlen = EVP_DecodeBlock(
-				(uint8_t *)sess->auth_token_user,
-				(const uint8_t *)(o + 16),
-				(int)strlen(o + 16));
+			/* base64-encoded username for token renegotiations.
+			 * EVP_DecodeBlock writes (b64len/4)*3 bytes; a malicious
+			 * server could otherwise push a long token and overflow
+			 * the fixed buffer, so bound the *output* size BEFORE
+			 * decoding (and decode into scratch of the same size).
+			 */
+			const char *b64 = o + 16;
+			size_t b64len = strlen(b64);
 
-			if (dlen > 0 &&
-			    dlen < (int)sizeof(sess->auth_token_user)) {
-				/* EVP_DecodeBlock keeps padding NULs; the
-				 * string is NUL-terminated either way
-				 */
-				sess->auth_token_user[dlen] = '\0';
-				sess->auth_token_user_set = true;
+			if (b64len > 0 && b64len % 4 == 0 &&
+			    (b64len / 4) * 3 < sizeof(sess->auth_token_user)) {
+				uint8_t tmp[sizeof(sess->auth_token_user)];
+				int dlen = EVP_DecodeBlock(
+					tmp, (const uint8_t *)b64, (int)b64len);
+
+				if (dlen > 0 &&
+				    dlen < (int)sizeof(sess->auth_token_user)) {
+					/* EVP_DecodeBlock keeps padding NULs; the
+					 * string is NUL-terminated either way
+					 */
+					memcpy(sess->auth_token_user, tmp,
+					       (size_t)dlen);
+					sess->auth_token_user[dlen] = '\0';
+					sess->auth_token_user_set = true;
+				}
 			}
 		} else if (!strncmp(o, "route ", 6)) {
 			/* "route NETWORK [NETMASK [GATEWAY]]" — installed as
