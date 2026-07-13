@@ -64,6 +64,13 @@ SRV_VPN=10.97.0.1
 CLI_VPN=10.97.0.2
 TUN_IF=mtun0
 TUN_MTU=1416
+# Single-address placeholder the embedder puts on the tun (MUST match uvpn's
+# UVPN_MT_PLACEHOLDER4 and UvpnVpnService.PLACEHOLDER_V4). uvpn source-NATs it
+# to/from each server's pushed address in the data plane; on the kernel backend
+# the SNAT is a no-op and the pushed address would also work, but the userspace
+# (udco) backend rewrites it — so the tun MUST carry the placeholder, exactly
+# as the Android VpnService does.
+PLACEHOLDER_V4=192.0.0.8
 
 SRV_LOG="/tmp/uvpn-mt-srv-$$.log"
 CLI_LOG="/tmp/uvpn-mt-cli-$$.log"
@@ -186,18 +193,20 @@ if ip netns exec "$CLI_NS" ip addr show dev "$TUN_IF" | grep -q "inet "; then
 fi
 echo "[managed-tun] device untouched by uvpn (embedder owns it)."
 
-# --- act on the reports, exactly like the Kotlin service would ------ #
+# --- act on the reports, exactly like UvpnVpnService would ---------- #
+# The service puts the FIXED placeholder on its single-address tun (not the
+# server's pushed address) and lets uvpn source-NAT it; the addr-add report
+# only tells the embedder an address was assigned (and its family).
 ADDR=$(grep -o "managed-tun: addr-add $TUN_IF [0-9./]*" "$CLI_LOG" | head -1 | awk '{print $4}')
 ROUTE=$(grep -o "managed-tun: route-add $TUN_IF [0-9./]*" "$CLI_LOG" | head -1 | awk '{print $4}')
 [ -n "$ADDR" ] || { echo "[managed-tun] ERROR: no addr-add report"; exit 1; }
 [ -n "$ROUTE" ] || { echo "[managed-tun] ERROR: no route-add report"; exit 1; }
-echo "[managed-tun] reported: addr $ADDR, route $ROUTE — applying (the 'Builder' role)..."
-ip netns exec "$CLI_NS" ip addr add "$ADDR" dev "$TUN_IF"
-ip netns exec "$CLI_NS" ip link set "$TUN_IF" up
-ip netns exec "$CLI_NS" ip route add "$ROUTE" dev "$TUN_IF" src "${ADDR%%/*}"
-
 [ "${ADDR%%/*}" = "$CLI_VPN" ] \
     || { echo "[managed-tun] ERROR: pushed addr $ADDR != expected $CLI_VPN"; exit 1; }
+echo "[managed-tun] reported: addr $ADDR, route $ROUTE — applying placeholder $PLACEHOLDER_V4 (the 'Builder' role)..."
+ip netns exec "$CLI_NS" ip addr add "$PLACEHOLDER_V4/32" dev "$TUN_IF"
+ip netns exec "$CLI_NS" ip link set "$TUN_IF" up
+ip netns exec "$CLI_NS" ip route add "$ROUTE" dev "$TUN_IF" src "$PLACEHOLDER_V4"
 
 # server-pushed route, DNS and the one-shot configured signal
 grep -q "managed-tun: route-add $TUN_IF 172.16.99.0/24" "$CLI_LOG" \
@@ -207,7 +216,7 @@ grep -q "managed-tun: dns-add 10.97.0.1" "$CLI_LOG" \
 [ "$(grep -c "managed-tun: configured" "$CLI_LOG")" = 1 ] \
     || { echo "[managed-tun] ERROR: configured signal missing or repeated"; exit 1; }
 echo "[managed-tun] pushed route + DNS + configured reported."
-ip netns exec "$CLI_NS" ip route add 172.16.99.0/24 dev "$TUN_IF" src "${ADDR%%/*}"
+ip netns exec "$CLI_NS" ip route add 172.16.99.0/24 dev "$TUN_IF" src "$PLACEHOLDER_V4"
 
 # --- data plane ------------------------------------------------------ #
 echo
