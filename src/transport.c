@@ -32,6 +32,24 @@
 #include "platform.h"
 #include "transport.h"
 
+/* Nagle's algorithm coalesces small writes, adding latency and interacting
+ * badly with delayed ACKs on a control/data stream that uvpn already frames
+ * itself.  Whether disabling it helps bulk throughput is workload-dependent,
+ * so it is a benchmarkable knob (UVPN_TCP_NODELAY=1) rather than hard-coded;
+ * unset keeps the kernel default (Nagle on).  Applied to the data-carrying
+ * sockets only (the listener carries none). */
+static void conn_tcp_apply_nodelay(int fd)
+{
+	const char *env = getenv("UVPN_TCP_NODELAY");
+
+	if (!env || !*env || *env == '0')
+		return;
+	int one = 1;
+
+	if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) < 0)
+		logmsg("tcp setsockopt(TCP_NODELAY): %s\n", strerror(errno));
+}
+
 void conn_init_udp(struct conn *c, int fd, const struct sockaddr *peer,
 		   socklen_t peerlen)
 {
@@ -114,6 +132,7 @@ int conn_tcp_connect(struct conn *c, const struct sockaddr *addr,
 
 		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
 	}
+	conn_tcp_apply_nodelay(fd);
 
 	memset(c, 0, sizeof(*c));
 	c->tcp = true;
@@ -152,6 +171,7 @@ int conn_tcp_accept(struct conn *c, int listen_fd)
 		return -1;
 	}
 
+	conn_tcp_apply_nodelay(fd);
 	memset(c, 0, sizeof(*c));
 	c->tcp = true;
 	c->owns_fd = true;
