@@ -23,9 +23,20 @@
 # tests use cannot do it).  The two Mellanox ports must be cabled to each other
 # and otherwise unused; they are restored to the host on exit.
 #
+# A request/response latency probe (rr-probe.py, a netperf TCP_RR stand-in) runs
+# per config too: TCP_RR over the tunnel, TCP_NODELAY set on the probe's own
+# sockets so only the transport's Nagle varies.  On the bare hairpin RTT is so
+# low that Nagle barely bites (ACKs return before the delayed-ACK timer), so set
+# MLNX_NETEM_DELAY (e.g. 10ms) to emulate a WAN and expose the Nagle x
+# delayed-ACK stall — that is the regime where TCP_NODELAY actually helps.  With
+# MLNX_NETEM_DELAY set, only the latency probe runs (the throughput rows are not
+# meaningful under an artificial BDP cap).
+#
 # Usage:   sudo bash test/bench-mlnx-tcp.sh
+#          sudo MLNX_NETEM_DELAY=10ms bash test/bench-mlnx-tcp.sh   # WAN emulation
 # Knobs:   MLNX0/MLNX1 (iface names), MLNX_MTU (1500), BENCH_DUR (10),
-#          BENCH_ITERS (1), UVPN_BIN, LIBDCO_BUILD.
+#          BENCH_ITERS (1), MLNX_NETEM_DELAY (unset), RR_COUNT, RR_PAYLOAD (1),
+#          UVPN_BIN, LIBDCO_BUILD.
 
 set -euo pipefail
 
@@ -36,8 +47,13 @@ A_VPN=172.31.0.1;  B_VPN=172.31.0.2
 VPN_PORT=1194
 DUR="${BENCH_DUR:-10}"; ITERS="${BENCH_ITERS:-1}"
 MLNX_MTU="${MLNX_MTU:-1500}"
+NETEM="${MLNX_NETEM_DELAY:-}"
+RR_PAYLOAD="${RR_PAYLOAD:-1}"; RR_PORT=5303
+# Fewer transactions when each costs a WAN RTT, else the run takes minutes.
+RR_COUNT="${RR_COUNT:-$([ -n "$NETEM" ] && echo 1000 || echo 20000)}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+RR_PROBE="$SCRIPT_DIR/rr-probe.py"
 UVPN="${UVPN_BIN:-$SCRIPT_DIR/../build/uvpn}"
 CERTS_DIR="$SCRIPT_DIR/certs"
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
@@ -50,6 +66,9 @@ for d in "$MLNX0" "$MLNX1"; do
 done
 [ -x "$UVPN" ] || { echo "[mlnx-tcp] ERROR: $UVPN not found (ninja -C build)"; exit 1; }
 command -v iperf3 >/dev/null || { echo "[mlnx-tcp] ERROR: iperf3 not found"; exit 1; }
+command -v python3 >/dev/null || { echo "[mlnx-tcp] ERROR: python3 not found (rr-probe)"; exit 1; }
+[ -f "$RR_PROBE" ] || { echo "[mlnx-tcp] ERROR: $RR_PROBE not found"; exit 1; }
+[ -z "$NETEM" ] || command -v tc >/dev/null || { echo "[mlnx-tcp] ERROR: tc not found (MLNX_NETEM_DELAY set)"; exit 1; }
 [ -c /dev/net/tun ] || { echo "[mlnx-tcp] ERROR: /dev/net/tun missing"; exit 1; }
 [ -f "$CERTS_DIR/nodeA.crt" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 
@@ -102,6 +121,14 @@ setup_link() {
     local spd
     spd=$(ip netns exec "$A_NS" ethtool "$MLNX0" 2>/dev/null | awk -F': ' '/Speed:/{print $2}')
     echo "[mlnx-tcp] link up: $MLNX0 <-> $MLNX1, speed ${spd:-?}, mtu $MLNX_MTU"
+
+    if [ -n "$NETEM" ]; then
+        # Emulate a WAN: add one-way delay on each port's egress, so the
+        # transport RTT ~= 2 x NETEM and the Nagle x delayed-ACK stall can show.
+        ip netns exec "$A_NS" tc qdisc add dev "$MLNX0" root netem delay "$NETEM"
+        ip netns exec "$B_NS" tc qdisc add dev "$MLNX1" root netem delay "$NETEM"
+        echo "[mlnx-tcp] netem: +$NETEM each way (transport RTT ~$NETEM x2)"
+    fi
 }
 
 clean_tun() {
@@ -139,6 +166,20 @@ bench() {
            "$label" "$tcp_rx" "$tcp_retr" "$udp_rx" "$udp_loss" "$rtt"
 }
 
+# latency <label> <target-ip>: TCP request/response probe through the tunnel.
+latency() {
+    local label=$1 dst=$2
+    ip netns exec "$B_NS" python3 "$RR_PROBE" server "$dst" "$RR_PORT" "$RR_PAYLOAD" \
+        >/dev/null 2>&1 &
+    local sp=$!
+    sleep 0.5
+    local out
+    out=$(ip netns exec "$A_NS" python3 "$RR_PROBE" client "$dst" "$RR_PORT" \
+          "$RR_PAYLOAD" "$RR_COUNT" 2>/dev/null || true)
+    kill "$sp" 2>/dev/null || true
+    printf "  %-22s rr(%dB): %s\n" "$label" "$RR_PAYLOAD" "${out:-FAILED}"
+}
+
 # run_backend <label> <env...>: uvpn --proto tcp p2p tunnel over the mlnx link.
 # The listener (B) and the connecting side (A) both use TCP transport; A dials
 # B via --remote.  Extra env (LIBDCO_BACKEND, UVPN_TCP_NODELAY) is passed through
@@ -167,7 +208,10 @@ run_backend() {
         sleep 1
     done
     if [ "$up" = 1 ]; then
-        bench "$label" "$B_VPN"
+        # Under netem the throughput rows are BDP-capped and uninteresting; the
+        # WAN case is about latency, so run only the request/response probe.
+        [ -n "$NETEM" ] || bench "$label" "$B_VPN"
+        latency "$label" "$B_VPN"
     else
         printf "%-24s SKIP (tunnel did not come up)\n" "$label"
     fi
@@ -180,9 +224,15 @@ run_backend() {
 echo "======================================================"
 echo " uvpn TCP-transport benchmark over Mellanox $MLNX0<->$MLNX1"
 echo " Nagle (default) vs UVPN_TCP_NODELAY=1  (${DUR}s per measurement)"
+if [ -n "$NETEM" ]; then
+    echo " mode: latency only (netem +$NETEM/way), rr count=$RR_COUNT payload=${RR_PAYLOAD}B"
+else
+    echo " throughput + rr (count=$RR_COUNT payload=${RR_PAYLOAD}B)"
+fi
 echo "======================================================"
 setup_link
-bench "raw mlnx" "$B_XPORT"
+[ -n "$NETEM" ] || bench "raw mlnx" "$B_XPORT"
+latency "raw mlnx" "$B_XPORT"
 for i in $(seq 1 "$ITERS"); do
     sfx=""; [ "$ITERS" -gt 1 ] && sfx=" #$i"
     run_backend "udco nagle$sfx"        LIBDCO_BACKEND=userspace
