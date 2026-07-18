@@ -1,15 +1,11 @@
 #!/bin/bash
-# bench-mlnx-tcp.sh — uvpn TCP-transport throughput over a REAL NIC path,
-# comparing Nagle (default) vs TCP_NODELAY.
+# bench-mlnx-tcp.sh — uvpn TCP-transport throughput/latency over a REAL NIC path.
 #
 # Like bench-mlnx.sh, this joins two netns with the host's two physically-
 # interconnected Mellanox SFP ports (mlnx0/mlnx1, cabled together) so traffic
 # actually crosses the card.  Unlike bench-mlnx.sh (UDP transport), every uvpn
 # instance here runs with `--proto tcp`, so control AND data ride one TCP byte
-# stream (src/transport.c).  The point is the A/B on Nagle's algorithm:
-#
-#   UVPN_TCP_NODELAY unset  -> Nagle on  (kernel default; coalesces small writes)
-#   UVPN_TCP_NODELAY=1      -> TCP_NODELAY on the data-carrying sockets
+# stream (src/transport.c), which uvpn sets TCP_NODELAY on unconditionally.
 #
 # measured for each data-plane backend:
 #   udco        uvpn userspace data plane (LIBDCO_BACKEND=userspace)
@@ -24,13 +20,10 @@
 # and otherwise unused; they are restored to the host on exit.
 #
 # A request/response latency probe (rr-probe.py, a netperf TCP_RR stand-in) runs
-# per config too: TCP_RR over the tunnel, TCP_NODELAY set on the probe's own
-# sockets so only the transport's Nagle varies.  On the bare hairpin RTT is so
-# low that Nagle barely bites (ACKs return before the delayed-ACK timer), so set
-# MLNX_NETEM_DELAY (e.g. 10ms) to emulate a WAN and expose the Nagle x
-# delayed-ACK stall — that is the regime where TCP_NODELAY actually helps.  With
-# MLNX_NETEM_DELAY set, only the latency probe runs (the throughput rows are not
-# meaningful under an artificial BDP cap).
+# per config too: TCP_RR over the tunnel, TCP_NODELAY on the probe's own sockets
+# so it measures the transport, not the inner socket's Nagle.  Set
+# MLNX_NETEM_DELAY (e.g. 10ms) to emulate a WAN RTT; in that mode only the
+# latency probe runs (the throughput rows are BDP-capped and uninteresting).
 #
 # Usage:   sudo bash test/bench-mlnx-tcp.sh
 #          sudo MLNX_NETEM_DELAY=10ms bash test/bench-mlnx-tcp.sh   # WAN emulation
@@ -182,8 +175,8 @@ latency() {
 
 # run_backend <label> <env...>: uvpn --proto tcp p2p tunnel over the mlnx link.
 # The listener (B) and the connecting side (A) both use TCP transport; A dials
-# B via --remote.  Extra env (LIBDCO_BACKEND, UVPN_TCP_NODELAY) is passed through
-# to both uvpn processes.
+# B via --remote.  Extra env (LIBDCO_BACKEND) is passed through to both uvpn
+# processes.
 run_backend() {
     local label=$1; shift
     clean_tun
@@ -223,7 +216,7 @@ run_backend() {
 
 echo "======================================================"
 echo " uvpn TCP-transport benchmark over Mellanox $MLNX0<->$MLNX1"
-echo " Nagle (default) vs UVPN_TCP_NODELAY=1  (${DUR}s per measurement)"
+echo " --proto tcp, TCP_NODELAY always on  (${DUR}s per measurement)"
 if [ -n "$NETEM" ]; then
     echo " mode: latency only (netem +$NETEM/way), rr count=$RR_COUNT payload=${RR_PAYLOAD}B"
 else
@@ -235,8 +228,6 @@ setup_link
 latency "raw mlnx" "$B_XPORT"
 for i in $(seq 1 "$ITERS"); do
     sfx=""; [ "$ITERS" -gt 1 ] && sfx=" #$i"
-    run_backend "udco nagle$sfx"        LIBDCO_BACKEND=userspace
-    run_backend "udco nodelay$sfx"      LIBDCO_BACKEND=userspace UVPN_TCP_NODELAY=1
-    run_backend "kernel nagle$sfx"      -u LIBDCO_BACKEND
-    run_backend "kernel nodelay$sfx"    -u LIBDCO_BACKEND UVPN_TCP_NODELAY=1
+    run_backend "udco$sfx"      LIBDCO_BACKEND=userspace
+    run_backend "kernel$sfx"    -u LIBDCO_BACKEND
 done
