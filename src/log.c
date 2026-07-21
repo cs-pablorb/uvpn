@@ -32,20 +32,28 @@ static void vlogmsg(const char *peer, const char *fmt, va_list ap)
 	struct tm tm;
 	char buf[24];
 
+	/* Same wall-clock prefix for both paths, so an embedder's log (the JNI
+	 * bridge / app) reads like the daemon's stderr and shows time passing.
+	 */
+	clock_gettime(CLOCK_REALTIME, &ts);
+	localtime_r(&ts.tv_sec, &tm);
+	strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+
 	if (g_sink) {
 		char line[512];
-		int n = 0;
+		int n;
 
-		if (peer)
-			n = snprintf(line, sizeof(line), "%s: ", peer);
-		vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
+		n = snprintf(line, sizeof(line), "%s.%03ld ", buf,
+			     ts.tv_nsec / 1000000);
+		if (peer && n < (int)sizeof(line))
+			n += snprintf(line + n, sizeof(line) - (size_t)n,
+				      "%s: ", peer);
+		if (n < (int)sizeof(line))
+			vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
 		g_sink(line, g_sink_data);
 		return;
 	}
 
-	clock_gettime(CLOCK_REALTIME, &ts);
-	localtime_r(&ts.tv_sec, &tm);
-	strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
 	fprintf(stderr, "%s.%03ld ", buf, ts.tv_nsec / 1000000);
 	if (peer)
 		fprintf(stderr, "%s: ", peer);
