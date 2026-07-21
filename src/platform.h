@@ -88,10 +88,14 @@ struct platform_ops {
 	 *   "WEB_AUTH:<flags>:<url>" / "OPEN_URL:<url>"  open the URL (browser);
 	 *   "CR_TEXT:<flags>:<challenge>"                prompt for a code, then
 	 *                                                call uvpn_submit_cr_response().
-	 * Fired at most once per session.  webauth/openurl need no response
-	 * (the server pushes PUSH_REPLY/AUTH_FAILED unsolicited).
+	 * @timeout_secs is the window (in seconds) the user has to complete the
+	 * off-band step before uvpn reaps the session — the server's requested
+	 * value or a default when it sends none — so the embedder can show a
+	 * countdown.  Fired at most once per session.  webauth/openurl need no
+	 * response (the server pushes PUSH_REPLY/AUTH_FAILED unsolicited).
 	 */
-	void (*auth_pending)(const char *peer, const char *extra);
+	void (*auth_pending)(const char *peer, const char *extra,
+			     unsigned timeout_secs);
 };
 
 /* The active table; never NULL (defaults to the "ip" ops). */

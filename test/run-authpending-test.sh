@@ -201,7 +201,7 @@ start_server
 echo "[mfa] Phase 1: webauth, slow completion (>30s)..."
 echo webauth-slow > "$MODE_FILE"
 start_client /dev/null
-wait_log "off-band authentication required: WEB_AUTH:external:https://example.test" 15 \
+wait_log "off-band authentication required (.*s): WEB_AUTH:external:https://example.test" 15 \
     || { echo "[mfa] ERROR: URL not surfaced"; exit 1; }
 echo "[mfa]   URL surfaced; waiting for completion (~33s)..."
 wait_ping 55 || { echo "[mfa] ERROR: tunnel never came up after browser auth"; exit 1; }
@@ -217,7 +217,7 @@ echo "[mfa] Phase 2: crtext, correct code..."
 echo crtext-ok > "$MODE_FILE"
 printf '1234\n' > "$CREDS.code"
 start_client "$CREDS.code"
-wait_log "off-band authentication required: CR_TEXT:E,R:Enter your code" 15 \
+wait_log "off-band authentication required (.*s): CR_TEXT:E,R:Enter your code" 15 \
     || { echo "[mfa] ERROR: challenge not surfaced"; exit 1; }
 wait_log "sent challenge response" 10 \
     || { echo "[mfa] ERROR: uvpn did not send CR_RESPONSE"; exit 1; }
@@ -241,8 +241,12 @@ stop_client
 echo "[mfa] Phase 4: webauth, server never completes (timeout)..."
 echo webauth-timeout > "$MODE_FILE"
 start_client /dev/null
-wait_log "off-band authentication required: WEB_AUTH" 15 \
+wait_log "off-band authentication required (.*s): WEB_AUTH" 15 \
     || { echo "[mfa] ERROR: URL not surfaced"; exit 1; }
+# The server pushes a 10s window here; the surfaced seconds must reflect it
+# (clearly below the 60s bare default), proving timeout_secs flows to the op.
+grep -qE "off-band authentication required \(([1-9]|1[0-9])s\): WEB_AUTH" "$CLI_LOG" \
+    || { echo "[mfa] ERROR: server pending timeout (10s) not surfaced to auth_pending"; exit 1; }
 wait_log "off-band auth timed out" 25 \
     || { echo "[mfa] ERROR: pending auth did not time out cleanly"; exit 1; }
 echo "[mfa]   Phase 4 OK: pending auth timed out and reconnects."

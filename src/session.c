@@ -1881,8 +1881,19 @@ static void handle_pull_messages(struct session *sess)
 					sess->cr_pending = true;
 				if (!sess->auth_pending_reported &&
 				    platform->auth_pending) {
+					/* Stock sends AUTH_PENDING before
+					 * INFO_PRE, so pending_auth_until is
+					 * already set; fall back to the default
+					 * window if it somehow is not. */
+					time_t nowt = time(NULL);
+					unsigned tsecs =
+					    sess->pending_auth_until > nowt
+					    ? (unsigned)(sess->pending_auth_until
+							 - nowt)
+					    : UVPN_AUTH_PENDING_DEFAULT;
+
 					platform->auth_pending(sess->peer_name,
-							       extra);
+							       extra, tsecs);
 					sess->auth_pending_reported = true;
 				}
 			} else {
