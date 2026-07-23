@@ -560,6 +560,8 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.keepalive_timeout = ctx->args->keepalive_timeout,
 		.reneg_sec = ctx->args->reneg_sec,
 		.pull = rs != NULL,
+		.redirect_gw4 = ctx->args->redirect_gw4,
+		.redirect_gw6 = ctx->args->redirect_gw6,
 		.auth_user = g_auth_user[0] ? g_auth_user : NULL,
 		.auth_pass = g_auth_user[0] ? g_auth_pass : NULL,
 	};

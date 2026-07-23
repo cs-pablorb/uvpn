@@ -139,6 +139,13 @@ struct session_cfg {
 	 * keepalive) before installing keys.  Initiated sessions only.
 	 */
 	bool pull;
+
+	/* Locally-configured redirect-gateway (client-side --redirect-gateway):
+	 * request the default route(s) through the tunnel regardless of what the
+	 * server pushes.  OR-combined with a pushed redirect-gateway.
+	 */
+	bool redirect_gw4;
+	bool redirect_gw6;
 };
 
 /* ------------------------------------------------------------------ */

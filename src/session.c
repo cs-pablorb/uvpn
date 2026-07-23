@@ -1641,6 +1641,12 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 {
 	memset(sess, 0, sizeof(*sess));
 	sess->cfg = *cfg;
+	/* Seed the redirect-gateway state from a local --redirect-gateway; a
+	 * server-pushed one (apply_push_reply) later OR-combines onto these,
+	 * and the emit path (install_keys) reports the union to the embedder.
+	 */
+	sess->redirect_gw4 = cfg->redirect_gw4;
+	sess->redirect_gw6 = cfg->redirect_gw6;
 	sess->state = SESS_INIT;
 	sess->created_at = time(NULL);
 	format_peer_name(sess);
