@@ -8,6 +8,7 @@
 #ifndef UVPN_CONFIG_H
 #define UVPN_CONFIG_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define MAX_REMOTES 16
@@ -106,6 +107,13 @@ struct args {
 	int keepalive_timeout;
 	int reneg_sec;
 	int pull; /* request/apply server-pushed options */
+	/* Locally-configured redirect-gateway: send the default route through
+	 * the tunnel without waiting for the server to push it (like stock
+	 * OpenVPN's client-side --redirect-gateway).  Reported to the embedder
+	 * via platform_ops.redirect_gateway, same as a pushed one.
+	 */
+	bool redirect_gw4;
+	bool redirect_gw6;
 	int tun_fd; /* >= 0: externally-owned tun fd (managed-tun mode) */
 	/* auth-user-pass: credentials file (two lines: user, pass) or the
 	 * inline <auth-user-pass> block (same two lines; a uvpn extension —

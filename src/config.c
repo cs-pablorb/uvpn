@@ -183,6 +183,23 @@ static bool is_number(const char *s)
 	return true;
 }
 
+/* A no-argument flag token of --redirect-gateway (besides "ipv6"/"!ipv4",
+ * which carry meaning).  Recognized so CLI parsing consumes them and stops at
+ * the next "--option"; their behaviour is host-specific and not modelled here.
+ */
+static bool is_redirect_flag(const char *s)
+{
+	static const char *const flags[] = {
+		"def1",	     "bypass-dhcp", "bypass-dns",	 "local",
+		"autolocal", "block-local", "block-local-dns", NULL,
+	};
+
+	for (int i = 0; flags[i]; i++)
+		if (!strcmp(s, flags[i]))
+			return true;
+	return false;
+}
+
 static int config_load_depth(const char *path, struct args *a, int depth);
 
 /*
@@ -343,6 +360,29 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		NEED(1);
 		a->tun_fd = atoi(rest[0]);
 		return 1;
+	} else if (!strcmp(opt, "redirect-gateway") ||
+		   !strcmp(opt, "redirect-gateway-ipv6")) {
+		/* Locally send the default route through the tunnel (like stock
+		 * OpenVPN's client-side --redirect-gateway).  OpenVPN semantics:
+		 * IPv4 is redirected by default, the "ipv6" flag adds IPv6, the
+		 * "!ipv4" flag drops IPv4.  Same flag handling as a pushed
+		 * redirect-gateway (see apply_push_reply); other host-specific
+		 * flags are accepted and ignored.
+		 */
+		int consumed = 0;
+
+		a->redirect_gw4 = true;
+		if (!strcmp(opt, "redirect-gateway-ipv6"))
+			a->redirect_gw6 = true;
+		for (; consumed < nrest; consumed++) {
+			if (!strcmp(rest[consumed], "ipv6"))
+				a->redirect_gw6 = true;
+			else if (!strcmp(rest[consumed], "!ipv4"))
+				a->redirect_gw4 = false;
+			else if (!is_redirect_flag(rest[consumed]))
+				break; /* not a flag: the next option */
+		}
+		return consumed;
 	}
 
 	return OPT_UNKNOWN;
