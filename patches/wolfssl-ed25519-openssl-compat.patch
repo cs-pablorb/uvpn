@@ -1,4 +1,4 @@
-From da922eef1cfe2b5c31dd43ead0fc09d4c382f77e Mon Sep 17 00:00:00 2001
+From 662a735ec3b8586c5b83a25f95af8a18568364b7 Mon Sep 17 00:00:00 2001
 From: Antonio Quartulli <antonio@clavenza.it>
 Date: Wed, 17 Jun 2026 01:28:27 +0200
 Subject: [PATCH] Ed25519 support in the OpenSSL compatibility layer
@@ -218,7 +218,7 @@ index 0c286cf91..4ca8ef32a 100644
      #include <wolfssl/openssl/ed448.h>
      #include <wolfssl/openssl/ecdsa.h>
 diff --git a/src/x509.c b/src/x509.c
-index 839f4317e..373d0aed8 100644
+index 839f4317e..b5c579a00 100644
 --- a/src/x509.c
 +++ b/src/x509.c
 @@ -6440,6 +6440,11 @@ WOLFSSL_EVP_PKEY* wolfSSL_X509_get_pubkey(WOLFSSL_X509* x509)
@@ -457,7 +457,7 @@ index 839f4317e..373d0aed8 100644
 +
 +    {
 +        int sigOID = wolfSSL_sigTypeFromPKEY((WOLFSSL_EVP_MD*)md, pkey);
-+        if (sigOID == WOLFSSL_FAILURE) {
++        if (sigOID == WC_NO_ERR_TRACE(WOLFSSL_FAILURE)) {
 +            ret = WOLFSSL_FAILURE;
 +            goto out;
 +        }
@@ -518,7 +518,7 @@ index 839f4317e..373d0aed8 100644
 -    req->sigOID = wolfSSL_sigTypeFromPKEY((WOLFSSL_EVP_MD*)md, pkey);
 +    {
 +        int sigOID = wolfSSL_sigTypeFromPKEY((WOLFSSL_EVP_MD*)md, pkey);
-+        if (sigOID == WOLFSSL_FAILURE) {
++        if (sigOID == WC_NO_ERR_TRACE(WOLFSSL_FAILURE)) {
 +            WC_FREE_VAR_EX(der, NULL, DYNAMIC_TYPE_TMP_BUFFER);
 +            WOLFSSL_LEAVE("wolfSSL_X509_REQ_sign", WOLFSSL_FAILURE);
 +            return WOLFSSL_FAILURE;
