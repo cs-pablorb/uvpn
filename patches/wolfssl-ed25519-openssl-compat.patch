@@ -1,4 +1,4 @@
-From 662a735ec3b8586c5b83a25f95af8a18568364b7 Mon Sep 17 00:00:00 2001
+From 5a291bd8948481d33959b7f67fa5281dd2e61237 Mon Sep 17 00:00:00 2001
 From: Antonio Quartulli <antonio@clavenza.it>
 Date: Wed, 17 Jun 2026 01:28:27 +0200
 Subject: [PATCH] Ed25519 support in the OpenSSL compatibility layer
@@ -12,9 +12,12 @@ cert, X509_verify, then loading it into an SSL_CTX) could not use it.  Fill
 those gaps, each mirroring the adjacent RSA/ECC/X25519 case:
 
 - EVP_PKEY_keygen (wolfcrypt/src/evp.c): generate an Ed25519 key and cache
-  the PKCS#8 PrivateKeyInfo DER, like the EC/RSA cases; if the DER cannot be
-  cached the freshly generated key is freed so a failed keygen never leaves
-  a partial key behind.
+  the PKCS#8 PrivateKeyInfo DER, like the EC/RSA cases, recording its header
+  length in pkcs8HeaderSz exactly as the decode path does (i2d_PrivateKey and
+  EVP_PKEY2PKCS8 key off it).  A DER that cannot be exported, or cannot be
+  parsed back to locate that header, fails the keygen instead of being cached
+  in a state those paths would misread; the freshly generated key is freed
+  too, so a failed keygen never leaves a partial key behind.
 - wolfSSL_i2d_PublicKey / i2d_PUBKEY (wolfcrypt/src/evp_pk.c): encode an
   Ed25519 SubjectPublicKeyInfo.  i2d_PublicKey intentionally emits the full
   SPKI here (rather than the bare key) because i2d_PUBKEY aliases it and the
@@ -27,6 +30,15 @@ those gaps, each mirroring the adjacent RSA/ECC/X25519 case:
 - d2iTryEd25519Key (wolfcrypt/src/evp_pk.c): derive the public key after
   decoding a PKCS#8 private key (v1 carries only the seed) so the decoded
   EVP_PKEY is complete.
+- wc_ed25519_make_public (wolfcrypt/src/ed25519.c): also store the derived
+  public key in the key structure - key->p plus the copy after the private
+  key in key->k, the layout wc_ed25519_make_key leaves behind - when the key
+  has no public half yet, so a caller deriving into a scratch buffer (like
+  the decode path above) does not end up with pubKeySet set on a key whose
+  p/k are still empty.  A public key already present is never overwritten:
+  deriving into a scratch buffer and comparing it against key->p is how
+  wc_ed25519_check_key validates a keypair.  wc_ed25519_make_key no longer
+  needs to copy the public half into key->k itself.
 - d2i_AutoPrivateKey (wolfcrypt/src/evp_pk.c): detect Ed25519 by its
   algorithm id and decode the full PKCS#8 (its inner key is an OCTET
   STRING, which the RSA/ECC sequence-counting heuristic cannot classify).
@@ -67,10 +79,11 @@ Signed-off-by: Antonio Quartulli <antonio@clavenza.it>
  src/ssl.c                 |   4 +-
  src/x509.c                | 187 +++++++++++++++++++++-
  tests/api.c               | 325 ++++++++++++++++++++++++++++++++++++++
- wolfcrypt/src/evp.c       |  86 ++++++++++
- wolfcrypt/src/evp_pk.c    |  90 +++++++++++
+ wolfcrypt/src/ed25519.c   |  42 ++++-
+ wolfcrypt/src/evp.c       |  90 +++++++++++
+ wolfcrypt/src/evp_pk.c    |  84 ++++++++++
  wolfssl/openssl/ed25519.h |   3 +-
- 7 files changed, 768 insertions(+), 18 deletions(-)
+ 8 files changed, 804 insertions(+), 22 deletions(-)
 
 diff --git a/src/pk.c b/src/pk.c
 index e18dfdc50..755ad0a82 100644
@@ -871,8 +884,101 @@ index 6f20ccf6e..40068bb5a 100644
      TEST_DECL(test_wolfSSL_PKCS8_ED25519),
      TEST_DECL(test_wolfSSL_PKCS8_ED448),
  
+diff --git a/wolfcrypt/src/ed25519.c b/wolfcrypt/src/ed25519.c
+index 4a0bc1257..7848b6429 100644
+--- a/wolfcrypt/src/ed25519.c
++++ b/wolfcrypt/src/ed25519.c
+@@ -322,10 +322,29 @@ static int ed25519_pairwise_consistency_test(ed25519_key* key, WC_RNG* rng)
+ }
+ #endif
+ 
++#if defined(WOLF_CRYPTO_CB) || !defined(WOLF_CRYPTO_CB_ONLY_ED25519)
++/* Mirror a derived public key into the key structure itself, leaving the same
++ * layout wc_ed25519_make_key() does: the compressed point in key->p and a copy
++ * in the second half of key->k.  Only called when the key had no public half
++ * yet, so an existing public key is never overwritten - deriving into a
++ * scratch buffer and comparing against key->p is how wc_ed25519_check_key()
++ * validates a keypair.
++ */
++static void ed25519_store_public(ed25519_key* key, const byte* pubKey)
++{
++    if (pubKey != key->p) {
++        XMEMCPY(key->p, pubKey, ED25519_PUB_KEY_SIZE);
++    }
++    /* put public key after private key, on the same buffer */
++    XMEMMOVE(key->k + ED25519_KEY_SIZE, key->p, ED25519_PUB_KEY_SIZE);
++}
++#endif
++
+ int wc_ed25519_make_public(ed25519_key* key, unsigned char* pubKey,
+                            word32 pubKeySz)
+ {
+     int   ret = 0;
++    int   storePub = 0;
+ #ifndef WOLF_CRYPTO_CB_ONLY_ED25519
+     ALIGN16 byte az[ED25519_PRV_KEY_SIZE];
+ #if !defined(FREESCALE_LTC_ECC)
+@@ -340,6 +359,17 @@ int wc_ed25519_make_public(ed25519_key* key, unsigned char* pubKey,
+         ret = ECC_PRIV_KEY_E;
+     }
+ 
++    if (ret == 0) {
++        /* The key doesn't carry its public half yet (e.g. it was decoded from
++         * a PKCS#8 v1 PrivateKeyInfo, which holds only the seed): fill it in
++         * as well, so pubKeySet below doesn't end up set on a key whose p/k
++         * are still empty. */
++        storePub = !key->pubKeySet;
++    }
++#if !defined(WOLF_CRYPTO_CB) && defined(WOLF_CRYPTO_CB_ONLY_ED25519)
++    (void)storePub; /* no derivation path compiled in to store a result */
++#endif
++
+ #ifdef WOLF_CRYPTO_CB
+     /* Device-first: offload the public-key derivation. Fall through to the
+      * software path below only when the device reports the operation
+@@ -352,8 +382,11 @@ int wc_ed25519_make_public(ed25519_key* key, unsigned char* pubKey,
+     {
+         ret = wc_CryptoCb_Ed25519MakePub(key, pubKey, pubKeySz);
+         if (ret != WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE)) {
+-            if (ret == 0)
++            if (ret == 0) {
++                if (storePub)
++                    ed25519_store_public(key, pubKey);
+                 key->pubKeySet = 1;
++            }
+             return ret;
+         }
+         ret = 0; /* device declined the offload; fall back */
+@@ -386,6 +419,8 @@ int wc_ed25519_make_public(ed25519_key* key, unsigned char* pubKey,
+         ge_p3_tobytes(pubKey, &A);
+     #endif
+ 
++        if (storePub)
++            ed25519_store_public(key, pubKey);
+         key->pubKeySet = 1;
+     }
+ #endif /* WOLF_CRYPTO_CB_ONLY_ED25519 */
+@@ -430,6 +465,8 @@ int wc_ed25519_make_key(WC_RNG* rng, int keySz, ed25519_key* key)
+         return ret;
+ 
+     key->privKeySet = 1;
++    /* pubKeySet was just cleared, so this also stores the public key in key->p
++     * and after the private key in key->k */
+     ret = wc_ed25519_make_public(key, key->p, ED25519_PUB_KEY_SIZE);
+     if (ret != 0) {
+         key->privKeySet = 0;
+@@ -437,9 +474,6 @@ int wc_ed25519_make_key(WC_RNG* rng, int keySz, ed25519_key* key)
+         return ret;
+     }
+ 
+-    /* put public key after private key, on the same buffer */
+-    XMEMMOVE(key->k + ED25519_KEY_SIZE, key->p, ED25519_PUB_KEY_SIZE);
+-
+ #if FIPS_VERSION3_GE(6,0,0)
+     ret = wc_ed25519_check_key(key);
+     if (ret == 0) {
 diff --git a/wolfcrypt/src/evp.c b/wolfcrypt/src/evp.c
-index ced803343..fa726a8ee 100644
+index ced803343..9545f619a 100644
 --- a/wolfcrypt/src/evp.c
 +++ b/wolfcrypt/src/evp.c
 @@ -3827,6 +3827,10 @@ int wolfSSL_EVP_PKEY_keygen(WOLFSSL_EVP_PKEY_CTX *ctx,
@@ -886,7 +992,7 @@ index ced803343..fa726a8ee 100644
              #endif
                   ctx->pkey->type != WC_EVP_PKEY_DH)) {
              WOLFSSL_MSG("Key not set or key type not supported");
-@@ -3939,6 +3943,66 @@ int wolfSSL_EVP_PKEY_keygen(WOLFSSL_EVP_PKEY_CTX *ctx,
+@@ -3939,6 +3943,70 @@ int wolfSSL_EVP_PKEY_keygen(WOLFSSL_EVP_PKEY_CTX *ctx,
                  ret = WOLFSSL_SUCCESS;
              }
              break;
@@ -917,32 +1023,36 @@ index ced803343..fa726a8ee 100644
 +                    byte* edDer = (byte*)XMALLOC((size_t)edDerSz, pkey->heap,
 +                        DYNAMIC_TYPE_OPENSSL);
 +                    if (edDer != NULL) {
++                        word32 hdrIdx = 0;
++                        word32 hdrAlg = 0;
++                        /* Locate the PKCS#8 header in the DER just built: its
++                         * length marks pkey.ptr as PKCS#8-wrapped, exactly as
++                         * d2i_evp_pkey() does on the decode path, and the
++                         * i2d_PrivateKey / EVP_PKEY2PKCS8 paths rely on it.
++                         * A blob we cannot parse back is unusable, so treat a
++                         * failure here as a keygen failure rather than caching
++                         * a DER whose pkcs8HeaderSz says "not PKCS#8". */
 +                        if (wc_Ed25519PrivateKeyToDer(pkey->ed25519, edDer,
-+                                (word32)edDerSz) == edDerSz) {
-+                            word32 hdrIdx = 0;
-+                            word32 hdrAlg = 0;
++                                (word32)edDerSz) == edDerSz &&
++                                ToTraditionalInline_ex(edDer, &hdrIdx,
++                                    (word32)edDerSz, &hdrAlg) >= 0) {
 +                            XFREE(pkey->pkey.ptr, pkey->heap,
 +                                DYNAMIC_TYPE_OPENSSL);
 +                            pkey->pkey.ptr = (char*)edDer;
 +                            pkey->pkey_sz = edDerSz;
-+                            /* Record the PKCS#8 header length so pkey.ptr is
-+                             * treated as PKCS#8-wrapped, exactly as
-+                             * d2i_evp_pkey() does on the decode path. */
-+                            if (ToTraditionalInline_ex(edDer, &hdrIdx,
-+                                    (word32)edDerSz, &hdrAlg) >= 0) {
-+                                pkey->pkcs8HeaderSz = (word16)hdrIdx;
-+                            }
++                            pkey->pkcs8HeaderSz = (word16)hdrIdx;
 +                            ret = WOLFSSL_SUCCESS;
 +                        }
 +                        else {
++                            ForceZero(edDer, (word32)edDerSz);
 +                            XFREE(edDer, pkey->heap, DYNAMIC_TYPE_OPENSSL);
 +                        }
 +                    }
 +                }
 +            }
 +            /* If the key was generated but could not be fully cached (DER
-+             * export failed), do not leave a half-initialized key behind on a
-+             * FAILURE return. */
++             * export or PKCS#8 parse failed), do not leave a half-initialized
++             * key behind on a FAILURE return. */
 +            if (ret != WOLFSSL_SUCCESS && newEd25519) {
 +                wolfSSL_ED25519_free(pkey->ed25519);
 +                pkey->ed25519 = NULL;
@@ -953,7 +1063,7 @@ index ced803343..fa726a8ee 100644
  #endif
          default:
              break;
-@@ -4255,6 +4319,28 @@ int wolfSSL_EVP_PKEY_cmp(const WOLFSSL_EVP_PKEY *a, const WOLFSSL_EVP_PKEY *b)
+@@ -4255,6 +4323,28 @@ int wolfSSL_EVP_PKEY_cmp(const WOLFSSL_EVP_PKEY *a, const WOLFSSL_EVP_PKEY *b)
          break;
      }
  #endif /* HAVE_ECC */
@@ -983,31 +1093,25 @@ index ced803343..fa726a8ee 100644
          return WS_RETURN_CODE(ret, -2);
      } /* switch (a->type) */
 diff --git a/wolfcrypt/src/evp_pk.c b/wolfcrypt/src/evp_pk.c
-index 73b9ddc3f..a18c4d947 100644
+index 73b9ddc3f..3c96a7eb2 100644
 --- a/wolfcrypt/src/evp_pk.c
 +++ b/wolfcrypt/src/evp_pk.c
-@@ -283,6 +283,28 @@ static int d2iTryEd25519Key(WOLFSSL_EVP_PKEY** out, const unsigned char* mem,
+@@ -283,6 +283,22 @@ static int d2iTryEd25519Key(WOLFSSL_EVP_PKEY** out, const unsigned char* mem,
          return WOLFSSL_FATAL_ERROR;
      }
  
 +#ifdef HAVE_ED25519_MAKE_KEY
 +    /* A PKCS#8 v1 PrivateKeyInfo carries only the private seed, so the
 +     * decoded key has no public part.  Derive it (deterministic from the
-+     * seed; wc_ed25519_make_public sets pubKeySet on success) so the
++     * seed; wc_ed25519_make_public also stores it in the key) so the
 +     * resulting EVP_PKEY is complete and callers can later export/embed the
 +     * public key.  Best-effort: on failure the key is left private-only. */
 +    if (priv && !edKey->pubKeySet) {
-+        if (wc_ed25519_make_public(edKey, edKey->p, ED25519_PUB_KEY_SIZE)
-+                != 0) {
++        byte pub[ED25519_PUB_KEY_SIZE];
++
++        if (wc_ed25519_make_public(edKey, pub, sizeof(pub)) != 0) {
 +            WOLFSSL_MSG("wc_ed25519_make_public failed; "
 +                        "EVP_PKEY has no public part");
-+        }
-+        else {
-+            /* Keep the second half of k in sync with the derived public key,
-+             * exactly as wc_ed25519_make_key does, so export_private and
-+             * re-import yield a complete key. */
-+            XMEMMOVE(edKey->k + ED25519_KEY_SIZE, edKey->p,
-+                     ED25519_PUB_KEY_SIZE);
 +        }
 +    }
 +#endif /* HAVE_ED25519_MAKE_KEY */
@@ -1015,7 +1119,7 @@ index 73b9ddc3f..a18c4d947 100644
      /* Create an EVP PKEY object holding the input DER bytes. If the caller
       * already populated the EVP PKEY with the input bytes (pkey.ptr set),
       * skip the allocate/copy. */
-@@ -1626,6 +1648,19 @@ WOLFSSL_EVP_PKEY* wolfSSL_d2i_AutoPrivateKey(WOLFSSL_EVP_PKEY** pkey,
+@@ -1626,6 +1642,19 @@ WOLFSSL_EVP_PKEY* wolfSSL_d2i_AutoPrivateKey(WOLFSSL_EVP_PKEY** pkey,
  
      /* Take off PKCS#8 wrapper if found. */
      if ((len = ToTraditionalInline_ex(der, &idx, keyLen, &algId)) >= 0) {
@@ -1035,7 +1139,7 @@ index 73b9ddc3f..a18c4d947 100644
          der += idx;
          keyLen = (word32)len;
      }
-@@ -2403,6 +2438,54 @@ static int wolfssl_i_i2d_ecpublickey(const WOLFSSL_EVP_PKEY* key,
+@@ -2403,6 +2432,54 @@ static int wolfssl_i_i2d_ecpublickey(const WOLFSSL_EVP_PKEY* key,
  }
  #endif
  
@@ -1090,7 +1194,7 @@ index 73b9ddc3f..a18c4d947 100644
  /* Encode the WOLFSSL_EVP_PKEY object as public key DER.
   *
   * @param [in]  key  WOLFSLS_EVP_PKEY object to encode.
-@@ -2430,6 +2513,13 @@ int wolfSSL_i2d_PublicKey(const WOLFSSL_EVP_PKEY *key, unsigned char **der)
+@@ -2430,6 +2507,13 @@ int wolfSSL_i2d_PublicKey(const WOLFSSL_EVP_PKEY *key, unsigned char **der)
      #ifdef HAVE_ECC
          case WC_EVP_PKEY_EC:
              return wolfssl_i_i2d_ecpublickey(key, key->ecc, der);
