@@ -1,4 +1,4 @@
-From 5a291bd8948481d33959b7f67fa5281dd2e61237 Mon Sep 17 00:00:00 2001
+From 55070bbf9f5f22302a1ad1e74993dbe79d86efed Mon Sep 17 00:00:00 2001
 From: Antonio Quartulli <antonio@clavenza.it>
 Date: Wed, 17 Jun 2026 01:28:27 +0200
 Subject: [PATCH] Ed25519 support in the OpenSSL compatibility layer
@@ -1093,7 +1093,7 @@ index ced803343..9545f619a 100644
          return WS_RETURN_CODE(ret, -2);
      } /* switch (a->type) */
 diff --git a/wolfcrypt/src/evp_pk.c b/wolfcrypt/src/evp_pk.c
-index 73b9ddc3f..3c96a7eb2 100644
+index 73b9ddc3f..bd1aa4f50 100644
 --- a/wolfcrypt/src/evp_pk.c
 +++ b/wolfcrypt/src/evp_pk.c
 @@ -283,6 +283,22 @@ static int d2iTryEd25519Key(WOLFSSL_EVP_PKEY** out, const unsigned char* mem,
@@ -1133,7 +1133,7 @@ index 73b9ddc3f..3c96a7eb2 100644
 +             * buffer length, so *pp advances by the object size and no trailing
 +             * bytes are cached. */
 +            return wolfSSL_d2i_PrivateKey(WC_EVP_PKEY_ED25519, pkey, pp,
-+                (long)(idx + (word32)len));
++                (long)idx + (long)len);
 +        }
 +    #endif
          der += idx;
