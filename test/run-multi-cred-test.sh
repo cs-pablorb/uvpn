@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-multi-cred-test.sh — uvpn to TWO servers with PER-REMOTE credentials
 #
 # Like run-multi-server-test.sh, but each server demands a DIFFERENT client

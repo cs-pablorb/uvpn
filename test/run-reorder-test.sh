@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-reorder-test.sh — uvpn --pull to a stock --server across a link
 # that REORDERS packets.
 #

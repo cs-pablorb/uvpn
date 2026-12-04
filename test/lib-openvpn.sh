@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 # lib-openvpn.sh — shared helpers for the OpenVPN interop tests
 #
 # Sourced by run-interop-test.sh / run-server-interop-test.sh /

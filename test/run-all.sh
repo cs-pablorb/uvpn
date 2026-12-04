@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-all.sh — the full uvpn test matrix, CI entry point
 #
 # Runs every integration test against both libdco data-plane backends

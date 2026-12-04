@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-dynamic-trust-test.sh — authorize / revoke an inbound mesh peer at
 # RUNTIME (SIGHUP reload of the trust set), without a restart.
 #

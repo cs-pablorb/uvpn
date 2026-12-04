@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-managed-tun-test.sh — the Android embedding contract, on Linux
 #
 # Exercises uvpn's managed-tun mode (--tun-fd) against a stock OpenVPN

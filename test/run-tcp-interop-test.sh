@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-tcp-interop-test.sh — interop over TCP: uvpn vs stock OpenVPN
 #
 # Same shape as run-interop-test.sh but the transport is TCP: stock

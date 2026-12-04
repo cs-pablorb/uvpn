@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-interop-test.sh — interoperability test: uvpn vs stock OpenVPN
 #
 # Topology: two namespaces connected by a veth pair.  Stock OpenVPN

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # bench-mlnx-tcp.sh — uvpn TCP-transport throughput/latency over a REAL NIC path.
 #
 # Like bench-mlnx.sh, this joins two netns with the host's two physically-

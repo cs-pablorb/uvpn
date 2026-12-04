@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # bench-backends.sh — data-plane performance: kernel DCO vs userspace (udco)
 #
 # Two uvpn nodes on a veth pair (loopback-fast, so results are CPU-bound

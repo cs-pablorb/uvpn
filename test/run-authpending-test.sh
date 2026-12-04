@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-authpending-test.sh — off-band MFA (pending auth) vs stock OpenVPN
 #
 # uvpn --pull connects to a stock openvpn --server whose auth verify script

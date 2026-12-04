@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-server-interop-test.sh — uvpn as client of an OpenVPN --server
 #
 # Topology: two namespaces connected by a veth pair.  Stock OpenVPN

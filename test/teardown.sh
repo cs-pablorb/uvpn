@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # teardown.sh — kill any leftover uvpn test processes
 #
 # run-test.sh cleans up automatically on exit, but if it was killed

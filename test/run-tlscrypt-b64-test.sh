@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-tlscrypt-b64-test.sh — base64-encoded tls-crypt key
 #
 # "tls-crypt PARAM" accepts PARAM as a file or, if it does not open as a

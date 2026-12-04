@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-tcp-test.sh — uvpn over TCP transport (two nodes)
 #
 # Topology: two uvpn nodes on a veth pair.  Node A initiates a TCP

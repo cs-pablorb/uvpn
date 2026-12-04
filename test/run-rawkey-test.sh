@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-rawkey-test.sh — WireGuard-style raw Ed25519 key authentication
 #
 # Two uvpn nodes authenticate each other with raw Ed25519 keypairs (no

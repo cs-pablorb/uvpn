@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-multi-server-test.sh — uvpn connected to TWO OpenVPN servers
 #
 # Topology: one uvpn client namespace with a dedicated veth link to

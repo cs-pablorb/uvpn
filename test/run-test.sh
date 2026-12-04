@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-test.sh — end-to-end mesh connectivity test for uvpn
 #
 # Topology: three nodes on a shared L2 transport segment (bridge in a

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-stock-config-test.sh — feed a stock OpenVPN config unmodified
 #
 # uvpn ignores any option (and inline block) it does not support, so an

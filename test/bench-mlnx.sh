@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # bench-mlnx.sh — uvpn data-plane performance over a REAL NIC path.
 #
 # Unlike bench-backends.sh (two netns joined by a loopback-fast veth, so the

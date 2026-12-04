@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-routed-subnet-test.sh — reach a host BEHIND the server, through it
 #
 # Every other test only pings the peer's own VPN address (which the

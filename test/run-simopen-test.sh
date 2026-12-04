@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-simopen-test.sh — simultaneous open: both peers initiate
 #
 # Topology: two uvpn nodes on a veth pair, EACH configured with the

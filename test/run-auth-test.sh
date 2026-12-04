@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-auth-test.sh — auth-user-pass + auth-token against a stock server
 #
 # Topology as in run-server-interop-test.sh (stock --server, uvpn --pull

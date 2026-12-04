@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-auto-dev-test.sh — optional --dev, auto-assigned uvpnX name
 #
 # With no --dev, uvpn creates the first free uvpnX interface (trying to

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # gen-certs.sh — generate test credentials for the uvpn mesh test
 #
 # Creates, for each node N in A B C R (R = "rogue", trusted by nobody):

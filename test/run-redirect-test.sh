@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-redirect-test.sh — redirect-gateway flag parsing (per-family)
 #
 # OpenVPN's redirect-gateway takes optional flags: by default it redirects

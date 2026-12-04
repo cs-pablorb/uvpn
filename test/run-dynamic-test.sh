@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-dynamic-test.sh — add/remove pulled servers at RUNTIME (SIGHUP reload)
 # without disturbing the links that stay.
 #

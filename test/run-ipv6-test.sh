@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
 # run-ipv6-test.sh — uvpn IPv6-only (no IPv4 anywhere)
 #
 # Topology: two uvpn nodes on a veth pair with an IPv6-only (ULA)
