@@ -288,11 +288,17 @@ struct session {
 	/* The id the peer stamps on data packets it sends us, when it is
 	 * NOT our locally-chosen dco_peer_id (kernel rx_id): a pulled
 	 * server stamps the peer-id it pushed; a stock p2p peer stamps the
-	 * fixed 'vpn' id.  Sharing an rx_id across sessions is fine as
+	 * p2p peer-id (exporter-derived with EKM, else the fixed 'vpn' id).
+	 * Sharing an rx_id across sessions is fine as
 	 * long as each uses its own socket.
 	 */
 	uint32_t peer_rx_id;
 	bool peer_rx_id_set;
+
+	/* Derive data keys from the TLS keying-material exporter instead of
+	 * the legacy PRF: announced by a p2p peer, pushed by a server
+	 */
+	bool use_ekm;
 
 	/* Learned from the peer's IV_IPV4 / IV_IPV6 */
 	struct in_addr peer_vpn4;

@@ -12,7 +12,7 @@
 #   [uvpn-tcpicli] uvpn          transport 192.168.96.2, VPN 10.96.0.2
 #
 # Checks: TCP handshake interop (TLS + key_method_2 over TCP), the
-# stock-p2p fallbacks (fixed peer-id + static peer IP), bidirectional
+# stock-p2p fallbacks (p2p peer-id + static peer IP), bidirectional
 # data plane, and a uvpn-initiated rekey that does not bounce the
 # session.  Stock runs --disable-dco (userspace tun); uvpn runs the
 # udco backend here, so the whole test works unprivileged in the

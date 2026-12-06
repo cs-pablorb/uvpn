@@ -34,6 +34,16 @@
  */
 #define OPENVPN_P2P_PEER_ID 0x76706eu
 
+/* Peer supports deriving data keys from the TLS keying-material exporter */
+#define IV_PROTO_TLS_KEY_EXPORT (1u << 3)
+
+/* Peer negotiates p2p parameters (cipher, DATA_V2, EKM) from peer-info */
+#define IV_PROTO_NCP_P2P (1u << 5)
+
+/* Exporter labels: data-channel keys, and the p2p DATA_V2 peer-id */
+#define EKM_LABEL_DATA_KEYS "EXPORTER-OpenVPN-datakeys"
+#define EKM_LABEL_P2P_PEER_ID "EXPORTER-OpenVPN-p2p-peerid"
+
 /* Session identifier length in bytes */
 #define SESSION_ID_SIZE 8
 
