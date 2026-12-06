@@ -71,6 +71,12 @@ struct session_cfg {
 	const uint8_t (*peer_fingerprints)[32];
 	int peer_fingerprint_count;
 
+	/* remote-cert-tls server: the peer's certificate must be a TLS server
+	 * certificate (keyUsage present, EKU serverAuth).  Set for pulled
+	 * servers only.
+	 */
+	bool remote_cert_tls_server;
+
 	/* Raw-key (WireGuard-style) authentication.  When privkey_b64 is set
 	 * this mode is active (mutually exclusive with the cert/ca fields
 	 * above): our Ed25519 keypair is wrapped in an in-memory self-signed

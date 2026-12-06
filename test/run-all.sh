@@ -35,6 +35,7 @@ TESTS=(
     run-authpending-test
     run-routed-subnet-test
     run-redirect-test
+    run-remote-cert-tls-test
     run-rawkey-test
     run-tlscrypt-b64-test
     run-auto-dev-test

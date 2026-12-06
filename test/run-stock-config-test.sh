@@ -114,7 +114,7 @@ write_stock_config() {
 		echo "persist-key"
 		echo "persist-tun"
 		echo "resolv-retry infinite"
-		echo "remote-cert-tls server"
+		echo "remote-cert-tls server"           # understood; mesh peer: ignored (warning)
 		echo "cipher AES-256-GCM"
 		echo "auth SHA256"
 		echo "data-ciphers AES-256-GCM:CHACHA20-POLY1305"

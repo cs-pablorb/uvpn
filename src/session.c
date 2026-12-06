@@ -25,6 +25,7 @@
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include "config.h" /* struct peer_id (raw-key trusted peers) */
 #include "libdco.h"
@@ -1583,6 +1584,50 @@ void session_teardown(struct session *sess, bool from_kernel)
 /* TLS peer certificate fingerprint verification callback               */
 /* ------------------------------------------------------------------ */
 
+/* id-kp-serverAuth, "TLS Web Server Authentication" */
+#define OID_SERVER_AUTH "1.3.6.1.5.5.7.3.1"
+
+/*
+ * remote-cert-tls server, with stock OpenVPN's semantics: the peer's
+ * certificate must carry a keyUsage extension (its value is the TLS
+ * library's business) and an extendedKeyUsage listing serverAuth.  Only
+ * a server's certificate qualifies, so a fellow client of the same CA —
+ * which also holds the shared tls-crypt key — cannot pose as the server
+ * we pull from (and receive our credentials, push us routes and DNS).
+ *
+ * Applies only when cfg.remote_cert_tls_server is set (pulled servers;
+ * uvpn never verifies a client this way).  Returns true if acceptable.
+ */
+static bool remote_cert_tls_ok(struct session *sess, X509 *cert)
+{
+	if (!sess->cfg.remote_cert_tls_server)
+		return true;
+
+	ASN1_BIT_STRING *ku = X509_get_ext_d2i(cert, NID_key_usage, NULL, NULL);
+	EXTENDED_KEY_USAGE *eku =
+		X509_get_ext_d2i(cert, NID_ext_key_usage, NULL, NULL);
+	bool ok = false;
+
+	for (int i = 0; ku && eku && !ok && i < sk_ASN1_OBJECT_num(eku); i++) {
+		char oid[64];
+
+		ok = OBJ_obj2txt(oid, sizeof(oid), sk_ASN1_OBJECT_value(eku, i),
+				 1) > 0 &&
+		     !strcmp(oid, OID_SERVER_AUTH);
+	}
+	if (ku)
+		ASN1_BIT_STRING_free(ku);
+	if (eku)
+		sk_ASN1_OBJECT_pop_free(eku, ASN1_OBJECT_free);
+
+	if (!ok)
+		plogmsg(sess->peer_name,
+			"remote-cert-tls server: peer certificate is not a TLS server certificate (%s), rejected\n",
+			!ku ? "no keyUsage" : !eku ? "no extendedKeyUsage" :
+						     "no serverAuth EKU");
+	return ok;
+}
+
 static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 				      X509_STORE_CTX *ctx)
 {
@@ -1611,6 +1656,8 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 	for (int i = 0; i < sess->cfg.peer_fingerprint_count; i++) {
 		if (CRYPTO_memcmp(digest, sess->cfg.peer_fingerprints[i], 32) ==
 		    0) {
+			if (!remote_cert_tls_ok(sess, cert))
+				return 0;
 			memcpy(sess->matched_fp, digest, 32);
 			sess->matched_fp_set = true;
 			return 1;
@@ -1619,6 +1666,25 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 
 	plogmsg(sess->peer_name, "peer certificate matches no configured fingerprint\n");
 	return 0;
+}
+
+/*
+ * CA-mode verification callback, installed only when remote-cert-tls
+ * server applies: the chain verdict stays OpenSSL's, and a leaf that
+ * passed it must additionally be a TLS server certificate.
+ */
+static int verify_peer_ca_cb(int preverify_ok, X509_STORE_CTX *ctx)
+{
+	if (!preverify_ok || X509_STORE_CTX_get_error_depth(ctx) != 0)
+		return preverify_ok;
+
+	SSL *ssl = X509_STORE_CTX_get_ex_data(
+		ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+	struct session *sess =
+		SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), g_ssl_ctx_idx);
+
+	return sess && remote_cert_tls_ok(sess,
+					  X509_STORE_CTX_get_current_cert(ctx));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1923,7 +1989,9 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 		SSL_CTX_set_verify(sess->ssl_ctx,
 				   SSL_VERIFY_PEER |
 					   SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-				   NULL);
+				   cfg->remote_cert_tls_server ?
+					   verify_peer_ca_cb :
+					   NULL);
 	}
 
 	/* Create the SSL object with memory BIOs */

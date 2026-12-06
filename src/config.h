@@ -134,6 +134,10 @@ struct args {
 	 * requires --pull; from a config file it is ignored with a warning)
 	 */
 	bool auth_user_pass_cli;
+	/* remote-cert-tls server: pulled servers must present a TLS server
+	 * certificate (keyUsage + EKU serverAuth), as in stock
+	 */
+	bool remote_cert_tls_server;
 };
 
 /*

@@ -636,6 +636,8 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.peer_fingerprints = cr ? cr->fps :
 			(ctx->args->fp_count ? ctx->args->fps : NULL),
 		.peer_fingerprint_count = cr ? cr->fp_count : ctx->args->fp_count,
+		/* only a server we pull from must prove it is a server */
+		.remote_cert_tls_server = rs && ctx->args->remote_cert_tls_server,
 		/* raw-key (mesh) auth stays global; it cannot be combined with
 		 * per-remote <connection> credentials
 		 */

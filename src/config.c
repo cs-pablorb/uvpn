@@ -345,6 +345,18 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		 */
 		a->pull = 1;
 		return 0;
+	} else if (!strcmp(opt, "remote-cert-tls")) {
+		/* Only the server variant: uvpn connects to servers (pull)
+		 * and to mesh peers, never to clients it would vet this way.
+		 */
+		NEED(1);
+		if (strcmp(rest[0], "server") != 0) {
+			logmsg("config: remote-cert-tls %s: only 'server' is supported\n",
+			       rest[0]);
+			return -1;
+		}
+		a->remote_cert_tls_server = true;
+		return 1;
 	} else if (!strcmp(opt, "auth-user-pass")) {
 		/* optional FILE argument; bare form expects the credentials
 		 * inline (<auth-user-pass> block) or injected by an embedder
@@ -986,6 +998,9 @@ int parse_args(int argc, char **argv, struct args *a)
 		for (int i = 0; i < a->connection_count; i++)
 			a->connections[i].auth_user_pass_file = NULL;
 	}
+
+	if (a->remote_cert_tls_server && !a->pull)
+		logmsg("uvpn: warning: remote-cert-tls server only applies to servers we pull from; ignored for mesh peers\n");
 
 	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull)
 		logmsg(
