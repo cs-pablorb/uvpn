@@ -2271,21 +2271,42 @@ static void session_become_responder(struct session *sess)
  * peer with the higher id becomes the server (responder role + tls-crypt
  * responder key direction); the lower stays the client.
  *
- * Decided from the cleartext outer header (opcode + sender session-id)
- * alone, so it is reached BEFORE tls_crypt_unwrap — which would fail on
- * the wrong-direction key until the winner has flipped.
+ * Reached BEFORE the regular tls_crypt_unwrap, which would fail on the
+ * wrong-direction key until the winner has flipped.  The tie-break reads
+ * the cleartext outer header, but nothing is acted on unauthenticated: a
+ * peer's HARD_RESET_CLIENT is wrapped with the initiator-direction key,
+ * which is exactly our responder key's decrypt half, so the packet is
+ * first verified under it (into the caller's @scratch buffer) and ignored
+ * if it does not authenticate.  Otherwise a single spoofed datagram from
+ * the remote's address could flip us into a role the real peer's
+ * HARD_RESET_SERVER no longer decrypts under, stalling the session until
+ * the handshake timeout.  A pulled server never sends HARD_RESET_CLIENT,
+ * so pull sessions never flip.
  *
  * Returns true if @sess should keep processing this packet (it is either
  * unaffected, or it just became the responder and can now unwrap the
  * HARD_RESET_CLIENT); false if the packet must be ignored (we remain the
- * client and keep waiting for the peer's HARD_RESET_SERVER).
+ * client and keep waiting for the peer's HARD_RESET_SERVER, or it did not
+ * authenticate).
  */
 static bool simopen_resolve(struct session *sess, uint8_t opcode,
-			    const uint8_t *sender_sid)
+			    const uint8_t *buf, size_t len, uint8_t *scratch)
 {
+	const uint8_t *sender_sid = buf + 1;
+	size_t scratch_len;
+
 	if (opcode != P_CONTROL_HARD_RESET_CLIENT_V2 ||
 	    !sess->cfg.is_initiator || sess->state != SESS_RESET_SENT)
 		return true; /* not a simultaneous-open situation */
+
+	if (sess->cfg.pull)
+		return false; /* servers never initiate */
+
+	if (tls_crypt_unwrap(&sess->cfg.wrap_key_responder, buf, len, scratch,
+			     &scratch_len) < 0) {
+		trace("SIMOPEN: HARD_RESET_CLIENT failed to authenticate");
+		return false;
+	}
 
 	if (memcmp(sess->session_id, sender_sid, SESSION_ID_SIZE) <= 0) {
 		/* our id is lower (or equal): stay the client and keep waiting
@@ -2335,7 +2356,7 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 	 * triggering HARD_RESET_CLIENT will not decrypt under our current
 	 * (client-direction) key.
 	 */
-	if (!simopen_resolve(sess, opcode, peer_sid))
+	if (!simopen_resolve(sess, opcode, buf, len, plain))
 		return 0;
 
 	if (tls_crypt_unwrap(&sess->cfg.wrap_key, buf, len, plain, &plain_len) <
