@@ -32,8 +32,9 @@ if get_option('crypto') == 'wolfssl'
         '-DUVPN_WOLFSSL',
     ]
 else
-    libssl    = dependency('libssl',    required : true)
-    libcrypto = dependency('libcrypto', required : true)
+    # 3.5: hybrid ML-KEM groups for the post-quantum key exchange
+    libssl    = dependency('libssl',    version : '>=3.5', required : true)
+    libcrypto = dependency('libcrypto', version : '>=3.5', required : true)
     crypto_deps = [libssl, libcrypto]
 endif
 
