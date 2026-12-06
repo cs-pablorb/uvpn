@@ -306,29 +306,14 @@ static int km2_write_buf(struct session *sess, uint8_t *buf)
 	pos += 4;
 	buf[pos++] = 0x02;
 
-	/* pre_master: only the initiator (TLS client) sends one.  Do NOT
-	 * touch sess->pre_master on the responder — it already holds the
-	 * initiator's value from km2_read() and is needed for key
-	 * derivation.
+	/* pre_master (initiator only) and random1/random2: required by the
+	 * wire format but unused, as data keys come from the TLS exporter
 	 */
-	if (sess->cfg.is_initiator) {
-		if (RAND_bytes(sess->pre_master, 48) != 1)
-			return -1;
-		memcpy(buf + pos, sess->pre_master, 48);
-		pos += 48;
-	}
+	size_t rnd = (sess->cfg.is_initiator ? 48u : 0u) + 32 + 32;
 
-	/* random1 and random2 for this side (initiator == "client") */
-	uint8_t *r1 = sess->cfg.is_initiator ? sess->client_r1 :
-					       sess->server_r1;
-	uint8_t *r2 = sess->cfg.is_initiator ? sess->client_r2 :
-					       sess->server_r2;
-	if (RAND_bytes(r1, 32) != 1 || RAND_bytes(r2, 32) != 1)
+	if (RAND_bytes(buf + pos, (int)rnd) != 1)
 		return -1;
-	memcpy(buf + pos, r1, 32);
-	pos += 32;
-	memcpy(buf + pos, r2, 32);
-	pos += 32;
+	pos += rnd;
 
 	/* Options string: announce AES-256-GCM + DATA_V2.  The proto token
 	 * reflects the actual transport/family/role (see occ_proto).
@@ -455,7 +440,7 @@ static int km2_write_buf(struct session *sess, uint8_t *buf)
 }
 
 /* km2_write - send our key_method_2 payload; the scratch buffer holds
- * pre_master and the credentials, so it is wiped on every path. */
+ * the credentials, so it is wiped on every path. */
 static int km2_write(struct session *sess)
 {
 	uint8_t buf[KM2_BUF];
@@ -604,8 +589,7 @@ static int vpn_claim_resolve(struct session *sess, struct vpn_claim *c)
  * Read and parse the key_method_2 payload from the peer (the stock
  * OpenVPN wire format documented at km2_write()).
  *
- * Extracts the peer's pre_master (responder only) and random1/2 for key
- * expansion, plus the IV_ID / IV_IPV4 / IV_IPV6 peer-info variables.
+ * Extracts the IV_ID / IV_PROTO / IV_IPV4 / IV_IPV6 peer-info variables.
  *
  * Returns KM2_OK, KM2_WANT_MORE (the peer's km2 hasn't arrived yet), or
  * KM2_ERR.  WANT_MORE is decided here, at the SSL_read() call, with that
@@ -634,23 +618,10 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 		return -1;
 	size_t pos = 5;
 
-	/* pre_master: sent by the TLS client only, i.e. present when the
-	 * peer initiated and we are the responder
+	/* pre_master (sent by the TLS client only) and random1/random2:
+	 * unused, data keys come from the TLS exporter
 	 */
-	if (!sess->cfg.is_initiator) {
-		memcpy(sess->pre_master, buf + pos, 48);
-		pos += 48;
-	}
-
-	/* Peer's random1 and random2 (peer's role is the inverse of ours) */
-	uint8_t *pr1 = sess->cfg.is_initiator ? sess->server_r1 :
-						sess->client_r1;
-	uint8_t *pr2 = sess->cfg.is_initiator ? sess->server_r2 :
-						sess->client_r2;
-	memcpy(pr1, buf + pos, 32);
-	pos += 32;
-	memcpy(pr2, buf + pos, 32);
-	pos += 32;
+	pos += (sess->cfg.is_initiator ? 0u : 48u) + 32 + 32;
 
 	/* Options string: length-prefixed; skip (not validated) */
 	if (pos + 2 > n)
@@ -794,7 +765,8 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 }
 
 /* km2_read - read the peer's key_method_2 payload (see km2_read_buf);
- * the scratch buffer holds the peer's pre_master, wiped on every path. */
+ * the scratch buffer may hold the peer's credentials, wiped on every
+ * path. */
 static int km2_read(struct session *sess)
 {
 	uint8_t buf[KM2_BUF];
@@ -2072,11 +2044,6 @@ void session_free(struct session *sess)
 	/* BIOs are freed by SSL_free when owned by SSL */
 
 	/* key material and credentials must not linger in freed memory */
-	OPENSSL_cleanse(sess->pre_master, sizeof(sess->pre_master));
-	OPENSSL_cleanse(sess->client_r1, sizeof(sess->client_r1));
-	OPENSSL_cleanse(sess->client_r2, sizeof(sess->client_r2));
-	OPENSSL_cleanse(sess->server_r1, sizeof(sess->server_r1));
-	OPENSSL_cleanse(sess->server_r2, sizeof(sess->server_r2));
 	OPENSSL_cleanse(sess->auth_token, sizeof(sess->auth_token));
 	OPENSSL_cleanse(sess->auth_token_user, sizeof(sess->auth_token_user));
 	sess->auth_token_set = sess->auth_token_user_set = false;
