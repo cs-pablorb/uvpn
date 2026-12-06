@@ -4,6 +4,12 @@
 > uvpn is under active development and **not yet ready for production use**.
 > Its configuration, behaviour and wire features may change without notice.
 
+> [!IMPORTANT]
+> uvpn supports **only post-quantum key exchange**: TLS 1.3 with the hybrid
+> ML-KEM groups `X25519MLKEM768` or `SecP384r1MLKEM1024`. It cannot connect to
+> peers or servers that do not offer one of these groups, and there is no
+> option to fall back to a classical key exchange.
+
 uvpn is a minimal, mesh-capable OpenVPN-compatible VPN daemon. It runs the
 control channel (TLS handshake, key exchange, renegotiation) in userspace and
 hands the data channel to [libdco](https://github.com/clavenza/libdco): the
@@ -31,7 +37,12 @@ elsewhere.
 - Pushed addresses and routes, per-family `redirect-gateway`.
 - Managed-tun mode (`tun-fd`) for embedders that create the tun device
   themselves, such as Android.
-- OpenSSL 3 (default) or wolfSSL as the TLS and crypto backend.
+- **Post-quantum key exchange only**: TLS 1.3 with the hybrid ML-KEM groups
+  `X25519MLKEM768` or `SecP384r1MLKEM1024`; classical key exchange is refused.
+  Data keys come from the TLS keying-material exporter (EKM), with the legacy
+  TLS 1.0 PRF only for peers that lack EKM.
+- OpenSSL 3.5 or later (default) or wolfSSL 5.9.4 or later as the TLS and
+  crypto backend.
 
 ## Building
 
@@ -43,12 +54,14 @@ PKG_CONFIG_PATH=$PWD/../libdco/build/meson-uninstalled meson setup build
 ninja -C build
 ```
 
-Dependencies: meson, ninja, libdco and OpenSSL 3 (`libssl`, `libcrypto`).
+Dependencies: meson, ninja, libdco and OpenSSL 3.5 or later (`libssl`,
+`libcrypto`), which provides ML-KEM.
 
 To use wolfSSL (5.9.4 or later) instead, configure it with
-`--enable-openvpn --enable-aesctr`, plus `--enable-ed25519 --enable-certgen`
-for raw-key authentication and `--enable-aesni --enable-intelasm` (or
-`--enable-armasm`) for hardware AES, then:
+`--enable-openvpn --enable-aesctr --enable-curve25519 --enable-mlkem`, plus
+`--enable-ed25519 --enable-certgen` for raw-key authentication and
+`--enable-aesni --enable-intelasm` (or `--enable-armasm`) for hardware AES,
+then:
 
 ```sh
 meson setup build-wolf -Dcrypto=wolfssl
