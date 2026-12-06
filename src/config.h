@@ -62,6 +62,10 @@ struct conn_creds {
 	const char *tls_crypt; /* file or base64; NULL = inherit global */
 	uint8_t fps[MAX_FPS][32];
 	int fp_count; /* 0 = inherit the global peer-fingerprints */
+	/* this server's own auth-user-pass (file, or a nested inline block;
+	 * inline wins); both NULL = inherit the global credentials
+	 */
+	const char *auth_user_pass_file, *auth_user_pass_inline;
 };
 
 /*
@@ -126,6 +130,10 @@ struct args {
 	 */
 	const char *auth_user_pass_file;
 	const char *auth_user_pass_inline;
+	/* --auth-user-pass was given on the command line (strict: it then
+	 * requires --pull; from a config file it is ignored with a warning)
+	 */
+	bool auth_user_pass_cli;
 };
 
 /*
@@ -136,6 +144,14 @@ struct args {
  * Returns 0 on success, -1 on error (after printing a message).
  */
 int parse_args(int argc, char **argv, struct args *a);
+
+/*
+ * config_wipe_inline_creds - erase every inline <auth-user-pass> block of
+ * @a (global and per-<connection>) from the config buffer, which lives for
+ * the process lifetime, and drop the pointers.  Called once the
+ * credentials have been copied where they are used.
+ */
+void config_wipe_inline_creds(struct args *a);
 
 /*
  * config_load - parse an OpenVPN-style config file into @a.

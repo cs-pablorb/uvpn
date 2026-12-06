@@ -35,6 +35,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <openssl/ssl.h> /* OPENSSL_cleanse (OpenSSL and wolfSSL compat) */
+
 #include "libdco.h"
 #include "config.h"
 #include "clock.h"
@@ -69,6 +71,9 @@
 #define PREAUTH_PER_HOST 4
 #define PREAUTH_TIMEOUT 5 /* seconds */
 
+#define AUTH_USER_MAX 128
+#define AUTH_PASS_MAX 256
+
 /* ------------------------------------------------------------------ */
 /* Globals / signal handling                                            */
 /* ------------------------------------------------------------------ */
@@ -82,9 +87,13 @@ static volatile sig_atomic_t g_reload;
  */
 static int g_crresp_pipe[2] = { -1, -1 };
 
-/* auth-user-pass credentials, loaded once at startup (auth_creds_load) */
-static char g_auth_user[128];
-static char g_auth_pass[256];
+/* Global auth-user-pass credentials, loaded once at startup
+ * (auth_creds_load): the default for every pulled remote without its own
+ * <connection> credentials, kept for the process lifetime because every
+ * (re)connect of such a remote needs them, wiped when uvpn_main returns.
+ */
+static char g_auth_user[AUTH_USER_MAX];
+static char g_auth_pass[AUTH_PASS_MAX];
 
 static void on_signal(int sig)
 {
@@ -283,6 +292,11 @@ struct remote_slot {
 	const uint8_t (*fps)[32];
 	int fp_count;
 	struct tls_wrap_key initiator_key, responder_key;
+	/* auth-user-pass sent to this (pulled) server: its <connection>'s own
+	 * or the global one; empty = none.  Wiped by remote_free_creds.
+	 */
+	char auth_user[AUTH_USER_MAX];
+	char auth_pass[AUTH_PASS_MAX];
 };
 
 struct app_ctx {
@@ -334,6 +348,64 @@ static int find_free_remote(const struct app_ctx *ctx)
 		if (!ctx->remotes[i].used)
 			return i;
 	return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* auth-user-pass credentials (two lines: username, password)           */
+/* ------------------------------------------------------------------ */
+
+static void auth_creds_parse(const char *text, char *user, char *pass)
+{
+	/* first line: username, second line: password */
+	const char *nl = strchr(text, '\n');
+
+	if (!nl)
+		return;
+	size_t ulen = (size_t)(nl - text);
+
+	if (ulen >= AUTH_USER_MAX)
+		ulen = AUTH_USER_MAX - 1;
+	memcpy(user, text, ulen);
+	user[ulen] = '\0';
+
+	const char *pw = nl + 1;
+	size_t plen = strcspn(pw, "\r\n");
+
+	if (plen >= AUTH_PASS_MAX)
+		plen = AUTH_PASS_MAX - 1;
+	memcpy(pass, pw, plen);
+	pass[plen] = '\0';
+}
+
+/* Load credentials from @inline_text (wins) or @file into @user/@pass
+ * (AUTH_USER_MAX / AUTH_PASS_MAX).  Nothing configured is fine (0); a
+ * configured source yielding no username is an error. */
+static int auth_creds_load(const char *file, const char *inline_text,
+			   char *user, char *pass)
+{
+	if (inline_text) {
+		auth_creds_parse(inline_text, user, pass);
+	} else if (file) {
+		FILE *f = fopen(file, "r");
+		char buf[512];
+		size_t n;
+
+		if (!f) {
+			logmsg("uvpn: cannot open auth-user-pass file %s\n",
+			       file);
+			return -1;
+		}
+		n = fread(buf, 1, sizeof(buf) - 1, f);
+		fclose(f);
+		buf[n] = '\0';
+		auth_creds_parse(buf, user, pass);
+		OPENSSL_cleanse(buf, sizeof(buf));
+	}
+	if ((inline_text || file) && !user[0]) {
+		logmsg("uvpn: auth-user-pass: no credentials found (need two lines: user, pass)\n");
+		return -1;
+	}
+	return 0;
 }
 
 /*
@@ -408,6 +480,19 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 		return -1;
 	}
 
+	/* auth-user-pass: the connection's own, else the global default */
+	if (cc->auth_user_pass_inline || cc->auth_user_pass_file) {
+		if (auth_creds_load(cc->auth_user_pass_file,
+				    cc->auth_user_pass_inline, rs->auth_user,
+				    rs->auth_pass) < 0) {
+			logmsg("uvpn: %s: bad auth-user-pass\n", rs->label);
+			return -1;
+		}
+	} else {
+		memcpy(rs->auth_user, g_auth_user, sizeof(rs->auth_user));
+		memcpy(rs->auth_pass, g_auth_pass, sizeof(rs->auth_pass));
+	}
+
 	/* X.509 credential checks only apply in cert mode; raw-key (privkey)
 	 * authenticates with the global keypair + <peer> list, so a remote
 	 * carries no cert/key/ca of its own there.
@@ -466,6 +551,8 @@ static void remote_own_creds(struct remote_slot *rs)
 
 static void remote_free_creds(struct remote_slot *rs)
 {
+	OPENSSL_cleanse(rs->auth_user, sizeof(rs->auth_user));
+	OPENSSL_cleanse(rs->auth_pass, sizeof(rs->auth_pass));
 	if (!rs->owned)
 		return; /* startup creds live in the config buffer; never freed */
 	free((void *)rs->host);
@@ -574,8 +661,9 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.pull = rs != NULL,
 		.redirect_gw4 = ctx->args->redirect_gw4,
 		.redirect_gw6 = ctx->args->redirect_gw6,
-		.auth_user = g_auth_user[0] ? g_auth_user : NULL,
-		.auth_pass = g_auth_user[0] ? g_auth_pass : NULL,
+		/* credentials go to a server we pull from, nobody else */
+		.auth_user = rs && rs->auth_user[0] ? rs->auth_user : NULL,
+		.auth_pass = rs && rs->auth_user[0] ? rs->auth_pass : NULL,
 		.pre_activate = on_pre_activate,
 		.hook_arg = ctx,
 	};
@@ -889,6 +977,9 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 
 	/* Reconcile the inbound mesh trust set (add/revoke peers). */
 	reload_trust(ctx, &na);
+
+	/* added remotes copied their credentials; the rest never will */
+	config_wipe_inline_creds(&na);
 
 	/* A removal shrinks the tun's address/route set; the teardown above
 	 * already emitted the addr_del/route_del callbacks, so nudge the embedder
@@ -1448,61 +1539,11 @@ static void reap_dead_conns(struct app_ctx *ctx)
 /* auth-user-pass credentials (two lines: username, password)           */
 /* ------------------------------------------------------------------ */
 
-static void auth_creds_parse(const char *text)
-{
-	/* first line: username, second line: password */
-	const char *nl = strchr(text, '\n');
-
-	if (!nl)
-		return;
-	size_t ulen = (size_t)(nl - text);
-
-	if (ulen >= sizeof(g_auth_user))
-		ulen = sizeof(g_auth_user) - 1;
-	memcpy(g_auth_user, text, ulen);
-	g_auth_user[ulen] = '\0';
-
-	const char *pw = nl + 1;
-	size_t plen = strcspn(pw, "\r\n");
-
-	if (plen >= sizeof(g_auth_pass))
-		plen = sizeof(g_auth_pass) - 1;
-	memcpy(g_auth_pass, pw, plen);
-	g_auth_pass[plen] = '\0';
-}
-
-static int auth_creds_load(const struct args *a)
-{
-	if (a->auth_user_pass_inline) {
-		auth_creds_parse(a->auth_user_pass_inline);
-	} else if (a->auth_user_pass_file) {
-		FILE *f = fopen(a->auth_user_pass_file, "r");
-		char buf[512];
-		size_t n;
-
-		if (!f) {
-			logmsg("uvpn: cannot open auth-user-pass file %s\n",
-			       a->auth_user_pass_file);
-			return -1;
-		}
-		n = fread(buf, 1, sizeof(buf) - 1, f);
-		fclose(f);
-		buf[n] = '\0';
-		auth_creds_parse(buf);
-	}
-	if ((a->auth_user_pass_inline || a->auth_user_pass_file) &&
-	    !g_auth_user[0]) {
-		logmsg("uvpn: auth-user-pass: no credentials found (need two lines: user, pass)\n");
-		return -1;
-	}
-	return 0;
-}
-
 /* ------------------------------------------------------------------ */
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
 
-int uvpn_main(int argc, char **argv)
+static int uvpn_run(int argc, char **argv)
 {
 	struct args a;
 
@@ -1554,7 +1595,8 @@ int uvpn_main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal); /* re-read config + apply topology delta */
 
-	if (auth_creds_load(&a) < 0)
+	if (auth_creds_load(a.auth_user_pass_file, a.auth_user_pass_inline,
+			    g_auth_user, g_auth_pass) < 0)
 		return 1;
 
 	if (a.tun_fd >= 0) {
@@ -1630,6 +1672,8 @@ int uvpn_main(int argc, char **argv)
 		rs->used = true;
 		ctx.remote_count++;
 	}
+	/* every remote now holds its own copy of its credentials */
+	config_wipe_inline_creds(&a);
 
 	/* DCO callbacks.  data_tx is registered unconditionally: it only ever
 	 * fires for udco TCP peers (the kernel backend and UDP peers never call
@@ -2010,6 +2054,9 @@ int uvpn_main(int argc, char **argv)
 		close(g_crresp_pipe[0]);
 	if (g_crresp_pipe[1] >= 0)
 		close(g_crresp_pipe[1]);
+	/* a late uvpn_submit_cr_response must not write the user's answer
+	 * into whatever fd reuses the number */
+	g_crresp_pipe[0] = g_crresp_pipe[1] = -1;
 
 err_pull:
 	for (int i = 0; i < MAX_REMOTES; i++) {
@@ -2025,6 +2072,25 @@ err_udp:
 err_dco:
 	ldco_free(ctx.dco);
 	return 0;
+}
+
+/*
+ * Engine entry point (the daemon's main(), and the embedders' restartable
+ * engine thread).  The global credentials never outlive a run: they are
+ * wiped on entry (whatever a previous run left behind) and on every exit
+ * path, so a profile without auth-user-pass can never send the previous
+ * profile's credentials to a different server.
+ */
+int uvpn_main(int argc, char **argv)
+{
+	OPENSSL_cleanse(g_auth_user, sizeof(g_auth_user));
+	OPENSSL_cleanse(g_auth_pass, sizeof(g_auth_pass));
+
+	int ret = uvpn_run(argc, argv);
+
+	OPENSSL_cleanse(g_auth_user, sizeof(g_auth_user));
+	OPENSSL_cleanse(g_auth_pass, sizeof(g_auth_pass));
+	return ret;
 }
 
 /* Embedding API (JNI bridge): ask the main loop to exit cleanly — sessions

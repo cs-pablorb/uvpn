@@ -32,6 +32,8 @@
 #include <string.h>
 #include <strings.h>
 
+#include <openssl/ssl.h> /* OPENSSL_cleanse (OpenSSL and wolfSSL compat) */
+
 #include "config.h"
 #include "log.h"
 
@@ -571,6 +573,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 					cc->key_inline = bcontent;
 				else if (!strcmp(btag, "ca"))
 					cc->ca_inline = bcontent;
+				else if (!strcmp(btag, "auth-user-pass"))
+					cc->auth_user_pass_inline = bcontent;
 				else {
 					logmsg("config: <connection>: unsupported inline <%s> block\n",
 						btag);
@@ -643,6 +647,11 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				cc->ca_file = val;
 			} else if (!strcmp(l, "tls-crypt")) {
 				cc->tls_crypt = val;
+			} else if (!strcmp(l, "auth-user-pass")) {
+				/* bare form: credentials in a nested
+				 * <auth-user-pass> block */
+				if (*val)
+					cc->auth_user_pass_file = val;
 			} else if (!strcmp(l, "peer-fingerprint")) {
 				if (cc->fp_count >= MAX_FPS) {
 					logmsg("config: <connection>: too many peer-fingerprints (max %d)\n",
@@ -846,6 +855,20 @@ int config_load(const char *path, struct args *a)
 /* Command line                                                         */
 /* ------------------------------------------------------------------ */
 
+static void wipe_str(const char **s)
+{
+	if (*s) /* the config buffer is ours and writable */
+		OPENSSL_cleanse((char *)*s, strlen(*s));
+	*s = NULL;
+}
+
+void config_wipe_inline_creds(struct args *a)
+{
+	wipe_str(&a->auth_user_pass_inline);
+	for (int i = 0; i < a->connection_count; i++)
+		wipe_str(&a->connections[i].auth_user_pass_inline);
+}
+
 int parse_args(int argc, char **argv, struct args *a)
 {
 	memset(a, 0, sizeof(*a));
@@ -864,6 +887,9 @@ int parse_args(int argc, char **argv, struct args *a)
 
 		const char *opt = argv[i] + 2;
 		int used = apply_option(a, opt, argv + i + 1, argc - i - 1, 0);
+
+		if (!strcmp(opt, "auth-user-pass"))
+			a->auth_user_pass_cli = true;
 
 		/* On the command line (uvpn's own interface) an unknown
 		 * option is a typo, not a stock-config compatibility case, so
@@ -938,6 +964,29 @@ int parse_args(int argc, char **argv, struct args *a)
 			return -1;
 		}
 	}
+	/* auth-user-pass is for a server we pull from (stock refuses it
+	 * without pull, too): never sent to mesh peers.  A command-line typo
+	 * is fatal; in a (possibly third-party) config file it is ignored.
+	 */
+	bool any_conn_auth = false;
+
+	for (int i = 0; i < a->connection_count; i++)
+		if (a->connections[i].auth_user_pass_file ||
+		    a->connections[i].auth_user_pass_inline)
+			any_conn_auth = true;
+	if (!a->pull && (a->auth_user_pass_cli || a->auth_user_pass_file ||
+			 a->auth_user_pass_inline || any_conn_auth)) {
+		if (a->auth_user_pass_cli) {
+			logmsg("uvpn: --auth-user-pass requires --pull\n");
+			return -1;
+		}
+		logmsg("uvpn: warning: auth-user-pass without pull ignored (credentials are only sent to a server we pull from)\n");
+		config_wipe_inline_creds(a);
+		a->auth_user_pass_file = NULL;
+		for (int i = 0; i < a->connection_count; i++)
+			a->connections[i].auth_user_pass_file = NULL;
+	}
+
 	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull)
 		logmsg(
 			"uvpn: warning: no ifconfig — peers will have no route to this node\n");

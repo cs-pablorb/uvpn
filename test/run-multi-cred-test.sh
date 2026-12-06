@@ -3,15 +3,18 @@
 # run-multi-cred-test.sh — uvpn to TWO servers with PER-REMOTE credentials
 #
 # Like run-multi-server-test.sh, but each server demands a DIFFERENT client
-# identity and a DIFFERENT tls-crypt key, so a single global credential set
-# cannot satisfy both.  uvpn reaches both via two <connection> blocks, each
-# carrying its own cert/key, peer-fingerprint and tls-crypt:
+# identity, a DIFFERENT tls-crypt key and DIFFERENT auth-user-pass
+# credentials, so a single global credential set cannot satisfy both.  uvpn
+# reaches both via two <connection> blocks, each carrying its own cert/key,
+# peer-fingerprint, tls-crypt and auth-user-pass:
 #
-#   [uvpn-mc1] openvpn --server 10.95.0.0/24  cert S1, pins CL1, tls-crypt TC1
-#   [uvpn-mc2] openvpn --server 10.94.0.0/24  cert S2, pins CL2, tls-crypt TC2
+#   [uvpn-mc1] openvpn --server 10.95.0.0/24  cert S1, pins CL1, tls-crypt TC1,
+#                                             user1/pass1
+#   [uvpn-mc2] openvpn --server 10.94.0.0/24  cert S2, pins CL2, tls-crypt TC2,
+#                                             user2/pass2
 #   [uvpn-mcc] uvpn --pull, two <connection> blocks:
-#                  remote S1: cert CL1, pin S1, tls-crypt TC1
-#                  remote S2: cert CL2, pin S2, tls-crypt TC2
+#                  remote S1: cert CL1, pin S1, tls-crypt TC1, auth file
+#                  remote S2: cert CL2, pin S2, tls-crypt TC2, inline auth
 #
 # Certs are self-signed (EC P-256) and pinned by fingerprint both ways; CL1
 # is trusted ONLY by S1, CL2 ONLY by S2, and TC1 != TC2.  All credentials
@@ -20,7 +23,9 @@
 # Checks performed:
 #   1. both tunnels up simultaneously, each on its own identity + tls-crypt
 #   2. bidirectional data plane on both tunnels
-#   3. negative control: the SAME uvpn run with a SINGLE global credential
+#   3. each server was offered only its own username (per-<connection>
+#      auth-user-pass: no server sees another server's credentials)
+#   4. negative control: the SAME uvpn run with a SINGLE global credential
 #      set (CL1 + TC1) and two bare remotes reaches only S1 — S2 rejects the
 #      wrong client fingerprint and tls-crypt key.  This proves the
 #      per-<connection> credentials in (1) are what made both tunnels work.
@@ -222,9 +227,24 @@ setup_namespaces() {
 # Start the endpoints                                                  #
 # ------------------------------------------------------------------ #
 
-# start_server <bin> <ns> <net> <srv-cert> <client-fp> <tc-key> <logfile>
+# write_verify <n>: auth-user-pass-verify script for server n — accepts only
+# user<n>/pass<n> and records every username offered in seen<n>
+write_verify() {
+    cat > "$CRED_DIR/verify$1.sh" <<EOF
+#!/bin/sh
+u=\$(sed -n 1p "\$1"); p=\$(sed -n 2p "\$1")
+echo "\$u" >> "$CRED_DIR/seen$1"
+[ "\$u" = user$1 ] && [ "\$p" = pass$1 ]
+EOF
+    chmod 755 "$CRED_DIR/verify$1.sh"
+    : > "$CRED_DIR/seen$1"
+}
+
+# start_server <bin> <ns> <net> <srv-cert> <client-fp> <tc-key> <logfile> <n>
 start_server() {
-    local bin=$1 ns=$2 net=$3 srv=$4 clfp=$5 tc=$6 log=$7
+    local bin=$1 ns=$2 net=$3 srv=$4 clfp=$5 tc=$6 log=$7 n=$8
+
+    write_verify "$n"
 
     ip netns exec "$ns" "$bin" \
         --dev tun0 --dev-type tun \
@@ -237,6 +257,8 @@ start_server() {
         --peer-fingerprint "$clfp" \
         --tls-crypt "$CRED_DIR/$tc.key" \
         --data-ciphers AES-256-GCM \
+        --auth-user-pass-verify "$CRED_DIR/verify$n.sh" via-file \
+        --script-security 2 \
         --keepalive 2 10 \
         --reneg-sec 0 \
         --disable-dco \
@@ -246,10 +268,10 @@ start_server() {
 
 start_servers() {
     echo "[multi-cred] Starting S1 (cert s1, pins cl1, tls-crypt tc1)..."
-    start_server "$OPENVPN_BIN"  "$S1_NS" 10.95.0.0 s1 "$(fp cl1)" tc1 "$S1_LOG"
+    start_server "$OPENVPN_BIN"  "$S1_NS" 10.95.0.0 s1 "$(fp cl1)" tc1 "$S1_LOG" 1
     S1_PID=$!
     echo "[multi-cred] Starting S2 (cert s2, pins cl2, tls-crypt tc2)..."
-    start_server "$OPENVPN_BIN2" "$S2_NS" 10.94.0.0 s2 "$(fp cl2)" tc2 "$S2_LOG"
+    start_server "$OPENVPN_BIN2" "$S2_NS" 10.94.0.0 s2 "$(fp cl2)" tc2 "$S2_LOG" 2
     S2_PID=$!
     echo "[multi-cred] Server PIDs: S1=$S1_PID S2=$S2_PID"
 }
@@ -259,7 +281,9 @@ write_conn_config() {
     CONF="$CRED_DIR/uvpn-conn.conf"
     # Two <connection> blocks covering BOTH credential forms: S1 references
     # its cert/key by file path, S2 carries them as nested inline <cert>/<key>
-    # blocks (no files) — the Android/inline case.
+    # blocks (no files) — the Android/inline case.  Likewise for
+    # auth-user-pass: a file for S1, a nested inline block for S2.
+    printf 'user1\npass1\n' > "$CRED_DIR/auth1.txt"
     cat > "$CONF" <<EOF
 dev tun0
 port $VPN_PORT
@@ -273,6 +297,7 @@ cert $CRED_DIR/cl1.crt
 key $CRED_DIR/cl1.key
 peer-fingerprint SHA256:$(fp s1)
 tls-crypt $CRED_DIR/tc1.key
+auth-user-pass $CRED_DIR/auth1.txt
 </connection>
 
 <connection>
@@ -285,6 +310,11 @@ $(cat "$CRED_DIR/cl2.crt")
 <key>
 $(cat "$CRED_DIR/cl2.key")
 </key>
+auth-user-pass
+<auth-user-pass>
+user2
+pass2
+</auth-user-pass>
 </connection>
 EOF
 }
@@ -340,6 +370,13 @@ data_plane_check() {
     ping_tunnel "$CLI_NS" "$S2_VPN" 3 && ping_tunnel "$S2_NS" "$C2_VPN" 3 \
         || { echo "[multi-cred] ERROR: S2 tunnel broken"; return 1; }
     echo "[multi-cred] S2 tunnel OK (cl2/s2/tc2)."
+
+    echo "[multi-cred] --- Per-server auth-user-pass ---"
+    [ "$(sort -u "$CRED_DIR/seen1")" = user1 ] \
+        || { echo "[multi-cred] ERROR: S1 was offered: $(sort -u "$CRED_DIR/seen1" | tr '\n' ' ')"; return 1; }
+    [ "$(sort -u "$CRED_DIR/seen2")" = user2 ] \
+        || { echo "[multi-cred] ERROR: S2 was offered: $(sort -u "$CRED_DIR/seen2" | tr '\n' ' ')"; return 1; }
+    echo "[multi-cred] Each server got only its own credentials."
 }
 
 # Negative control: prove the per-<connection> creds are what made both work.
@@ -364,6 +401,7 @@ negative_control() {
             --peer-fingerprint "SHA256:$(fp s1)" \
             --peer-fingerprint "SHA256:$(fp s2)" \
             --tls-crypt "$CRED_DIR/tc1.key" \
+            --auth-user-pass "$CRED_DIR/auth1.txt" \
             --pull \
             --keepalive 2 10 \
             --reneg-sec 0 \
