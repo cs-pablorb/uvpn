@@ -16,7 +16,10 @@
 #   2. server-driven renegotiations succeed using the PUSHED TOKEN: the
 #      verify script must have run exactly ONCE (token renegs bypass it),
 #      the session must not bounce, and the tunnel must still work
-#   3. wrong credentials are rejected: uvpn reports AUTH_FAILED and never
+#   3. the credentials stay with the server: an inbound mesh peer of the
+#      pulling uvpn (a second uvpn dialing its --port) completes a session
+#      but never receives them (it would log "sent auth-user-pass")
+#   4. wrong credentials are rejected: uvpn reports AUTH_FAILED and never
 #      gets a data plane
 #
 # Runs UNPRIVILEGED (unshare -r -m -n).
@@ -64,16 +67,19 @@ AUTH_PASS=testpass
 
 SRV_LOG="/tmp/uvpn-auth-srv-$$.log"
 CLI_LOG="/tmp/uvpn-auth-cli-$$.log"
+MESH_LOG="/tmp/uvpn-auth-mesh-$$.log"
 VERIFY="/tmp/uvpn-auth-verify-$$.sh"
 COUNTER="/tmp/uvpn-auth-count-$$"
 CREDS="/tmp/uvpn-auth-creds-$$"
 SRV_PID=""
 CLI_PID=""
+MESH_PID=""
 
 cleanup() {
     local rc=$?
 
     [ -n "$CLI_PID" ] && kill "$CLI_PID" 2>/dev/null || true
+    [ -n "$MESH_PID" ] && kill "$MESH_PID" 2>/dev/null || true
     [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null || true
     sleep 0.3
     ip netns del "$SRV_NS" 2>/dev/null || true
@@ -85,8 +91,9 @@ cleanup() {
         echo "[auth] ✗ FAILED (exit code $rc)"
         echo; echo "=== server log (tail) ==="; tail -25 "$SRV_LOG" 2>/dev/null || true
         echo; echo "=== uvpn log (tail) ==="; tail -25 "$CLI_LOG" 2>/dev/null || true
+        echo; echo "=== mesh peer log (tail) ==="; tail -25 "$MESH_LOG" 2>/dev/null || true
     fi
-    rm -f "$SRV_LOG" "$CLI_LOG" "$VERIFY" "$COUNTER" "$CREDS"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$MESH_LOG" "$VERIFY" "$COUNTER" "$CREDS"
     exit $rc
 }
 trap cleanup EXIT
@@ -203,9 +210,40 @@ ip netns exec "$CLI_NS" ping -c3 -W2 -i0.3 "$SRV_VPN" >/dev/null \
     || { echo "[auth] ERROR: tunnel dead after rekeys"; exit 1; }
 echo "[auth] $rekeys rekeys completed on the pushed token (verify script ran once); tunnel OK."
 
+# --- phase 3: credentials never reach a mesh peer --------------------- #
+# A uvpn mesh peer next to the server (own port, nodeB identity, which the
+# pulling uvpn trusts) dials the pulling uvpn's --port.  As the responder of
+# that session the pulling uvpn used to put its server credentials into the
+# key_method_2 it sends; the peer logs it if any arrive.
+echo "[auth] Starting a mesh peer dialing the pulling uvpn..."
+ip netns exec "$SRV_NS" "$UVPN" \
+    --port $((VPN_PORT + 1)) --dev tun1 \
+    --ifconfig 10.96.0.9 \
+    --remote "$CLI_TRANSPORT" "$VPN_PORT" \
+    --tls-crypt "$CERTS_DIR/tc.key" \
+    --cert "$CERTS_DIR/nodeB.crt" \
+    --key "$CERTS_DIR/nodeB.key" \
+    --peer-fingerprint "$(cat "$CERTS_DIR/nodeA.fp")" \
+    --keepalive 2 10 \
+    >>"$MESH_LOG" 2>&1 &
+MESH_PID=$!
+deadline=$(( $(date +%s) + CONNECT_TIMEOUT ))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    grep -Eq 'peer [0-9]+ .* is up' "$MESH_LOG" && break
+    sleep 1
+done
+grep -Eq 'peer [0-9]+ .* is up' "$MESH_LOG" \
+    || { echo "[auth] ERROR: mesh peer never came up"; exit 1; }
+if grep -q "sent auth-user-pass credentials" "$MESH_LOG"; then
+    echo "[auth] ERROR: the pulling uvpn sent its server credentials to a mesh peer"
+    exit 1
+fi
+kill "$MESH_PID" 2>/dev/null || true; MESH_PID=""
+echo "[auth] Mesh peer connected without receiving the credentials."
+
 kill "$CLI_PID" 2>/dev/null || true; sleep 1; CLI_PID=""
 
-# --- phase 3: wrong credentials ---------------------------------------- #
+# --- phase 4: wrong credentials ---------------------------------------- #
 echo "[auth] Restarting uvpn with a wrong password..."
 start_client "wrong-$AUTH_PASS"
 

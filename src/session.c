@@ -290,9 +290,11 @@ static const char *occ_proto(const struct session *sess)
  *   [len(2,BE)=0][len(2,BE)=0]     empty username + password
  *   [len(2,BE)][peer_info]         length includes the NUL
  */
-static int km2_write(struct session *sess)
+/* key_method_2 payload scratch size (both directions) */
+#define KM2_BUF 1024
+
+static int km2_write_buf(struct session *sess, uint8_t *buf)
 {
-	uint8_t buf[1024];
 	size_t pos = 0;
 
 	/* km2 introducer: literal uint32 zero + key-method byte */
@@ -335,7 +337,7 @@ static int km2_write(struct session *sess)
 	uint16_t opts_len = (uint16_t)(strlen(opts) + 1); /* include NUL */
 	uint16_t opts_net = htons(opts_len);
 
-	if (pos + 2 + opts_len > sizeof(buf))
+	if (pos + 2 + opts_len > KM2_BUF)
 		return -1;
 	memcpy(buf + pos, &opts_net, 2);
 	pos += 2;
@@ -352,12 +354,20 @@ static int km2_write(struct session *sess)
 	const char *pass = sess->auth_token_set ? sess->auth_token :
 						  sess->cfg.auth_pass;
 
+	/* Only a server we pull from gets credentials (stock: auth-user-pass
+	 * requires pull) — never a mesh peer, whichever side initiated.
+	 * main.c already hands them to pull sessions only; this keeps a
+	 * misconfigured caller from leaking them.
+	 */
+	if (!sess->cfg.pull || !sess->cfg.is_initiator)
+		user = pass = NULL;
+
 	for (int cred = 0; cred < 2; cred++) {
 		const char *v = cred == 0 ? user : pass;
 		uint16_t vlen = v ? (uint16_t)(strlen(v) + 1) : 0;
 		uint16_t vnet = htons(vlen);
 
-		if (pos + 2 + vlen > sizeof(buf))
+		if (pos + 2 + vlen > KM2_BUF)
 			return -1;
 		memcpy(buf + pos, &vnet, 2);
 		pos += 2;
@@ -426,7 +436,7 @@ static int km2_write(struct session *sess)
 	uint16_t pi_len = (uint16_t)(pi + 1); /* include NUL */
 	uint16_t pi_net = htons(pi_len);
 
-	if (pos + 2 + pi_len > sizeof(buf))
+	if (pos + 2 + pi_len > KM2_BUF)
 		return -1;
 	memcpy(buf + pos, &pi_net, 2);
 	pos += 2;
@@ -436,6 +446,17 @@ static int km2_write(struct session *sess)
 	int ret = SSL_write(sess->ssl, buf, (int)pos);
 
 	return (ret > 0) ? 0 : -1;
+}
+
+/* km2_write - send our key_method_2 payload; the scratch buffer holds
+ * pre_master and the credentials, so it is wiped on every path. */
+static int km2_write(struct session *sess)
+{
+	uint8_t buf[KM2_BUF];
+	int ret = km2_write_buf(sess, buf);
+
+	OPENSSL_cleanse(buf, sizeof(buf));
+	return ret;
 }
 
 /*
@@ -584,10 +605,9 @@ static int vpn_claim_resolve(struct session *sess, struct vpn_claim *c)
  * KM2_ERR.  WANT_MORE is decided here, at the SSL_read() call, with that
  * call's own return value (the only correct input to SSL_get_error()).
  */
-static int km2_read(struct session *sess)
+static int km2_read_buf(struct session *sess, uint8_t *buf)
 {
-	uint8_t buf[1024];
-	int ret = SSL_read(sess->ssl, buf, sizeof(buf));
+	int ret = SSL_read(sess->ssl, buf, KM2_BUF);
 
 	if (ret <= 0) {
 		int err = SSL_get_error(sess->ssl, ret);
@@ -638,8 +658,10 @@ static int km2_read(struct session *sess)
 		return -1;
 	pos += opts_len;
 
-	/* Username and password: length-prefixed, empty (len 0) unless the
-	 * peer uses auth-user-pass, which we ignore either way
+	/* Username and password: length-prefixed, empty (len 0, or just the
+	 * NUL) unless the peer uses auth-user-pass, which we never verify.  A
+	 * peer that sends them anyway is leaking a secret meant for a server:
+	 * say so (without logging it).
 	 */
 	for (int i = 0; i < 2; i++) {
 		if (pos + 2 > n)
@@ -651,6 +673,9 @@ static int km2_read(struct session *sess)
 		l = ntohs(l);
 		if (l > n - pos)
 			return -1;
+		if (i == 0 && l > 1 && buf[pos])
+			plogmsg(sess->peer_name,
+				"peer sent auth-user-pass credentials (ignored)\n");
 		pos += l;
 	}
 
@@ -737,6 +762,17 @@ static int km2_read(struct session *sess)
 	}
 
 	return 0;
+}
+
+/* km2_read - read the peer's key_method_2 payload (see km2_read_buf);
+ * the scratch buffer holds the peer's pre_master, wiped on every path. */
+static int km2_read(struct session *sess)
+{
+	uint8_t buf[KM2_BUF];
+	int ret = km2_read_buf(sess, buf);
+
+	OPENSSL_cleanse(buf, sizeof(buf));
+	return ret;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1914,6 +1950,16 @@ void session_free(struct session *sess)
 		sess->ssl_ctx = NULL;
 	}
 	/* BIOs are freed by SSL_free when owned by SSL */
+
+	/* key material and credentials must not linger in freed memory */
+	OPENSSL_cleanse(sess->pre_master, sizeof(sess->pre_master));
+	OPENSSL_cleanse(sess->client_r1, sizeof(sess->client_r1));
+	OPENSSL_cleanse(sess->client_r2, sizeof(sess->client_r2));
+	OPENSSL_cleanse(sess->server_r1, sizeof(sess->server_r1));
+	OPENSSL_cleanse(sess->server_r2, sizeof(sess->server_r2));
+	OPENSSL_cleanse(sess->auth_token, sizeof(sess->auth_token));
+	OPENSSL_cleanse(sess->auth_token_user, sizeof(sess->auth_token_user));
+	sess->auth_token_set = sess->auth_token_user_set = false;
 }
 
 /* ------------------------------------------------------------------ */
