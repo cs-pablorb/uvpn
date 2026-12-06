@@ -17,7 +17,8 @@
 #   3. the data plane works both directions (exercises the udco data_tx
 #      path: encrypted data packets are framed onto the TCP stream)
 #   4. an in-band rekey (reneg-sec) does not bounce the session
-#   5. crash + reconnect: killing the listener drops A's connection
+#   5. an idle-connection flood from one host is capped and reaped
+#   6. crash + reconnect: killing the listener drops A's connection
 #      (TCP EOF/error), and A reconnects with backoff once B is back
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
@@ -199,6 +200,29 @@ rekey_check() {
     echo "[tcp] Session survived the rekey."
 }
 
+# Idle-connection flood: 20 TCP connections from one host that never send
+# a byte.  B must cap the unauthenticated sessions per host, reap the idle
+# ones after a few seconds, and keep the live tunnel untouched.
+slowloris_check() {
+    echo "[tcp] Opening 20 idle TCP connections to B..."
+    ip netns exec "$A_NS" python3 -c '
+import socket, sys, time
+socks = []
+for _ in range(20):
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+    socks.append(s)
+time.sleep(7)
+' "$B_XPORT" "$VPN_PORT"
+    b_alive || return 1
+    grep -q 'too many unauthenticated sessions' "$B_LOG" \
+        || { echo "[tcp] ERROR: idle connections were not capped per host"; return 1; }
+    grep -q 'sent nothing valid, dropped' "$B_LOG" \
+        || { echo "[tcp] ERROR: idle connections were not reaped"; return 1; }
+    ip netns exec "$A_NS" ping -c2 -W2 -i0.3 "$B_VPN" >/dev/null \
+        || { echo "[tcp] ERROR: tunnel broken by idle connections"; return 1; }
+    echo "[tcp] Idle connections capped and reaped; tunnel unaffected."
+}
+
 reconnect_check() {
     echo
     echo "[tcp] --- Crash + reconnect: kill the listener, A must recover ---"
@@ -238,5 +262,6 @@ wait_for_tunnel
 route_checks
 data_plane
 rekey_check
+slowloris_check
 reconnect_check
 data_plane

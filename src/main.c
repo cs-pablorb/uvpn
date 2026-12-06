@@ -60,6 +60,15 @@
 #define BACKOFF_INITIAL 1 /* reconnect backoff, seconds            */
 #define BACKOFF_MAX 60
 
+/* Inbound (responder) sessions are admitted before the peer has proven
+ * anything, so they are rationed: at most PREAUTH_PER_HOST not yet
+ * authenticated ones per source host, and one that has not delivered a
+ * single valid control packet within PREAUTH_TIMEOUT (an idle TCP
+ * connection) is reaped.  See admit_responder().
+ */
+#define PREAUTH_PER_HOST 4
+#define PREAUTH_TIMEOUT 5 /* seconds */
+
 /* ------------------------------------------------------------------ */
 /* Globals / signal handling                                            */
 /* ------------------------------------------------------------------ */
@@ -1064,6 +1073,72 @@ static bool on_shared_socket(const struct app_ctx *ctx, int slot)
 	       s->cfg.udp_fd == ctx->udp_fd;
 }
 
+static bool sockaddr_same_host(const struct sockaddr_storage *a,
+			       const struct sockaddr *b)
+{
+	int fa, fb;
+	const uint8_t *ipa, *ipb;
+	size_t la, lb;
+	uint16_t pa, pb;
+
+	sockaddr_norm((const struct sockaddr *)a, &fa, &ipa, &la, &pa);
+	sockaddr_norm(b, &fb, &ipb, &lb, &pb);
+	return fa == fb && la == lb && memcmp(ipa, ipb, la) == 0;
+}
+
+/* A responder session still short of an authenticated peer (TLS
+ * handshake not completed yet) */
+static bool session_preauth(const struct session *s)
+{
+	return !s->cfg.is_initiator && s->state < SESS_KEY_EXCHANGE;
+}
+
+/*
+ * May a new inbound session from @src take a slot?  Two rations keep
+ * unauthenticated peers from starving the table:
+ *
+ * - every configured remote that is currently down keeps a slot in
+ *   reserve, so inbound traffic can never block our own (re)connects;
+ * - at most PREAUTH_PER_HOST sessions per source host may be awaiting
+ *   authentication at once (a TCP connection flood from one host, or a
+ *   tls-crypt key holder spraying resets).
+ */
+static bool admit_responder(const struct app_ctx *ctx,
+			    const struct sockaddr *src)
+{
+	int free_slots = 0, reserved = 0, preauth = 0;
+
+	for (int i = 0; i < MAX_SESSIONS; i++) {
+		const struct session *s = ctx->slots[i];
+
+		if (!s)
+			free_slots++;
+		else if (session_preauth(s) &&
+			 sockaddr_same_host(&s->cfg.peer_addr, src))
+			preauth++;
+	}
+	for (int i = 0; i < MAX_REMOTES; i++)
+		if (ctx->remotes[i].used && ctx->remotes[i].slot < 0)
+			reserved++;
+
+	static time_t last_log; /* rate-limit: a flood must not flood the log */
+	bool log = now_secs() != last_log;
+
+	if (free_slots <= reserved) {
+		if (log)
+			logmsg("uvpn: session table full (%d, %d reserved for remotes), dropping inbound peer\n",
+			       MAX_SESSIONS, reserved);
+	} else if (preauth >= PREAUTH_PER_HOST) {
+		if (log)
+			logmsg("uvpn: too many unauthenticated sessions from one host, dropping inbound peer\n");
+	} else {
+		return true;
+	}
+	if (log)
+		last_log = now_secs();
+	return false;
+}
+
 static int slot_of_session(const struct app_ctx *ctx,
 			   const struct session *sess)
 {
@@ -1196,6 +1271,9 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 			     &scratch_len) < 0)
 		return -1;
 
+	if (!admit_responder(ctx, src))
+		return -1;
+
 	/* UDP responder: rides the shared datagram socket (no conn).  TCP
 	 * responders are created from accept() instead, with their own conn.
 	 */
@@ -1288,6 +1366,11 @@ static void accept_tcp(struct app_ctx *ctx)
 		if (r < 0) { /* -EAGAIN (drained) or a fatal accept error */
 			free(conn);
 			return;
+		}
+		if (!admit_responder(ctx, (struct sockaddr *)&conn->peer)) {
+			conn_free(conn);
+			free(conn);
+			continue;
 		}
 		/* session_create takes ownership of conn (frees it on failure) */
 		session_create(ctx, false, (struct sockaddr *)&conn->peer,
@@ -1796,11 +1879,16 @@ int uvpn_main(int argc, char **argv)
 			}
 
 			/* Failed or stalled sessions */
-			if (s->state == SESS_ERROR ||
+			bool idle = !s->cfg.is_initiator &&
+				    s->state == SESS_INIT &&
+				    now - s->created_at >= PREAUTH_TIMEOUT;
+
+			if (s->state == SESS_ERROR || idle ||
 			    session_handshake_stalled(s, now,
 						      HANDSHAKE_TIMEOUT)) {
 				const char *why =
 					s->state == SESS_ERROR ? "failed" :
+					idle ? "sent nothing valid, dropped" :
 					s->pending_auth_until ?
 						"off-band auth timed out" :
 						"timed out during handshake";
