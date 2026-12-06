@@ -123,6 +123,19 @@ direction. This means a mis-delivered packet (wrong peer, wrong direction)
 fails authentication and is dropped, which is what makes the crypto-free demux
 safe.
 
+The 8-byte packet-id (32-bit counter + 32-bit timestamp, stock's "long form")
+is authenticated by the tag and **replay-checked** on receive
+(`tls_crypt_replay_check`/`_update`, a per-session window modelled on stock's
+`packet_id_test`: 64 ids of reordering per timestamp epoch, a newer epoch
+resets, an older one and id 0 are rejected). The check runs right after unwrap,
+before the ACK block, the SOFT_RESET handler and the peer-address float, so a
+captured packet re-injected later (an old SOFT_RESET, a control packet from a
+spoofed address) is dropped. As in stock, the sender fixes the timestamp when
+its stream starts, and the stream spans the whole session, rekeys included.
+Once learned, the peer's session id is fixed: the tls-crypt key is shared by
+every session, so a packet authenticating says nothing about which session it
+belongs to, and one carrying another sender session id is dropped.
+
 **Reliability** (`reliable.c`) is a small ARQ: each control packet gets a
 packet-id, sits in a bounded send window, and is retransmitted with exponential
 backoff until ACKed. ACKs (up to 8) are piggybacked on outgoing control
@@ -197,19 +210,50 @@ bytes 1..8):
 1. match a known peer by **session-id** (survives a peer address float);
 2. else match by **normalized source address** (`sockaddr_norm` folds
    `::ffff:a.b.c.d` to plain IPv4 so a resolved `--remote` matches the
-   kernel-reported mapped form);
-3. else, if the packet is a `HARD_RESET_CLIENT_V2`, **create a responder
-   session** (recycling the slot if the same address presents a *new*
-   session-id, which means the peer restarted);
+   kernel-reported mapped form), considering only *nascent* sessions on the
+   shared socket whose peer session id is not known yet (an initiator awaiting
+   `HARD_RESET_SERVER`, a simultaneous open);
+3. else, if the packet is a `HARD_RESET_CLIENT_V2`, verify it under the
+   responder tls-crypt key and, if it authenticates and the admission rules
+   below allow, **create a responder session**;
 4. else drop.
 
 `tls_crypt_unwrap` fails closed, so a packet that reaches the wrong session by
 address is dropped at authentication. This is what lets the demux stay
-crypto-free.
+crypto-free — with one exception: nothing is ever *created* for an
+unauthenticated packet, so a keyless attacker spoofing resets from many
+addresses allocates nothing.
+
+**Session takeover.** A `HARD_RESET_CLIENT_V2` with a new session id from the
+address of a live session usually means the peer restarted, but it may as well
+be a replay of a recorded reset, so it never tears the live session down. The
+new session handshakes alongside, and only once it has fully authenticated does
+`on_pre_activate` (the `session_cfg.pre_activate` hook, called right before a
+session installs its keys and routes on its initial negotiation) retire the
+stale session with the same transport address — the way stock promotes an
+untrusted session. A newcomer claiming the VPN IP of another live session is
+treated the same way if both authenticated as the same identity (the peer back
+from a new address or TCP connection) and rejected otherwise. When a retired
+session belonged to an initiated remote, the remote adopts the newcomer instead
+of reconnecting (a reconnect would just make the far end supersede its own
+session in turn).
 
 **Session table.** A fixed 32-slot array of `struct session *` (`MAX_SESSIONS`).
 A monotonic counter `next_peer_id` (starts at 1, 24-bit wire field) assigns each
-session a locally-unique DCO peer-id.
+session a locally-unique DCO peer-id. Inbound sessions are admitted before the
+peer has proven anything, so they are rationed (`admit_responder`): every
+configured remote that is down keeps a slot in reserve (inbound peers can never
+block our own reconnects), at most `PREAUTH_PER_HOST` (4) sessions per source
+host may be awaiting authentication, and an inbound session that has not
+delivered a single valid control packet within `PREAUTH_TIMEOUT` (5s, an idle
+TCP connection) is reaped.
+
+**Timers.** Every timeout, retransmission, backoff and cadence runs on
+`now_secs()` (`clock.h`), i.e. `CLOCK_BOOTTIME`: monotonic, so wall-clock steps
+(NTP, RTC) neither mass-reap sessions nor freeze reaping, and still counting
+across system suspend, so after a resume a stalled handshake is reaped and a due
+reconnect fires immediately. Only the tls-crypt packet-id timestamp, a wire
+field, is wall-clock time.
 
 **Reconnect.** Initiated remotes reconnect with exponential backoff
 (`BACKOFF_INITIAL` 1s, doubling, capped at `BACKOFF_MAX` 60s, reset on ACTIVE).
@@ -247,6 +291,15 @@ Each side announces, in its key_method_2 peer-info block (`session.c`,
   handshake but has no data-plane reachability, unless a static fallback is
   configured (the optional second argument to `--ifconfig` / `--ifconfig-ipv6`).
 
+  Since a claimed address becomes a route on our tun, claims are vetted before
+  anything is installed (`vpn_claim_resolve`): never a non-unicast/special
+  address nor one of our own; in raw-key mode a `<peer>` block may pin the
+  addresses its peer may claim (`vpn-ip`, one per family, authoritative like
+  WireGuard's AllowedIPs); no two live sessions may hold the same address (see
+  [session takeover](#mainc-sockets-demux-the-session-table-reconnect)); and a
+  rekey must announce the same addresses and authenticate the same identity as
+  the initial negotiation.
+
 IPv6 is first-class throughout: the transport endpoint and each inner VPN
 address are independent, and a session may carry a v4 address, a v6 address, or
 both. Fully IPv6-only meshes work (no IPv4 anywhere).
@@ -273,12 +326,18 @@ accept state, restart both reliability streams, reset the handshake-age clock,
 and re-handle the triggering reset as a server. Exactly one side flips, so both
 converge on a single session.
 
-The crucial detail: this decision is made from the **cleartext** outer header
-(opcode + sender session id, the same bytes the demux reads) **before**
-`tls_crypt_unwrap`. It has to be, because the triggering packet will not decrypt
-under the client-direction key until the winner has flipped to the responder
-key. `tls_wrap_key_initiator`/`tls_wrap_key_responder` in `session_cfg` carry
-both directions so the flip needs no help from `main.c`.
+The crucial detail: this decision is reached **before** the regular
+`tls_crypt_unwrap`, because the triggering packet will not decrypt under the
+client-direction key until the winner has flipped to the responder key. The
+tie-break reads the cleartext outer header (opcode + sender session id), but the
+flip is never acted on unauthenticated: the peer's `HARD_RESET_CLIENT_V2` is
+wrapped with the initiator-direction key, whose decrypt half is our responder
+key's, so it is first verified under `wrap_key_responder` and ignored if it does
+not authenticate (otherwise one spoofed datagram could flip an initiator into a
+role the real peer's reply no longer decrypts under). Pull sessions never flip:
+a server never sends `HARD_RESET_CLIENT_V2`.
+`tls_wrap_key_initiator`/`tls_wrap_key_responder` in `session_cfg` carry both
+directions so the flip needs no help from `main.c`.
 
 ```
   Node A (sid=0x5...)              Node B (sid=0x9...)
@@ -409,7 +468,8 @@ Two mutually exclusive modes:
   *any* entry; `verify_peer_fingerprint_cb`) and/or `--ca`.
 - **Raw key (WireGuard-style)** a node authenticates with a raw **Ed25519**
   keypair given as base64 (`rawkey.c`). It sets its own `privkey`/`pubkey` and
-  lists each trusted peer as a `<peer>` block (`name` + `pubkey`). The control
+  lists each trusted peer as a `<peer>` block (`name` + `pubkey`, plus optional
+  `vpn-ip` lines pinning the VPN addresses that peer may claim). The control
   channel is still OpenVPN TLS, so the keypair is wrapped in an **in-memory
   self-signed certificate** (never on disk, never a trust anchor);
   `verify_peer_rawkey_cb` pins the peer's presented public key (its canonical
