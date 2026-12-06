@@ -28,6 +28,7 @@
 
 #include "config.h" /* struct peer_id (raw-key trusted peers) */
 #include "libdco.h"
+#include "clock.h"
 #include "log.h"
 #include "platform.h"
 #include "rawkey.h"
@@ -960,7 +961,7 @@ static int session_activate(struct session *sess)
 		     0);
 
 	sess->state = SESS_ACTIVE;
-	sess->keys_installed_at = time(NULL);
+	sess->keys_installed_at = now_secs();
 	trace("STATE: -> ACTIVE (keys installed, key_id %u)", sess->key_id);
 	if (sess->rekeying) {
 		sess->rekeying = false;
@@ -985,7 +986,7 @@ static void send_push_request(struct session *sess)
 		flush_tls_output(sess);
 		trace("TX PUSH_REQUEST");
 	}
-	sess->last_push_req = time(NULL);
+	sess->last_push_req = now_secs();
 }
 
 /*
@@ -1648,7 +1649,7 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 	sess->redirect_gw4 = cfg->redirect_gw4;
 	sess->redirect_gw6 = cfg->redirect_gw6;
 	sess->state = SESS_INIT;
-	sess->created_at = time(NULL);
+	sess->created_at = now_secs();
 	format_peer_name(sess);
 
 	/* Select the tls-crypt key matching our starting role; a later
@@ -1868,7 +1869,7 @@ static void handle_pull_messages(struct session *sess)
 			   (rec[12] == '\0' || rec[12] == ',')) {
 			int secs = pending_auth_secs(rec);
 
-			sess->pending_auth_until = time(NULL) + secs;
+			sess->pending_auth_until = now_secs() + secs;
 			if (sess->state != SESS_AUTH_PENDING) {
 				trace("STATE: PULL -> AUTH_PENDING (%ds)", secs);
 				sess->state = SESS_AUTH_PENDING;
@@ -1891,7 +1892,7 @@ static void handle_pull_messages(struct session *sess)
 					 * INFO_PRE, so pending_auth_until is
 					 * already set; fall back to the default
 					 * window if it somehow is not. */
-					time_t nowt = time(NULL);
+					time_t nowt = now_secs();
 					unsigned tsecs =
 					    sess->pending_auth_until > nowt
 					    ? (unsigned)(sess->pending_auth_until
@@ -2060,7 +2061,7 @@ static int rekey_begin(struct session *sess)
 {
 	sess->key_id = next_key_id(sess->key_id);
 	sess->rekeying = true;
-	sess->created_at = time(NULL); /* restart the handshake-age timeout */
+	sess->created_at = now_secs(); /* restart the handshake-age timeout */
 	/* renegs skip the pull/auth exchange; clear any pending-auth state */
 	sess->pending_auth_until = 0;
 	sess->auth_pending_reported = false;
@@ -2253,7 +2254,7 @@ static void session_become_responder(struct session *sess)
 		return;
 	}
 	sess->state = SESS_INIT;
-	sess->created_at = time(NULL); /* fresh handshake-age budget */
+	sess->created_at = now_secs(); /* fresh handshake-age budget */
 }
 
 /*
@@ -2454,7 +2455,7 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 
 void session_tick(struct session *sess)
 {
-	time_t now = time(NULL);
+	time_t now = now_secs();
 
 	/* Retransmit overdue send-window entries */
 	struct rel_entry *e;

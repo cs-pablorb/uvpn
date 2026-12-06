@@ -37,6 +37,7 @@
 
 #include "libdco.h"
 #include "config.h"
+#include "clock.h"
 #include "log.h"
 #include "platform.h"
 #include "proto.h"
@@ -626,7 +627,7 @@ static void schedule_reconnect(struct app_ctx *ctx, int slot)
 	struct remote_slot *rs = &ctx->remotes[r];
 
 	rs->slot = -1;
-	rs->retry_at = time(NULL) + rs->backoff;
+	rs->retry_at = now_secs() + rs->backoff;
 	plogmsg(rs->label, "will reconnect in %ds\n", rs->backoff);
 	rs->backoff = rs->backoff * 2 > BACKOFF_MAX ? BACKOFF_MAX :
 						      rs->backoff * 2;
@@ -719,7 +720,7 @@ static void reload_add_remote(struct app_ctx *ctx, const struct conn_creds *cc,
 
 	plogmsg(rs->label, "reload: added\n");
 	if (remote_connect(ctx, idx) < 0)
-		rs->retry_at = time(NULL) + rs->backoff;
+		rs->retry_at = now_secs() + rs->backoff;
 }
 
 static bool fp_present(const uint8_t (*fps)[32], int n, const uint8_t *fp)
@@ -1511,7 +1512,7 @@ int uvpn_main(int argc, char **argv)
 		if (remote_connect(&ctx, i) < 0) {
 			/* schedule a retry rather than aborting */
 			ctx.remotes[i].retry_at =
-				time(NULL) + ctx.remotes[i].backoff;
+				now_secs() + ctx.remotes[i].backoff;
 			plogmsg(ctx.remotes[i].label,
 				"initial connect failed, retrying\n");
 		}
@@ -1685,7 +1686,7 @@ int uvpn_main(int argc, char **argv)
 		}
 
 		/* Per-second housekeeping */
-		time_t now = time(NULL);
+		time_t now = now_secs();
 
 		for (int i = 0; i < MAX_SESSIONS; i++) {
 			struct session *s = ctx.slots[i];

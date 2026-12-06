@@ -6,9 +6,12 @@
  * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <arpa/inet.h>
 #include <string.h>
 
+#include "clock.h"
 #include "reliable.h"
 
 void reliable_init(struct reliable *rel)
@@ -42,7 +45,7 @@ int reliable_enqueue(struct reliable *rel, const uint8_t *buf, size_t len,
 		e->len = len;
 		memcpy(e->buf, buf, len);
 		e->timeout = REL_INITIAL_TIMEOUT;
-		e->next_retx = time(NULL) + e->timeout;
+		e->next_retx = now_secs() + e->timeout;
 		return (int)e->packet_id;
 	}
 	return -1; /* window full */
