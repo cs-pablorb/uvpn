@@ -494,6 +494,13 @@ are used in place (no copies). Notable rules:
   `<peer-fingerprint>` (one per line), `<peer>` (raw-key), and `<connection>`
   (per-remote). `<auth-user-pass>` (two lines: user, pass) is a uvpn extension.
   Inline material takes precedence over the corresponding path option.
+- **`auth-user-pass`** requires `pull`, as in stock (an error on the command
+  line; ignored with a warning in a config file), and its credentials only ever
+  go to a server we pull from — never to a mesh peer. A `<connection>` may carry
+  its own (`auth-user-pass FILE` or a nested `<auth-user-pass>` block), so each
+  server gets only its own; each remote resolves and keeps a private copy, the
+  inline text is erased from the config buffer once copied, and the global
+  credentials are wiped whenever `uvpn_main` starts or returns.
 - **Strictness differs by source.** The command line is strict: an unknown
   `--opt` is a typo and aborts. A config file is lenient: any option uvpn does
   not implement is skipped with a warning, as are unknown inline blocks and
