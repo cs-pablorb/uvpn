@@ -66,7 +66,7 @@ device carries every session, mesh peer and pulled server alike.
 | `src/config.c/.h` | option parsing (CLI + OpenVPN-style config file with inline blocks); owns `struct args` |
 | `src/reliable.c/.h` | ARQ windows + exponential retransmission for control packets; piggybacked ACKs |
 | `src/tls_wrap.c/.h` | tls-crypt (AES-256-CTR + HMAC-SHA256 SIV) wrapping of every control packet; directional keys |
-| `src/crypto.c/.h` | TLS-1.0 PRF key expansion for peers without EKM, and the data-key split (AES-256-GCM keys + nonce tails) |
+| `src/crypto.c/.h` | data-key split of the exported key material (AES-256-GCM keys + nonce tails) |
 | `src/rawkey.c/.h` | WireGuard-style raw Ed25519 authentication (in-memory self-signed certs) |
 | `src/platform.c/.h` | `struct platform_ops`: tun/route/DNS effects, shelled to `ip(8)` by default, delegated to an embedder in managed-tun mode |
 | `src/proto.h` | opcodes and packet-header helpers |
@@ -76,11 +76,10 @@ device carries every session, mesh peer and pulled server alike.
 
 uvpn has no client/server split. `session_cfg.is_initiator` (`session.h`) is
 the single bit that decides everything: the **HARD_RESET sender** is OpenVPN's
-"client" for every protocol and crypto purpose. That means the initiator owns
-`pre_master`, fills the client random slots (the responder fills the server
-slots), maps its own session id to `client_sid` and the peer's to `server_sid`,
-takes the client side of `key_material_split`, uses the client-direction
-tls-crypt key, and drives TLS in connect state. The responder is the mirror.
+"client" for every protocol and crypto purpose. That means the initiator sends
+the `pre_master` wire field, takes the client side of `key_material_split`,
+uses the client-direction tls-crypt key, and drives TLS in connect state. The
+responder is the mirror.
 
 One process runs both roles at once: it is initiator toward each `--remote` and
 responder toward anyone who connects in. So the SSL context is built with the
@@ -162,11 +161,12 @@ once the handshake completes. Each handshake logs its TLS version and group.
 **key_method_2** (`session.c`, `km2_write`/`km2_read`; `crypto.c`) is the stock
 OpenVPN framing: `[u32 0][u8 2]`, then `pre_master` (initiator only), two random
 blocks, and length-prefixed options / username / password / peer-info strings.
-Data keys come from the TLS keying-material exporter (EKM, label
-`EXPORTER-OpenVPN-datakeys`) whenever the peer supports it: a p2p peer that
-sets `IV_PROTO_TLS_KEY_EXPORT` (bit 3, value 8), or a server that pushes `key-derivation tls-ekm` or
-`protocol-flags ... tls-ekm`. Peers without EKM fall back to the TLS 1.0 PRF
-(`crypto.c`, `tls1_prf`: P_MD5 XOR P_SHA1). Either way, `key_material_split`
+Data keys always come from the TLS keying-material exporter (EKM, label
+`EXPORTER-OpenVPN-datakeys`); the `pre_master` and random blocks are sent only
+because the framing requires them. EKM is mandatory: a p2p peer must set
+`IV_PROTO_NCP_P2P` and `IV_PROTO_TLS_KEY_EXPORT` (bit 3, value 8) on the initial
+negotiation, and a pulled server must push `key-derivation tls-ekm` or
+`protocol-flags ... tls-ekm`; anything else is refused. `key_material_split`
 lays the result out as `struct key2`: the AEAD key is the
 first 32 bytes of each cipher block and the nonce tail is the first 8 bytes of
 each HMAC block, which is exactly what DCO's AES-256-GCM expects. The peer-info
@@ -402,9 +402,8 @@ attribute is simply omitted.
 ```
 
 The shared main socket is reused only for mesh/responder sessions and for the
-stock-p2p fallback, where `rx_id = tx_id =` the p2p peer-id (exporter-derived
-with EKM, else `OPENVPN_P2P_PEER_ID`, `0x76706e`, "vpn"); at most one such peer
-per instance, since they share that socket.
+stock-p2p fallback, where `rx_id = tx_id =` the p2p peer-id derived from the
+TLS exporter; at most one such peer per instance, since they share that socket.
 
 ### The pull exchange and deferred key install
 
@@ -544,19 +543,18 @@ ignores both; the Android JNI bridge forwards stats to the app UI.
 
 The control channel is byte-compatible with stock OpenVPN 2.6+, so any of these
 must change only in lockstep with stock's `ssl.c`/`crypto.c`: the key_method_2
-framing, the EKM labels and the TLS 1.0 PRF fallback, the `struct key2`
-data-key layout, and
-tls-crypt's direction mapping (server encrypts with `keys[0]`).
+framing, the EKM labels, the `struct key2` data-key layout, and tls-crypt's
+direction mapping (server encrypts with `keys[0]`).
 
 uvpn interoperates with a stock p2p TLS listener (`--tls-server` without
 `--mode server`) and with regular `--mode server` servers via `--pull`. Two
 fallbacks cover stock's missing uvpn extensions: a peer that announces no
 `IV_ID` is matched/stamped with the p2p DATA_V2 peer-id an OpenVPN-compatible
-peer uses: derived from the exporter label `EXPORTER-OpenVPN-p2p-peerid` when
-both sides use EKM, the fixed `OPENVPN_P2P_PEER_ID` otherwise, and a peer that
-announces no `IV_IPV4` gets its VPN IP from the optional second `--ifconfig` argument (OpenVPN p2p "local remote"
-semantics). `IV_PROTO=174` (DATA_V2 + REQUEST_PUSH + TLS_KEY_EXPORT + NCP_P2P +
-CC_EXIT_NOTIFY) makes the peer enable DATA_V2 with that peer-id in p2p mode.
+peer uses, derived from the exporter label `EXPORTER-OpenVPN-p2p-peerid`, and
+a peer that announces no `IV_IPV4` gets its VPN IP from the optional second
+`--ifconfig` argument (OpenVPN p2p "local remote" semantics). `IV_PROTO=174`
+(DATA_V2 + REQUEST_PUSH + TLS_KEY_EXPORT + NCP_P2P + CC_EXIT_NOTIFY) makes the
+peer enable DATA_V2 with that peer-id in p2p mode.
 
 Not supported: net30 topology, TCP, compression.
 
