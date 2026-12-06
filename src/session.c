@@ -2200,6 +2200,17 @@ static int session_check_identity(struct session *sess)
 	return 0;
 }
 
+/* Name of the key-exchange group the handshake settled on */
+static const char *tls_group_name(SSL *ssl)
+{
+#ifdef UVPN_WOLFSSL
+	const char *name = wolfSSL_get_curve_name(ssl);
+#else
+	const char *name = SSL_get0_group_name(ssl);
+#endif
+	return name ? name : "unknown";
+}
+
 static void drive_state_machine(struct session *sess)
 {
 	int ssl_ret;
@@ -2228,6 +2239,10 @@ static void drive_state_machine(struct session *sess)
 				snprintf(sess->peer_name,
 					 sizeof(sess->peer_name), "%s",
 					 sess->matched_peer_name);
+
+			plogmsg(sess->peer_name, "%s, key exchange %s\n",
+				SSL_get_version(sess->ssl),
+				tls_group_name(sess->ssl));
 
 			if (sess->cfg.is_initiator) {
 				/* The initiator writes key material first */
