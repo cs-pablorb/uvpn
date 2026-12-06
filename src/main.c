@@ -479,6 +479,8 @@ static void remote_free_creds(struct remote_slot *rs)
  * the session owns @conn; on failure session_create frees it.
  * Returns the slot index, -1 on error.
  */
+static int on_pre_activate(struct session *sess, void *arg);
+
 static int session_create(struct app_ctx *ctx, bool is_initiator,
 			  const struct sockaddr *peer, socklen_t plen,
 			  int remote, struct conn *conn)
@@ -565,6 +567,8 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.redirect_gw6 = ctx->args->redirect_gw6,
 		.auth_user = g_auth_user[0] ? g_auth_user : NULL,
 		.auth_pass = g_auth_user[0] ? g_auth_pass : NULL,
+		.pre_activate = on_pre_activate,
+		.hook_arg = ctx,
 	};
 	memcpy(&cfg.peer_addr, peer, plen);
 
@@ -1048,6 +1052,78 @@ static bool sockaddr_equal(const struct sockaddr_storage *a, socklen_t alen,
 	return fa == fb && la == lb && pa == pb && memcmp(ipa, ipb, la) == 0;
 }
 
+/* True if the session in @slot rides the shared UDP socket, i.e. its
+ * datagrams are demuxed by session id / source address (not a pulled
+ * remote's own socket, not a TCP connection).
+ */
+static bool on_shared_socket(const struct app_ctx *ctx, int slot)
+{
+	const struct session *s = ctx->slots[slot];
+
+	return s && !ctx->conns[slot] && ctx->udp_fd >= 0 &&
+	       s->cfg.udp_fd == ctx->udp_fd;
+}
+
+static int slot_of_session(const struct app_ctx *ctx,
+			   const struct session *sess)
+{
+	for (int i = 0; i < MAX_SESSIONS; i++)
+		if (ctx->slots[i] == sess)
+			return i;
+	return -1;
+}
+
+/*
+ * session_cfg.pre_activate hook: @sess has just fully authenticated on
+ * its initial negotiation and is about to install its keys and routes.
+ *
+ * Session takeover: any other session on the shared socket with the same
+ * peer transport address is a stale predecessor — the peer restarted and
+ * re-initiated with a new session id — and is retired now, before the
+ * newcomer's DCO peer, VPN IPs and routes go in.  Deferring this to the
+ * point of authentication (rather than acting on the bare
+ * HARD_RESET_CLIENT, see demux()) means neither a spoofed nor a replayed
+ * reset can kill a live session.
+ *
+ * If the predecessor was an initiated remote's session, the remote adopts
+ * the newcomer instead of reconnecting: the peer is already up, and a
+ * reconnect would only make the far end supersede its session in turn.
+ */
+static int on_pre_activate(struct session *sess, void *arg)
+{
+	struct app_ctx *ctx = arg;
+	int self = slot_of_session(ctx, sess);
+
+	if (self < 0 || !on_shared_socket(ctx, self))
+		return 0;
+
+	for (int i = 0; i < MAX_SESSIONS; i++) {
+		struct session *old = ctx->slots[i];
+
+		if (i == self || !old || !on_shared_socket(ctx, i) ||
+		    !sockaddr_equal(&old->cfg.peer_addr, old->cfg.peer_addrlen,
+				    (const struct sockaddr *)&sess->cfg.peer_addr,
+				    sess->cfg.peer_addrlen))
+			continue;
+
+		int r = slot_of_remote(ctx, i);
+
+		plogmsg(old->peer_name,
+			"peer %u superseded by authenticated session %u (peer restart)\n",
+			old->cfg.dco_peer_id, sess->cfg.dco_peer_id);
+		session_destroy(ctx, i, false);
+		if (r >= 0) {
+			if (slot_of_remote(ctx, self) < 0) {
+				ctx->remotes[r].slot = self;
+				ctx->remotes[r].retry_at = 0;
+			} else {
+				schedule_reconnect(ctx, i);
+			}
+		}
+	}
+	return 0;
+}
+
 /*
  * Find the session a datagram belongs to, or create a responder
  * session for a fresh HARD_RESET.  Returns the slot index or -1.
@@ -1075,42 +1151,50 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 			return i;
 	}
 
-	/* 2. Match by source address (nascent handshake, sid not yet known) */
+	/* 2. Match by source address: a nascent handshake whose peer sid is
+	 * not known yet (an initiator awaiting HARD_RESET_SERVER, or a
+	 * simultaneous open).  Only sessions on this shared socket qualify —
+	 * pulled remotes and TCP peers have their own transport.  A session
+	 * with a known sid is never matched here: anything from it carries
+	 * that sid and was matched in step 1.
+	 */
 	int addr_slot = -1;
 
 	for (int i = 0; i < MAX_SESSIONS; i++) {
 		struct session *s = ctx->slots[i];
 
-		if (s && sockaddr_equal(&s->cfg.peer_addr, s->cfg.peer_addrlen,
-					src, srclen)) {
+		if (s && !s->peer_session_id_known &&
+		    on_shared_socket(ctx, i) &&
+		    sockaddr_equal(&s->cfg.peer_addr, s->cfg.peer_addrlen, src,
+				   srclen)) {
 			addr_slot = i;
 			break;
 		}
 	}
 
-	if (opcode != P_CONTROL_HARD_RESET_CLIENT_V2)
+	if (addr_slot >= 0 || opcode != P_CONTROL_HARD_RESET_CLIENT_V2)
 		return addr_slot; /* -1 = stray packet, dropped by caller */
 
 	/*
-	 * HARD_RESET_CLIENT_V2 from this address.
+	 * A HARD_RESET_CLIENT_V2 for no known session: a new inbound peer,
+	 * or a known one that restarted (new sid from the same address).
 	 *
-	 * - matching slot with an unknown peer sid: same nascent handshake
-	 *   retransmitting — deliver to it.
-	 * - matching slot with a DIFFERENT known sid (checked in step 1):
-	 *   the remote restarted — recycle the old session.
-	 * - no slot: brand-new inbound connection.
+	 * Nothing so far was authenticated, so verify the packet under the
+	 * responder tls-crypt key before committing any state: otherwise a
+	 * keyless attacker could fill the session table with spoofed resets,
+	 * one per source address.  A session an authentic reset seems to
+	 * supersede is NOT torn down here either — the reset may be a replay
+	 * of a recorded one.  The new session runs its handshake alongside,
+	 * and only once it has fully authenticated does on_pre_activate()
+	 * retire the old one (the way stock promotes an untrusted session).
 	 */
-	if (addr_slot >= 0) {
-		struct session *s = ctx->slots[addr_slot];
+	uint8_t scratch[MAX_PKT_SIZE];
+	size_t scratch_len;
 
-		if (!s->peer_session_id_known)
-			return addr_slot;
-
-		logmsg(
-			"uvpn: peer restart detected, recycling session\n");
-		session_destroy(ctx, addr_slot, false);
-		schedule_reconnect(ctx, addr_slot);
-	}
+	if (len > sizeof(scratch) + TLS_CRYPT_OVERHEAD ||
+	    tls_crypt_unwrap(&ctx->responder_key, buf, len, scratch,
+			     &scratch_len) < 0)
+		return -1;
 
 	/* UDP responder: rides the shared datagram socket (no conn).  TCP
 	 * responders are created from accept() instead, with their own conn.

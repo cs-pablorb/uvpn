@@ -92,6 +92,11 @@ int tls_wrap_key_load_both_auto(const char *param,
  */
 int tls_wrap_genkey_main(void);
 
+/* Wire bytes tls-crypt adds around a payload: opcode/key_id (1),
+ * session id (8), packet-id (8), auth tag (32).
+ */
+#define TLS_CRYPT_OVERHEAD 49
+
 /*
  * tls-crypt packet-id (the 8-byte "long form" of stock OpenVPN): a 32-bit
  * counter followed by a 32-bit timestamp, both authenticated by the tag.

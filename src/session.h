@@ -27,6 +27,7 @@
 typedef struct ldco_context ldco_context_t;
 struct peer_id; /* config.h: a trusted raw-key peer (name + pubkey) */
 struct conn; /* transport.h: a session's UDP/TCP link */
+struct session;
 
 /* ------------------------------------------------------------------ */
 /* Session configuration (caller fills in before session_init())        */
@@ -146,10 +147,21 @@ struct session_cfg {
 	 */
 	bool redirect_gw4;
 	bool redirect_gw6;
+
+	/* Called once per session, on the initial negotiation only, when the
+	 * peer has fully authenticated (TLS + key_method_2, and PUSH_REPLY in
+	 * pull mode) and right before its keys, VPN IPs and routes are
+	 * installed.  The owner uses it to retire a session this one
+	 * supersedes (a peer restart) and to veto conflicting claims: a
+	 * negative return fails the session instead of activating it.
+	 * NULL = no hook.
+	 */
+	int (*pre_activate)(struct session *sess, void *arg);
+	void *hook_arg;
 };
 
 /* ------------------------------------------------------------------ */
-/* Session state machine                                                */
+/* Session state machine                                              */
 /* ------------------------------------------------------------------ */
 
 /* Seconds a session may sit in the handshake before being reaped; also the

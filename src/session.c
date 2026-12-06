@@ -952,6 +952,10 @@ static int install_keys(struct session *sess)
 
 static int session_activate(struct session *sess)
 {
+	if (!sess->rekeying && sess->cfg.pre_activate &&
+	    sess->cfg.pre_activate(sess, sess->cfg.hook_arg) < 0)
+		return -1;
+
 	if (install_keys(sess) < 0)
 		return -1;
 
@@ -2335,10 +2339,10 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 
 	if (len < 1 + SESSION_ID_SIZE)
 		return 0;
-	/* The tls-crypt wire overhead is 49 bytes; anything larger than
-	 * MAX_PKT_SIZE + 49 cannot be ours and would overflow plain[].
+	/* Anything larger than MAX_PKT_SIZE plus the tls-crypt overhead
+	 * cannot be ours and would overflow plain[].
 	 */
-	if (len > MAX_PKT_SIZE + 49) {
+	if (len > MAX_PKT_SIZE + TLS_CRYPT_OVERHEAD) {
 		trace("RX DROP: oversized datagram (wire=%zu)", len);
 		return 0;
 	}
