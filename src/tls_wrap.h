@@ -93,6 +93,51 @@ int tls_wrap_key_load_both_auto(const char *param,
 int tls_wrap_genkey_main(void);
 
 /*
+ * tls-crypt packet-id (the 8-byte "long form" of stock OpenVPN): a 32-bit
+ * counter followed by a 32-bit timestamp, both authenticated by the tag.
+ *
+ * Send side: like stock, the timestamp is the wall-clock time the stream
+ * started and stays constant for the stream's lifetime (one per session,
+ * across rekeys); it only moves (forward) if the counter would wrap.  A
+ * per-packet timestamp would make the receiver treat a packet reordered
+ * across a second boundary as a replay.
+ */
+struct tls_crypt_pid {
+	uint32_t id; /* last id sent; the first packet carries 1 */
+	uint32_t time; /* 0 = not started yet */
+};
+
+/*
+ * Receive-side replay protection for one peer's tls-crypt stream, after
+ * stock's packet_id_test()/packet_id_add() in backtrack mode: ids within
+ * a timestamp epoch must be new, and may arrive reordered by up to
+ * TLS_CRYPT_REPLAY_WINDOW; a newer timestamp starts a fresh epoch, an
+ * older one is rejected; id 0 is never valid.
+ */
+#define TLS_CRYPT_REPLAY_WINDOW 64
+
+struct tls_crypt_replay {
+	bool init;
+	uint32_t time; /* current epoch */
+	uint32_t id; /* highest id seen in the epoch */
+	uint64_t seen; /* bit n set: id - n already accepted */
+};
+
+/*
+ * tls_crypt_replay_check - true if the packet-id of the (already
+ * authenticated) tls-crypt packet @pkt is fresh for @rec.  Does not
+ * record it; call tls_crypt_replay_update() once the packet is accepted.
+ * @pkt_len must be at least the minimum tls-crypt packet size, which a
+ * successful tls_crypt_unwrap() guarantees.
+ */
+bool tls_crypt_replay_check(const struct tls_crypt_replay *rec,
+			    const uint8_t *pkt, size_t pkt_len);
+
+/* tls_crypt_replay_update - record @pkt's packet-id as seen in @rec. */
+void tls_crypt_replay_update(struct tls_crypt_replay *rec,
+			     const uint8_t *pkt);
+
+/*
  * tls_crypt_wrap - encrypt and authenticate a control packet.
  *
  * Input layout expected in @plain / @plain_len:
@@ -102,11 +147,11 @@ int tls_wrap_genkey_main(void);
  *   [opcode/key_id (1)] [session_id (8)] [packet_id (8)]
  *   [auth_tag (32)] [encrypted payload]
  *
- * The packet-ID counter @pid is incremented on each call.
+ * @pid is advanced on each call (see struct tls_crypt_pid).
  *
  * Returns number of bytes written to @out, or -1 on error.
  */
-int tls_crypt_wrap(struct tls_wrap_key *key, uint64_t *pid,
+int tls_crypt_wrap(struct tls_wrap_key *key, struct tls_crypt_pid *pid,
 		   const uint8_t *plain, size_t plain_len, uint8_t *out,
 		   size_t out_max);
 

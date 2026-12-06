@@ -2244,7 +2244,12 @@ static void session_become_responder(struct session *sess)
 {
 	sess->cfg.is_initiator = false;
 	sess->cfg.wrap_key = sess->cfg.wrap_key_responder;
-	sess->wrap_pid = 0;
+	/* wrap_pid carries on: the peer never accepted anything we sent
+	 * under the initiator key, and a restarted counter would replay ids.
+	 * Nothing from the peer was accepted yet either (it could not
+	 * decrypt for us as a fellow initiator).
+	 */
+	memset(&sess->wrap_replay, 0, sizeof(sess->wrap_replay));
 
 	reliable_init(&sess->rel_send);
 	reliable_init(&sess->rel_recv);
@@ -2354,14 +2359,32 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 		return 0;
 	}
 
-	/* Record the peer session ID from the outer (cleartext) header */
-	if (!sess->peer_session_id_known ||
+	/* The peer's session id is fixed once learned: a packet from any
+	 * other session belongs elsewhere (the tls-crypt key is shared by
+	 * every session, so authenticating proves nothing about which one).
+	 */
+	if (sess->peer_session_id_known &&
 	    memcmp(sess->peer_session_id, peer_sid, SESSION_ID_SIZE) != 0) {
+		trace("RX DROP: foreign peer session id");
+		return 0;
+	}
+
+	/* Replay protection: an authentic but already-seen packet (captured
+	 * and re-injected, possibly from another address) must not reach
+	 * the reliability layer, a SOFT_RESET handler or the address float.
+	 */
+	if (!tls_crypt_replay_check(&sess->wrap_replay, buf, len)) {
+		trace("RX DROP: tls-crypt replay");
+		return 0;
+	}
+	tls_crypt_replay_update(&sess->wrap_replay, buf);
+
+	if (!sess->peer_session_id_known) {
 		memcpy(sess->peer_session_id, peer_sid, SESSION_ID_SIZE);
 		sess->peer_session_id_known = true;
 	}
 
-	/* Remember peer address in case it floated */
+	/* Remember peer address in case it floated (fresh packets only) */
 	if (src && srclen <= sizeof(sess->cfg.peer_addr)) {
 		memcpy(&sess->cfg.peer_addr, src, srclen);
 		sess->cfg.peer_addrlen = srclen;

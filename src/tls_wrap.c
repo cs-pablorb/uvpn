@@ -379,7 +379,7 @@ static int hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *data1,
 /* Wrap / unwrap                                                        */
 /* ------------------------------------------------------------------ */
 
-int tls_crypt_wrap(struct tls_wrap_key *key, uint64_t *pid,
+int tls_crypt_wrap(struct tls_wrap_key *key, struct tls_crypt_pid *pid,
 		   const uint8_t *plain, size_t plain_len, uint8_t *out,
 		   size_t out_max)
 {
@@ -400,11 +400,20 @@ int tls_crypt_wrap(struct tls_wrap_key *key, uint64_t *pid,
 	const uint8_t *header = plain;
 	const uint8_t *payload = plain + 1 + SESSION_ID_SIZE;
 
-	/* Build packet ID: 4-byte counter + 4-byte timestamp (network order) */
+	/* Build packet ID: 4-byte counter + 4-byte timestamp (network order).
+	 * The timestamp is fixed when the stream starts (see struct
+	 * tls_crypt_pid); a counter wrap moves to a new, later epoch.
+	 */
 	uint8_t pid_buf[PID_SIZE];
-	(*pid)++;
-	uint32_t id_net = htonl((uint32_t)(*pid & 0xFFFFFFFF));
-	uint32_t ts_net = htonl((uint32_t)time(NULL));
+
+	if (!pid->time)
+		pid->time = (uint32_t)time(NULL);
+	if (++pid->id == 0) {
+		pid->time++;
+		pid->id = 1;
+	}
+	uint32_t id_net = htonl(pid->id);
+	uint32_t ts_net = htonl(pid->time);
 
 	memcpy(pid_buf, &id_net, 4);
 	memcpy(pid_buf + 4, &ts_net, 4);
@@ -470,4 +479,67 @@ int tls_crypt_unwrap(struct tls_wrap_key *key, const uint8_t *pkt,
 
 	*plain_len = ciph_len;
 	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Replay protection                                                    */
+/* ------------------------------------------------------------------ */
+
+static void replay_pid_get(const uint8_t *pkt, uint32_t *id, uint32_t *time)
+{
+	const uint8_t *p = pkt + 1 + SESSION_ID_SIZE;
+
+	*id = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
+	      (uint32_t)p[2] << 8 | p[3];
+	*time = (uint32_t)p[4] << 24 | (uint32_t)p[5] << 16 |
+		(uint32_t)p[6] << 8 | p[7];
+}
+
+bool tls_crypt_replay_check(const struct tls_crypt_replay *rec,
+			    const uint8_t *pkt, size_t pkt_len)
+{
+	uint32_t id, time;
+
+	if (pkt_len < MIN_CRYPT_PKT)
+		return false;
+	replay_pid_get(pkt, &id, &time);
+
+	if (id == 0)
+		return false;
+	if (!rec->init || time > rec->time)
+		return true; /* first packet, or a new epoch */
+	if (time < rec->time)
+		return false; /* epoch went backwards */
+	if (id > rec->id)
+		return true;
+
+	uint32_t diff = rec->id - id;
+
+	if (diff >= TLS_CRYPT_REPLAY_WINDOW)
+		return false; /* too old to tell: reject */
+	return !(rec->seen & ((uint64_t)1 << diff));
+}
+
+void tls_crypt_replay_update(struct tls_crypt_replay *rec, const uint8_t *pkt)
+{
+	uint32_t id, time;
+
+	replay_pid_get(pkt, &id, &time);
+
+	if (!rec->init || time > rec->time) {
+		rec->init = true;
+		rec->time = time;
+		rec->id = id;
+		rec->seen = 1;
+	} else if (id > rec->id) {
+		uint32_t shift = id - rec->id;
+
+		rec->seen = shift >= TLS_CRYPT_REPLAY_WINDOW ?
+				    0 :
+				    rec->seen << shift;
+		rec->seen |= 1;
+		rec->id = id;
+	} else if (rec->id - id < TLS_CRYPT_REPLAY_WINDOW) {
+		rec->seen |= (uint64_t)1 << (rec->id - id);
+	}
 }
