@@ -235,7 +235,7 @@ echo
 echo "[managed-tun] --- Traffic counters ---"
 stats_ok=0
 for _ in $(seq 1 6); do
-    line=$(grep "managed-tun: stats " "$CLI_LOG" | tail -1)
+    line=$(grep "managed-tun: stats " "$CLI_LOG" | tail -1 || true)
     if [ -n "$line" ]; then
         rxb=$(echo "$line" | sed -n 's/.*rx_bytes=\([0-9]*\).*/\1/p')
         txb=$(echo "$line" | sed -n 's/.*tx_bytes=\([0-9]*\).*/\1/p')
