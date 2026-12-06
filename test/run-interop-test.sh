@@ -12,10 +12,10 @@
 #                                (initiates the connection)
 #
 # Since stock announces no IV_ID / IV_IPV4, this exercises uvpn's
-# interop fallbacks: the p2p DATA_V2 peer-id (derived from the TLS
-# exporter with EKM, 0x76706e without) and the static peer VPN IP from "ifconfig LOCAL PEER".  Addressing is
-# configured statically and compatibly on both sides (stock p2p
-# "--ifconfig local remote", mirrored on uvpn).
+# interop fallbacks: the p2p DATA_V2 peer-id derived from the TLS
+# exporter and the static peer VPN IP from "ifconfig LOCAL PEER".
+# Addressing is configured statically and compatibly on both sides
+# (stock p2p "--ifconfig local remote", mirrored on uvpn).
 #
 # Checks performed:
 #   1. handshake completes on both sides (TLS + key_method_2 interop)

@@ -3,9 +3,9 @@
 # run-pq-test.sh — post-quantum key exchange is the only accepted path
 #
 # uvpn accepts nothing but TLS 1.3 with the hybrid ML-KEM groups
-# X25519MLKEM768 and SecP384r1MLKEM1024, and derives data keys from the
-# TLS keying-material exporter (EKM) when the peer supports it.  A
-# reference OpenVPN-compatible p2p peer is restricted in turn to:
+# X25519MLKEM768 and SecP384r1MLKEM1024, and derives data keys only from
+# the TLS keying-material exporter (EKM).  A reference OpenVPN-compatible
+# p2p peer is restricted in turn to:
 #
 #   default groups             -> accepted, X25519MLKEM768 + EKM, and
 #                                 every rekey stays post-quantum
@@ -180,8 +180,6 @@ expect_accept() {
         { echo "[pq] ERROR: expected key exchange $group"; return 1; }
     grep -q "data keys from TLS-EKM" "$CLI_LOG" ||
         { echo "[pq] ERROR: data keys not derived via EKM"; return 1; }
-    ! grep -q "data keys from legacy PRF" "$CLI_LOG" ||
-        { echo "[pq] ERROR: a key fell back to the legacy PRF"; return 1; }
     if [ "$rekeys" -gt 0 ]; then
         start=$SECONDS
         until [ "$(grep -c 'rekey complete' "$CLI_LOG" || true)" -ge "$rekeys" ]; do

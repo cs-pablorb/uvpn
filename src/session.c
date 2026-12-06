@@ -385,21 +385,22 @@ static int km2_write_buf(struct session *sess, uint8_t *buf)
 	 * Peer-info:
 	 *   IV_PROTO=174 DATA_V2 (2) + REQUEST_PUSH (4) + TLS_KEY_EXPORT (8) +
 	 *                NCP_P2P (32) + CC_EXIT_NOTIFY (128).  TLS_KEY_EXPORT
-	 *                selects EKM data keys when the peer supports it;
-	 *                NCP_P2P makes a stock OpenVPN p2p peer negotiate the
-	 *                cipher from IV_CIPHERS and enable DATA_V2 with the
-	 *                p2p peer-id; REQUEST_PUSH lets a --mode server peer
-	 *                send its PUSH_REPLY without waiting for our
-	 *                PUSH_REQUEST; CC_EXIT_NOTIFY announces that we
-	 *                understand control-channel EXIT.  When pulling, DROP
-	 *                NCP_P2P and add AUTH_PENDING_KW (16) -> 158: a
-	 *                --mode server that sees NCP_P2P treats the peer as a
-	 *                point-to-point node ("will not negotiate ciphers with
-	 *                this server"), which mis-keys the data channel even
-	 *                though the control channel and PUSH succeed (observed
-	 *                against OpenVPN Access Server); without it we present
-	 *                as a normal pull client, and AUTH_PENDING_KW lets the
-	 *                server send "AUTH_PENDING,timeout N" for off-band MFA.
+	 *                is mandatory: data keys come only from the TLS
+	 *                exporter.  NCP_P2P makes a stock OpenVPN p2p peer
+	 *                negotiate the cipher from IV_CIPHERS and enable
+	 *                DATA_V2 with the p2p peer-id; REQUEST_PUSH lets a
+	 *                --mode server peer send its PUSH_REPLY without
+	 *                waiting for our PUSH_REQUEST; CC_EXIT_NOTIFY
+	 *                announces that we understand control-channel EXIT.
+	 *                When pulling, DROP NCP_P2P and add AUTH_PENDING_KW
+	 *                (16) -> 158: a --mode server that sees NCP_P2P
+	 *                treats the peer as a point-to-point node ("will not
+	 *                negotiate ciphers with this server"), which mis-keys
+	 *                the data channel even though the control channel and
+	 *                PUSH succeed (observed against OpenVPN Access
+	 *                Server); without it we present as a normal pull
+	 *                client, and AUTH_PENDING_KW lets the server send
+	 *                "AUTH_PENDING,timeout N" for off-band MFA.
 	 *   IV_ID        the peer-id the remote must stamp on data packets
 	 *                sent to us (our locally-chosen DCO peer id);
 	 *                uvpn extension, ignored by stock OpenVPN
@@ -668,9 +669,16 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 	 * peer that sends them anyway is leaking a secret meant for a server:
 	 * say so (without logging it).
 	 */
-	for (int i = 0; i < 2; i++) {
-		if (pos + 2 > n)
-			return 0; /* tolerated: nothing further to learn */
+	/* A message that ends early is tolerated; it simply announces
+	 * nothing, and the checks below still apply.
+	 */
+	bool truncated = false;
+
+	for (int i = 0; i < 2 && !truncated; i++) {
+		if (pos + 2 > n) {
+			truncated = true;
+			break;
+		}
 		uint16_t l;
 
 		memcpy(&l, buf + pos, 2);
@@ -684,18 +692,18 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 		pos += l;
 	}
 
-	/* Peer-info: length-prefixed KEY=VALUE blob */
-	if (pos + 2 > n)
-		return 0; /* no peer-info block: legal, nothing learned */
-	uint16_t pi_len;
+	/* Peer-info: length-prefixed KEY=VALUE blob, possibly absent */
+	const uint8_t *pi = buf;
+	uint16_t pi_len = 0;
 
-	memcpy(&pi_len, buf + pos, 2);
-	pos += 2;
-	pi_len = ntohs(pi_len);
-	if (pi_len > n - pos)
-		return -1;
-
-	const uint8_t *pi = buf + pos;
+	if (!truncated && pos + 2 <= n) {
+		memcpy(&pi_len, buf + pos, 2);
+		pos += 2;
+		pi_len = ntohs(pi_len);
+		if (pi_len > n - pos)
+			return -1;
+		pi = buf + pos;
+	}
 	char val[64];
 
 	/* IV_ID: the peer-id to stamp on data packets we send to this peer */
@@ -712,16 +720,20 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 		sess->peer_tx_id_set = true;
 	}
 
-	/* IV_PROTO: p2p peers switch to EKM when both announce it, fixed for
-	 * the life of the session; a pulled server decides in its PUSH_REPLY
+	/* IV_PROTO: data keys come only from the TLS exporter, so a p2p peer
+	 * must announce EKM on the initial negotiation; a pulled server
+	 * confirms it in its PUSH_REPLY instead
 	 */
 	if (!(sess->cfg.pull && sess->cfg.is_initiator) && !sess->rekeying) {
 		const unsigned long need = IV_PROTO_NCP_P2P |
 					   IV_PROTO_TLS_KEY_EXPORT;
 
-		sess->use_ekm = peerinfo_get(pi, pi_len, "IV_PROTO=", val,
-					     sizeof(val)) &&
-				(strtoul(val, NULL, 10) & need) == need;
+		if (!peerinfo_get(pi, pi_len, "IV_PROTO=", val, sizeof(val)) ||
+		    (strtoul(val, NULL, 10) & need) != need) {
+			plogmsg(sess->peer_name,
+				"peer did not announce p2p NCP with TLS-EKM, refusing\n");
+			return -1;
+		}
 	}
 
 	/* IV_IPV4 / IV_IPV6: the peer's VPN IP (string form kept in
@@ -929,28 +941,26 @@ static int install_keys(struct session *sess)
 	 * mode:
 	 *
 	 * - peer-id: a stock p2p peer ignores our IV_ID and stamps the p2p
-	 *   peer-id on its DATA_V2 packets (derived from the TLS exporter
-	 *   with EKM, the fixed 'vpn' id without), so match that id on RX
-	 *   (kernel rx_id) and stamp it on our packets too.  The local
-	 *   dco_peer_id stays our own unique handle.
+	 *   peer-id derived from the TLS exporter on its DATA_V2 packets, so
+	 *   match that id on RX (kernel rx_id) and stamp it on our packets
+	 *   too.  The local dco_peer_id stays our own unique handle.
 	 * - VPN IP: taken from the optional second --ifconfig argument
 	 *   (OpenVPN p2p "--ifconfig local remote" semantics) so that the
 	 *   kernel inner-IP mapping and the host route can be installed.
 	 */
 	if (!sess->dco_peer_registered && !sess->peer_tx_id_set) {
-		uint32_t id = OPENVPN_P2P_PEER_ID;
 		uint8_t eid[3];
+		uint32_t id;
 
-		/* With EKM the stock peer takes the id from the exporter,
-		 * keeping the fixed one only if the export fails.
-		 */
-		if (sess->use_ekm &&
-		    SSL_export_keying_material(sess->ssl, eid, sizeof(eid),
+		if (SSL_export_keying_material(sess->ssl, eid, sizeof(eid),
 					       EKM_LABEL_P2P_PEER_ID,
 					       strlen(EKM_LABEL_P2P_PEER_ID),
-					       NULL, 0, 0) == 1)
-			id = ((uint32_t)eid[0] << 16) | ((uint32_t)eid[1] << 8) |
-			     eid[2];
+					       NULL, 0, 0) != 1) {
+			plogmsg(sess->peer_name,
+				"TLS export of the p2p peer-id failed\n");
+			return -1;
+		}
+		id = ((uint32_t)eid[0] << 16) | ((uint32_t)eid[1] << 8) | eid[2];
 		plogmsg(sess->peer_name,
 			"peer %u announced no IV_ID — assuming stock OpenVPN p2p, using peer-id 0x%06x\n",
 			sess->cfg.dco_peer_id, id);
@@ -974,37 +984,14 @@ static int install_keys(struct session *sess)
 		sess->peer_vpn6_set = true;
 	}
 
-	/*
-	 * Both sides must agree on which session ID is the "client" one.
-	 * The client is always the initiating side: its own session_id IS
-	 * client_sid.  The responder's own session_id IS server_sid.
-	 */
-	const uint8_t *client_sid = sess->cfg.is_initiator ?
-					    sess->session_id :
-					    sess->peer_session_id;
-	const uint8_t *server_sid = sess->cfg.is_initiator ?
-					    sess->peer_session_id :
-					    sess->session_id;
-
-	if (sess->use_ekm) {
-		if (SSL_export_keying_material(sess->ssl, key_mat,
-					       sizeof(key_mat),
-					       EKM_LABEL_DATA_KEYS,
-					       strlen(EKM_LABEL_DATA_KEYS),
-					       NULL, 0, 0) != 1) {
-			plogmsg(sess->peer_name,
-				"TLS keying-material export failed\n");
-			return -1;
-		}
-	} else if (key_expand(sess->pre_master, sess->client_r1,
-			      sess->server_r1, sess->client_r2,
-			      sess->server_r2, client_sid, server_sid,
-			      key_mat) < 0) {
-		plogmsg(sess->peer_name, "key_expand failed\n");
+	if (SSL_export_keying_material(sess->ssl, key_mat, sizeof(key_mat),
+				       EKM_LABEL_DATA_KEYS,
+				       strlen(EKM_LABEL_DATA_KEYS), NULL, 0,
+				       0) != 1) {
+		plogmsg(sess->peer_name, "TLS export of the data keys failed\n");
 		return -1;
 	}
-	plogmsg(sess->peer_name, "data keys from %s\n",
-		sess->use_ekm ? "TLS-EKM" : "legacy PRF");
+	plogmsg(sess->peer_name, "data keys from TLS-EKM\n");
 
 	uint8_t enc_key[CIPHER_KEY_LEN], enc_nonce[NONCE_TAIL_LEN];
 	uint8_t dec_key[CIPHER_KEY_LEN], dec_nonce[NONCE_TAIL_LEN];
@@ -1336,6 +1323,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 	char ip6[80] = "";
 	int prefix6 = -1; /* IPv6 ifconfig-ipv6 */
 	bool got_peer_id = false;
+	bool got_ekm = false;
 	char *save = NULL;
 
 	for (char *o = strtok_r(opts, ",", &save); o;
@@ -1391,14 +1379,14 @@ static int apply_push_reply(struct session *sess, char *opts)
 				return -1;
 			}
 		} else if (!strcmp(o, "key-derivation tls-ekm")) {
-			sess->use_ekm = true;
+			got_ekm = true;
 		} else if (!strncmp(o, "protocol-flags ", 15)) {
 			char *fsave = NULL;
 
 			for (char *f = strtok_r(o + 15, " ", &fsave); f;
 			     f = strtok_r(NULL, " ", &fsave))
 				if (!strcmp(f, "tls-ekm"))
-					sess->use_ekm = true;
+					got_ekm = true;
 		} else if (!strncmp(o, "route-gateway ", 14)) {
 			if (inet_pton(AF_INET, o + 14, &sess->peer_vpn4) == 1) {
 				inet_ntop(AF_INET, &sess->peer_vpn4,
@@ -1499,9 +1487,11 @@ static int apply_push_reply(struct session *sess, char *opts)
 			handled ? "" : " (unsupported — ignored)");
 	}
 
-	if (!got_peer_id || (!ip[0] && !ip6[0])) {
+	if (!got_peer_id || !got_ekm || (!ip[0] && !ip6[0])) {
 		plogmsg(sess->peer_name, "pull: PUSH_REPLY lacks %s\n",
-			!got_peer_id ? "peer-id" : "ifconfig");
+			!got_peer_id ? "peer-id" :
+			!got_ekm     ? "tls-ekm key derivation" :
+				       "ifconfig");
 		return -1;
 	}
 
