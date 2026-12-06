@@ -39,6 +39,7 @@ TESTS=(
     run-rawkey-test
     run-tlscrypt-b64-test
     run-auto-dev-test
+    run-pq-test
 )
 
 fail=0
