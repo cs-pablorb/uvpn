@@ -14,7 +14,8 @@
  *
  * Supported blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>
  * (the latter holding one fingerprint per line, as in OpenVPN 2.6) and
- * <peer> (raw-key auth: a 'name' and a 'pubkey' line per trusted peer).
+ * <peer> (raw-key auth: a 'name' and a 'pubkey' line per trusted peer,
+ * plus optional 'vpn-ip' lines pinning the VPN IPs it may claim).
  *
  * Copyright (C) 2026 Clavenza Srl
  * Author: Antonio Quartulli <antonio@clavenza.it>
@@ -85,7 +86,8 @@ void usage(const char *prog)
 		"In a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\n"
 		"given inline as OpenVPN-style <tag>...</tag> blocks.  Raw-key auth\n"
 		"lists trusted peers as <peer> blocks holding 'name' and 'pubkey'\n"
-		"lines (mutually exclusive with cert/ca/peer-fingerprint).  To reach\n"
+		"lines, plus optional 'vpn-ip' lines pinning the VPN IPs the peer\n"
+		"may claim (mutually exclusive with cert/ca/peer-fingerprint).  To reach\n"
 		"several servers with different identities, give each its own\n"
 		"<connection> block holding a 'remote' plus its cert/key/ca (or\n"
 		"peer-fingerprint) and tls-crypt; omitted fields inherit the\n"
@@ -456,7 +458,27 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				pe->name = val;
 			else if (!strcmp(l, "pubkey"))
 				pe->pubkey_b64 = val;
-			else {
+			else if (!strcmp(l, "vpn-ip")) {
+				/* pin the VPN IP this peer may claim (one per
+				 * family); see vpn_claim_resolve() */
+				char *end = val + strlen(val);
+				uint8_t buf[16];
+
+				while (end > val &&
+				       isspace((unsigned char)end[-1]))
+					*--end = '\0';
+				if (inet_pton(AF_INET, val, buf) == 1 &&
+				    !pe->vpn_ip4) {
+					pe->vpn_ip4 = val;
+				} else if (inet_pton(AF_INET6, val, buf) == 1 &&
+					   !pe->vpn_ip6) {
+					pe->vpn_ip6 = val;
+				} else {
+					logmsg("config: <peer>: bad or duplicate vpn-ip '%s'\n",
+					       val);
+					return -1;
+				}
+			} else {
 				logmsg("config: <peer>: unknown directive '%s'\n",
 					l);
 				return -1;

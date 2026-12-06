@@ -482,6 +482,97 @@ static bool peerinfo_get(const uint8_t *pi, size_t pi_len, const char *key,
 #define KM2_ERR -1 /* fatal: malformed payload or TLS error     */
 #define KM2_WANT_MORE -2 /* no/partial data yet — retry later         */
 
+/* VPN IPs a peer claims in-band (IV_IPV4 / IV_IPV6) */
+struct vpn_claim {
+	bool has4, has6;
+	struct in_addr a4;
+	struct in6_addr a6;
+};
+
+static bool vpn4_routable(const struct in_addr *a)
+{
+	uint8_t b0 = ((const uint8_t *)&a->s_addr)[0];
+
+	/* 0/8 "this network", 127/8 loopback, 224/4 multicast, 240/4
+	 * reserved and limited broadcast
+	 */
+	return b0 != 0 && b0 != 127 && b0 < 224;
+}
+
+static bool vpn6_routable(const struct in6_addr *a)
+{
+	return !IN6_IS_ADDR_UNSPECIFIED(a) && !IN6_IS_ADDR_LOOPBACK(a) &&
+	       !IN6_IS_ADDR_MULTICAST(a) && !IN6_IS_ADDR_LINKLOCAL(a) &&
+	       !IN6_IS_ADDR_V4MAPPED(a);
+}
+
+static bool addr_is(int af, const void *addr, const char *str)
+{
+	uint8_t buf[16];
+
+	return str && inet_pton(af, str, buf) == 1 &&
+	       memcmp(buf, addr, af == AF_INET ? 4 : 16) == 0;
+}
+
+/*
+ * Vet the VPN IPs a peer claims in-band before anything is installed for
+ * them: each one becomes a host route on our tun and the peer's inner
+ * address in the data plane, so an authenticated but hostile peer could
+ * otherwise pull arbitrary traffic to itself (8.8.8.8, our resolver,
+ * another peer's address).
+ *
+ * - never a non-unicast/special address, nor one of our own;
+ * - raw-key mode: if the matched <peer> pins its VPN IP(s) ('vpn-ip'),
+ *   the pins are authoritative (WireGuard AllowedIPs style): a claim must
+ *   equal the pin of its family, a family without a pin cannot be
+ *   claimed, and a pinned address the peer does not announce is adopted.
+ *
+ * Uniqueness across sessions is enforced by the owner's pre_activate
+ * hook.  Returns 0, or -1 (logged) to fail the negotiation.
+ */
+static int vpn_claim_resolve(struct session *sess, struct vpn_claim *c)
+{
+	char s[INET6_ADDRSTRLEN];
+
+	if (c->has4 &&
+	    (!vpn4_routable(&c->a4) ||
+	     addr_is(AF_INET, &c->a4, sess->cfg.local_vpn_ip4))) {
+		plogmsg(sess->peer_name, "peer claims unacceptable VPN IP %s\n",
+			inet_ntop(AF_INET, &c->a4, s, sizeof(s)));
+		return -1;
+	}
+	if (c->has6 &&
+	    (!vpn6_routable(&c->a6) ||
+	     addr_is(AF_INET6, &c->a6, sess->cfg.local_vpn_ip6))) {
+		plogmsg(sess->peer_name, "peer claims unacceptable VPN IP %s\n",
+			inet_ntop(AF_INET6, &c->a6, s, sizeof(s)));
+		return -1;
+	}
+
+	const struct peer_id *pe = NULL;
+
+	if (sess->rawkey_mode && sess->matched_peer_name[0])
+		for (int i = 0; i < sess->cfg.peer_count; i++)
+			if (!strcmp(sess->cfg.peers[i].name,
+				    sess->matched_peer_name))
+				pe = &sess->cfg.peers[i];
+	if (!pe || (!pe->vpn_ip4 && !pe->vpn_ip6))
+		return 0; /* nothing pinned */
+
+	if ((c->has4 && !addr_is(AF_INET, &c->a4, pe->vpn_ip4)) ||
+	    (c->has6 && !addr_is(AF_INET6, &c->a6, pe->vpn_ip6))) {
+		plogmsg(sess->peer_name,
+			"peer claims a VPN IP not pinned to <peer> '%s'\n",
+			pe->name);
+		return -1;
+	}
+	if (!c->has4 && pe->vpn_ip4)
+		c->has4 = inet_pton(AF_INET, pe->vpn_ip4, &c->a4) == 1;
+	if (!c->has6 && pe->vpn_ip6)
+		c->has6 = inet_pton(AF_INET6, pe->vpn_ip6, &c->a6) == 1;
+	return 0;
+}
+
 /*
  * Read and parse the key_method_2 payload from the peer (the stock
  * OpenVPN wire format documented at km2_write()).
@@ -594,17 +685,55 @@ static int km2_read(struct session *sess)
 	/* IV_IPV4 / IV_IPV6: the peer's VPN IP (string form kept in
 	 * canonical inet_ntop spelling, for route add/del commands)
 	 */
-	if (peerinfo_get(pi, pi_len, "IV_IPV4=", val, sizeof(val)) &&
-	    inet_pton(AF_INET, val, &sess->peer_vpn4) == 1) {
+	struct vpn_claim c = { 0 };
+
+	if (peerinfo_get(pi, pi_len, "IV_IPV4=", val, sizeof(val))) {
+		if (inet_pton(AF_INET, val, &c.a4) != 1) {
+			plogmsg(sess->peer_name,
+				"peer sent invalid IV_IPV4 '%s'\n", val);
+			return -1;
+		}
+		c.has4 = true;
+	}
+	if (peerinfo_get(pi, pi_len, "IV_IPV6=", val, sizeof(val))) {
+		if (inet_pton(AF_INET6, val, &c.a6) != 1) {
+			plogmsg(sess->peer_name,
+				"peer sent invalid IV_IPV6 '%s'\n", val);
+			return -1;
+		}
+		c.has6 = true;
+	}
+	if (vpn_claim_resolve(sess, &c) < 0)
+		return -1;
+
+	if (sess->rekeying) {
+		/* the addresses (and routes) granted on the initial
+		 * negotiation stay; a peer may not move them mid-session
+		 */
+		if (c.has4 != sess->peer_vpn4_announced ||
+		    c.has6 != sess->peer_vpn6_announced ||
+		    (c.has4 && memcmp(&c.a4, &sess->peer_vpn4, 4)) ||
+		    (c.has6 && memcmp(&c.a6, &sess->peer_vpn6, 16))) {
+			plogmsg(sess->peer_name,
+				"peer changed its VPN IP on rekey, dropping\n");
+			return -1;
+		}
+		return 0;
+	}
+
+	if (c.has4) {
+		sess->peer_vpn4 = c.a4;
 		inet_ntop(AF_INET, &sess->peer_vpn4, sess->peer_vpn4_str,
 			  sizeof(sess->peer_vpn4_str));
 		sess->peer_vpn4_set = true;
+		sess->peer_vpn4_announced = true;
 	}
-	if (peerinfo_get(pi, pi_len, "IV_IPV6=", val, sizeof(val)) &&
-	    inet_pton(AF_INET6, val, &sess->peer_vpn6) == 1) {
+	if (c.has6) {
+		sess->peer_vpn6 = c.a6;
 		inet_ntop(AF_INET6, &sess->peer_vpn6, sess->peer_vpn6_str,
 			  sizeof(sess->peer_vpn6_str));
 		sess->peer_vpn6_set = true;
+		sess->peer_vpn6_announced = true;
 	}
 
 	return 0;
@@ -626,7 +755,7 @@ static int km2_read(struct session *sess)
  * then drops as a bad source.  `ip` auto-detects the family from the
  * address, so the one command serves both v4 (prefix 32) and v6 (128).
  */
-static void peer_route(struct session *sess, bool add, const char *ip,
+static int peer_route(struct session *sess, bool add, const char *ip,
 		       int prefix)
 {
 	int ret;
@@ -649,6 +778,7 @@ static void peer_route(struct session *sess, bool add, const char *ip,
 	if (ret != 0)
 		plogmsg(sess->peer_name, "warning: route %s %s/%d failed\n",
 			add ? "add" : "del", ip, prefix);
+	return ret;
 }
 
 /* ------------------------------------------------------------------ */
@@ -866,12 +996,20 @@ static int install_keys(struct session *sess)
 	}
 
 	/* Host routes to the peer's VPN IP */
-	if (sess->peer_vpn4_set && !sess->route4_installed) {
-		peer_route(sess, true, sess->peer_vpn4_str, 32);
+	/* Only a route we actually added is ours to delete at teardown
+	 * (an add that failed because the route exists belongs to someone
+	 * else), and it is deleted by the destination recorded here.
+	 */
+	if (sess->peer_vpn4_set && !sess->route4_installed &&
+	    peer_route(sess, true, sess->peer_vpn4_str, 32) == 0) {
+		snprintf(sess->route4_dst, sizeof(sess->route4_dst), "%s",
+			 sess->peer_vpn4_str);
 		sess->route4_installed = true;
 	}
-	if (sess->peer_vpn6_set && !sess->route6_installed) {
-		peer_route(sess, true, sess->peer_vpn6_str, 128);
+	if (sess->peer_vpn6_set && !sess->route6_installed &&
+	    peer_route(sess, true, sess->peer_vpn6_str, 128) == 0) {
+		snprintf(sess->route6_dst, sizeof(sess->route6_dst), "%s",
+			 sess->peer_vpn6_str);
 		sess->route6_installed = true;
 	}
 
@@ -1355,11 +1493,11 @@ void session_teardown(struct session *sess, bool from_kernel)
 	}
 
 	if (sess->route4_installed) {
-		peer_route(sess, false, sess->peer_vpn4_str, 32);
+		peer_route(sess, false, sess->route4_dst, 32);
 		sess->route4_installed = false;
 	}
 	if (sess->route6_installed) {
-		peer_route(sess, false, sess->peer_vpn6_str, 128);
+		peer_route(sess, false, sess->route6_dst, 128);
 		sess->route6_installed = false;
 	}
 	for (int i = 0; i < sess->pushed_route_count; i++) {
@@ -1918,6 +2056,36 @@ static void handle_pull_messages(struct session *sess)
 /* Drive the TLS handshake and key-exchange state machine               */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Record the identity the peer authenticated as on the initial
+ * negotiation; on a rekey, require the very same one.  The verify
+ * callbacks accept ANY trusted fingerprint / <peer>, so without this a
+ * renegotiation could silently swap the session over to a different
+ * trusted identity — keeping the VPN IP, routes and peer-id that were
+ * granted to the first one.
+ */
+static int session_check_identity(struct session *sess)
+{
+	if (!sess->auth_identity_set) {
+		snprintf(sess->auth_peer_name, sizeof(sess->auth_peer_name),
+			 "%s", sess->matched_peer_name);
+		sess->auth_fp_set = sess->matched_fp_set;
+		memcpy(sess->auth_fp, sess->matched_fp, sizeof(sess->auth_fp));
+		sess->auth_identity_set = true;
+		return 0;
+	}
+	if (strcmp(sess->auth_peer_name, sess->matched_peer_name) != 0 ||
+	    sess->auth_fp_set != sess->matched_fp_set ||
+	    (sess->auth_fp_set &&
+	     memcmp(sess->auth_fp, sess->matched_fp, sizeof(sess->auth_fp)))) {
+		plogmsg(sess->peer_name,
+			"peer %u presented a different identity on rekey, dropping\n",
+			sess->cfg.dco_peer_id);
+		return -1;
+	}
+	return 0;
+}
+
 static void drive_state_machine(struct session *sess)
 {
 	int ssl_ret;
@@ -1931,6 +2099,11 @@ static void drive_state_machine(struct session *sess)
 			/* Handshake complete */
 			trace("STATE: TLS handshake complete -> KEY_EXCHANGE");
 			sess->state = SESS_KEY_EXCHANGE;
+
+			if (session_check_identity(sess) < 0) {
+				sess->state = SESS_ERROR;
+				return;
+			}
 
 			/* Raw-key mode: the verify callback recorded which
 			 * <peer> the remote authenticated as; adopt that name

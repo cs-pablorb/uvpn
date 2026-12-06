@@ -36,6 +36,11 @@ enum uvpn_proto {
 struct peer_id {
 	const char *name;
 	const char *pubkey_b64;
+	/* optional 'vpn-ip' pins (validated literals; NULL = none): the
+	 * only VPN IPs this peer may claim, one per family
+	 */
+	const char *vpn_ip4;
+	const char *vpn_ip6;
 };
 
 /*

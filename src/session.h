@@ -295,8 +295,26 @@ struct session {
 	bool peer_vpn6_set;
 	char peer_vpn4_str[INET_ADDRSTRLEN];
 	char peer_vpn6_str[INET6_ADDRSTRLEN];
+	/* the VPN IPs above came from the peer's own IV_IPV4 / IV_IPV6 (not a
+	 * static fallback or a pushed gateway): a rekey must repeat them, and
+	 * no two sessions may hold the same one
+	 */
+	bool peer_vpn4_announced;
+	bool peer_vpn6_announced;
+	/* host routes actually installed, removed by these at teardown */
 	bool route4_installed;
 	bool route6_installed;
+	char route4_dst[INET_ADDRSTRLEN];
+	char route6_dst[INET6_ADDRSTRLEN];
+
+	/* The identity the peer authenticated as on the initial negotiation
+	 * (raw-key <peer> name / matched fingerprint); every rekey handshake
+	 * must present the same one.
+	 */
+	bool auth_identity_set;
+	char auth_peer_name[64];
+	bool auth_fp_set;
+	uint8_t auth_fp[32];
 
 	/* Server-pushed auth-token (and optional auth-token-user): used in
 	 * place of the configured password (username) in the key_method_2

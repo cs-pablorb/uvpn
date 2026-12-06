@@ -744,12 +744,22 @@ static bool fp_present(const uint8_t (*fps)[32], int n, const uint8_t *fp)
 	return false;
 }
 
-static bool peer_present(const struct peer_id *peers, int n, const char *name,
-			 const char *pub)
+static bool str_eq_null(const char *a, const char *b)
+{
+	return a == b || (a && b && !strcmp(a, b));
+}
+
+/* @pe (from the running config) is still trusted, with the same VPN IP
+ * pins — a changed pin revokes the live session like a removed <peer>
+ * (it may hold an address it is no longer allowed). */
+static bool peer_present(const struct peer_id *peers, int n,
+			 const struct peer_id *pe)
 {
 	for (int i = 0; i < n; i++)
-		if (!strcmp(peers[i].name, name) &&
-		    !strcmp(peers[i].pubkey_b64, pub))
+		if (!strcmp(peers[i].name, pe->name) &&
+		    !strcmp(peers[i].pubkey_b64, pe->pubkey_b64) &&
+		    str_eq_null(peers[i].vpn_ip4, pe->vpn_ip4) &&
+		    str_eq_null(peers[i].vpn_ip6, pe->vpn_ip6))
 			return true;
 	return false;
 }
@@ -788,8 +798,7 @@ static void reload_trust(struct app_ctx *ctx, const struct args *na)
 		}
 	}
 	for (int i = 0; i < la->peer_count; i++) {
-		if (peer_present(na->peers, na->peer_count, la->peers[i].name,
-				 la->peers[i].pubkey_b64))
+		if (peer_present(na->peers, na->peer_count, &la->peers[i]))
 			continue;
 		for (int s = 0; s < MAX_SESSIONS; s++) {
 			struct session *ss = ctx->slots[s];
@@ -1160,41 +1169,84 @@ static int slot_of_session(const struct app_ctx *ctx,
  * HARD_RESET_CLIENT, see demux()) means neither a spoofed nor a replayed
  * reset can kill a live session.
  *
- * If the predecessor was an initiated remote's session, the remote adopts
- * the newcomer instead of reconnecting: the peer is already up, and a
- * reconnect would only make the far end supersede its session in turn.
+ * VPN IP uniqueness: an announced VPN IP is held by one session only.  A
+ * newcomer claiming the address of another live session takes it over
+ * if both authenticated as the same identity (the same peer, back from a
+ * new address after a NAT rebinding or over a new TCP connection, while
+ * its old session awaits the keepalive timeout); otherwise it is
+ * rejected — first come, first served, and <peer> 'vpn-ip' pins make the
+ * assignment authoritative.
+ *
+ * If a retired predecessor was an initiated remote's session, the remote
+ * adopts the newcomer instead of reconnecting: the peer is already up,
+ * and a reconnect would only make the far end supersede its session in
+ * turn.
  */
+static void retire_superseded(struct app_ctx *ctx, int old_slot, int self,
+			      const char *why)
+{
+	struct session *old = ctx->slots[old_slot];
+	int r = slot_of_remote(ctx, old_slot);
+
+	plogmsg(old->peer_name,
+		"peer %u superseded by authenticated session %u (%s)\n",
+		old->cfg.dco_peer_id, ctx->slots[self]->cfg.dco_peer_id, why);
+	session_destroy(ctx, old_slot, false);
+	if (r < 0)
+		return;
+	if (slot_of_remote(ctx, self) < 0) {
+		ctx->remotes[r].slot = self;
+		ctx->remotes[r].retry_at = 0;
+	} else {
+		schedule_reconnect(ctx, old_slot);
+	}
+}
+
+static bool same_identity(const struct session *a, const struct session *b)
+{
+	if (!a->auth_identity_set || !b->auth_identity_set)
+		return false;
+	if (a->auth_fp_set || b->auth_fp_set)
+		return a->auth_fp_set && b->auth_fp_set &&
+		       !memcmp(a->auth_fp, b->auth_fp, sizeof(a->auth_fp));
+	return a->auth_peer_name[0] &&
+	       !strcmp(a->auth_peer_name, b->auth_peer_name);
+}
+
 static int on_pre_activate(struct session *sess, void *arg)
 {
 	struct app_ctx *ctx = arg;
 	int self = slot_of_session(ctx, sess);
 
-	if (self < 0 || !on_shared_socket(ctx, self))
+	if (self < 0)
 		return 0;
 
-	for (int i = 0; i < MAX_SESSIONS; i++) {
+	for (int i = 0; on_shared_socket(ctx, self) && i < MAX_SESSIONS; i++) {
 		struct session *old = ctx->slots[i];
 
-		if (i == self || !old || !on_shared_socket(ctx, i) ||
-		    !sockaddr_equal(&old->cfg.peer_addr, old->cfg.peer_addrlen,
-				    (const struct sockaddr *)&sess->cfg.peer_addr,
-				    sess->cfg.peer_addrlen))
+		if (i != self && old && on_shared_socket(ctx, i) &&
+		    sockaddr_equal(&old->cfg.peer_addr, old->cfg.peer_addrlen,
+				   (const struct sockaddr *)&sess->cfg.peer_addr,
+				   sess->cfg.peer_addrlen))
+			retire_superseded(ctx, i, self, "peer restart");
+	}
+
+	for (int i = 0; i < MAX_SESSIONS; i++) {
+		const struct session *o = ctx->slots[i];
+
+		if (i == self || !o ||
+		    !((sess->peer_vpn4_announced && o->peer_vpn4_announced &&
+		       !memcmp(&sess->peer_vpn4, &o->peer_vpn4, 4)) ||
+		      (sess->peer_vpn6_announced && o->peer_vpn6_announced &&
+		       !memcmp(&sess->peer_vpn6, &o->peer_vpn6, 16))))
 			continue;
-
-		int r = slot_of_remote(ctx, i);
-
-		plogmsg(old->peer_name,
-			"peer %u superseded by authenticated session %u (peer restart)\n",
-			old->cfg.dco_peer_id, sess->cfg.dco_peer_id);
-		session_destroy(ctx, i, false);
-		if (r >= 0) {
-			if (slot_of_remote(ctx, self) < 0) {
-				ctx->remotes[r].slot = self;
-				ctx->remotes[r].retry_at = 0;
-			} else {
-				schedule_reconnect(ctx, i);
-			}
+		if (!same_identity(sess, o)) {
+			plogmsg(sess->peer_name,
+				"peer %u claims a VPN IP already held by %s, rejected\n",
+				sess->cfg.dco_peer_id, o->peer_name);
+			return -1;
 		}
+		retire_superseded(ctx, i, self, "same identity, new transport");
 	}
 	return 0;
 }
