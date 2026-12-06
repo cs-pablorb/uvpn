@@ -26,6 +26,7 @@ TESTS=(
     run-dynamic-test
     run-dynamic-trust-test
     run-simopen-test
+    run-spoof-test
     run-ipv6-test
     run-stock-config-test
     run-reorder-test
