@@ -1453,10 +1453,16 @@ static int apply_push_reply(struct session *sess, char *opts)
 
 		/* Log every pushed directive so the user can see exactly what
 		 * the server wanted to inject, including options uvpn does not
-		 * implement (tagged so it is clear they had no effect).
+		 * implement (tagged so it is clear they had no effect).  The
+		 * auth-token value is a credential (it stands in for the
+		 * password on renegotiation), so only its name is logged.
 		 */
-		plogmsg(sess->peer_name, "pull: server pushed '%s'%s\n", o,
-			handled ? "" : " (unsupported — ignored)");
+		if (!strncmp(o, "auth-token ", 11))
+			plogmsg(sess->peer_name,
+				"pull: server pushed 'auth-token [redacted]'\n");
+		else
+			plogmsg(sess->peer_name, "pull: server pushed '%s'%s\n",
+				o, handled ? "" : " (unsupported — ignored)");
 	}
 
 	if (!got_peer_id || !got_ekm || (!ip[0] && !ip6[0])) {
