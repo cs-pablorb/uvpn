@@ -391,6 +391,33 @@ hard problem multi-server solves is **peer-id collision**: a stock server always
 assigns its first client peer-id 0 and stamps that id on the DATA_V2 packets it
 sends back, so two servers both want to be "peer 0" on our single device.
 
+### Peers and failover
+
+The configuration is a list of peers (`struct peer_cfg`), each with its
+settings and its remotes:
+
+- the profile's own server, named `profile`: the `remote` lines and
+  `<connection>` blocks at the top of a stock profile, with `pull`, using the
+  settings given at the top;
+- a server in a `<peer>` block with `pull` (or `client`): its own remotes and
+  settings, given inline or as `config FILE` (a profile of its own), taking
+  nothing from the top of the config;
+- a mesh peer in a `<peer>` block (`pubkey`); and, without `pull`, each remote
+  at the top, a mesh peer of its own as it always was.
+
+A peer has one session at a time. Its remotes are alternatives, as in stock: a
+profile that lists several gateways makes one session, not one per gateway.
+uvpn starts with the first (`remote-random` shuffles them at start) and moves
+on to the next when its session fails: TLS or authentication errors, the
+keepalive timeout, or no answer within `server-poll-timeout` (default: the
+handshake window). Once every remote has been tried it waits, with the usual
+back-off, before starting over; a session that comes up resets the back-off.
+Different peers run at the same time: that is how uvpn connects to several
+servers. A `<connection>` is a remote with settings of its own; what it does
+not set it takes from its peer. A reload adds and removes remotes, matched by
+peer and address; removing the remote in use ends its session, and the peer
+starts again from its first remote.
+
 ### Two ids per peer, and a socket per server
 
 uvpn separates the two notions of "peer id":
@@ -537,17 +564,19 @@ are used in place (no copies). Notable rules:
 - **`remote HOST [PORT]`** is OpenVPN style: host and port are *space-separated*
   (not `HOST:PORT`), an IPv6 host is bare (no brackets), and the port defaults
   to `--port`. IPv6 `--remote`s on the command line use the `[addr]:port` form.
-- **Inline blocks** `<ca>`, `<cert>`, `<key>`, `<tls-crypt>`, `<tls-crypt-v2>`,
-  `<peer-fingerprint>` (one per line), `<peer>` (raw-key), and `<connection>`
-  (per-remote). `<auth-user-pass>` (two lines: user, pass) is a uvpn extension.
-  Inline material takes precedence over the corresponding path option.
+- **Inline blocks** `<ca>`, `<cert>`, `<key>`, `<tls-crypt>`,
+  `<tls-crypt-v2>`, `<peer-fingerprint>` (one per line), `<connection>` (a
+  remote with settings of its own) and `<peer>` (a mesh peer, or a server with
+  its own remotes and settings; see [Peers and failover](#peers-and-failover)).
+  `<auth-user-pass>` (two lines: user, pass) is a uvpn extension. Inline
+  material takes precedence over the corresponding path option.
 - **`auth-user-pass`** requires `pull`, as in stock (an error on the command
   line; ignored with a warning in a config file), and its credentials only ever
-  go to a server we pull from — never to a mesh peer. A `<connection>` may carry
-  its own (`auth-user-pass FILE` or a nested `<auth-user-pass>` block), so each
-  server gets only its own; each remote resolves and keeps a private copy, the
-  inline text is erased from the config buffer once copied, and the global
-  credentials are wiped whenever `uvpn_main` starts or returns.
+  go to a server we pull from — never to a mesh peer. A `<peer>` server or a
+  `<connection>` may carry its own (`auth-user-pass FILE` or a nested
+  `<auth-user-pass>` block), so each server gets only its own; each remote
+  resolves and keeps a private copy, the inline text is erased from the config
+  buffer once copied, and the copies are wiped when the remote goes.
 - **Strictness differs by source.** The command line is strict: an unknown
   `--opt` is a typo and aborts. A config file is lenient: any option uvpn does
   not implement is skipped with a warning, as are unknown inline blocks and

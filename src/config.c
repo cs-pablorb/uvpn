@@ -86,16 +86,21 @@ void usage(const char *prog)
 		"                              servers in --mode server); each\n"
 		"                              remote talks over its own UDP\n"
 		"                              socket\n"
+		"  remote-random               with pull, try the remotes in a\n"
+		"                              random order\n"
+		"  server-poll-timeout N       with pull, move on to the next\n"
+		"                              remote when one does not answer\n"
+		"                              within N seconds\n"
 		"\n"
 		"In a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\n"
 		"given inline as OpenVPN-style <tag>...</tag> blocks.  Raw-key auth\n"
 		"lists trusted peers as <peer> blocks holding 'name' and 'pubkey'\n"
 		"lines, plus optional 'vpn-ip' lines pinning the VPN IPs the peer\n"
-		"may claim (mutually exclusive with cert/ca/peer-fingerprint).  To reach\n"
-		"several servers with different identities, give each its own\n"
-		"<connection> block holding a 'remote' plus its cert/key/ca (or\n"
-		"peer-fingerprint) and tls-crypt; omitted fields inherit the\n"
-		"globals.  <connection> blocks and bare 'remote' lines do not mix.\n"
+		"may claim (mutually exclusive with cert/ca/peer-fingerprint).\n"
+		"A peer's remotes are alternatives, tried in turn; a <connection>\n"
+		"block is a remote with settings of its own.  To connect to another\n"
+		"server at the same time, give it a <peer> block with 'name',\n"
+		"'client', its remotes and its settings, inline or as 'config FILE'.\n"
 		"\n"
 		"One-shot:\n"
 		"  --genkey                    print a fresh Ed25519 keypair as\n"
@@ -126,35 +131,6 @@ static int parse_fingerprint(const char *str, uint8_t out[32])
 			str++;
 	}
 	return (n == 32) ? 0 : -1;
-}
-
-static int add_fingerprint(struct args *a, const char *str)
-{
-	if (a->fp_count >= MAX_FPS) {
-		logmsg("config: too many fingerprints (max %d)\n",
-			MAX_FPS);
-		return -1;
-	}
-	if (parse_fingerprint(str, a->fps[a->fp_count]) < 0) {
-		logmsg("config: invalid fingerprint: %s\n", str);
-		return -1;
-	}
-	a->fp_count++;
-	return 0;
-}
-
-static int add_remote(struct args *a, const char *host, int port, int proto)
-{
-	if (a->remote_count >= MAX_REMOTES) {
-		logmsg("config: too many remotes (max %d)\n",
-			MAX_REMOTES);
-		return -1;
-	}
-	a->remotes[a->remote_count] = host;
-	a->remote_ports[a->remote_count] = port;
-	a->remote_protos[a->remote_count] = proto;
-	a->remote_count++;
-	return 0;
 }
 
 /*
@@ -189,6 +165,86 @@ static bool is_number(const char *s)
 	return true;
 }
 
+static int add_fingerprint(struct conn_cfg *c, const char *what,
+			   const char *str)
+{
+	if (c->fp_count >= MAX_FPS) {
+		logmsg("config: %s: too many fingerprints (max %d)\n", what,
+		       MAX_FPS);
+		return -1;
+	}
+	if (parse_fingerprint(str, c->fps[c->fp_count]) < 0) {
+		logmsg("config: %s: invalid fingerprint: %s\n", what, str);
+		return -1;
+	}
+	c->fp_count++;
+	return 0;
+}
+
+/* A new peer at the end of @a->peers, or NULL (logged) when they are full */
+static struct peer_cfg *new_peer(struct args *a)
+{
+	if (a->peer_count >= MAX_PEERS) {
+		logmsg("config: too many peers (max %d)\n", MAX_PEERS);
+		return NULL;
+	}
+
+	struct peer_cfg *pe = &a->peers[a->peer_count++];
+
+	memset(pe, 0, sizeof(*pe));
+	return pe;
+}
+
+/* The profile's own peer, which holds the remotes given at the top: created
+ * where its first remote appears.  NULL (logged) when the peers are full.
+ */
+static struct peer_cfg *top_peer(struct args *a)
+{
+	for (int i = 0; i < a->peer_count; i++)
+		if (a->peers[i].top)
+			return &a->peers[i];
+
+	struct peer_cfg *pe = new_peer(a);
+
+	if (pe) {
+		pe->name = "profile";
+		pe->top = true;
+	}
+	return pe;
+}
+
+/* A new remote of @pe, or NULL (logged) when its remotes are full */
+static struct remote_cfg *new_remote(struct peer_cfg *pe)
+{
+	if (pe->remote_count >= MAX_PEER_REMOTES) {
+		logmsg("config: too many remotes (max %d)\n",
+		       MAX_PEER_REMOTES);
+		return NULL;
+	}
+
+	struct remote_cfg *r = &pe->remotes[pe->remote_count++];
+
+	memset(r, 0, sizeof(*r));
+	return r;
+}
+
+static int add_remote(struct args *a, const char *host, int port, int proto)
+{
+	struct peer_cfg *pe = top_peer(a);
+	struct remote_cfg *r = pe ? new_remote(pe) : NULL;
+
+	if (!r)
+		return -1;
+	if (strlen(host) > REMOTE_HOST_MAX) {
+		logmsg("config: remote: host name too long\n");
+		return -1;
+	}
+	r->host = host;
+	r->port = port;
+	r->proto = proto;
+	return 0;
+}
+
 /* A no-argument flag token of --redirect-gateway (besides "ipv6"/"!ipv4",
  * which carry meaning).  Recognized so CLI parsing consumes them and stops at
  * the next "--option"; their behaviour is host-specific and not modelled here.
@@ -207,6 +263,8 @@ static bool is_redirect_flag(const char *s)
 }
 
 static int config_load_depth(const char *path, struct args *a, int depth);
+static int conn_item(struct conn_cfg *c, const char *what, const char *tag,
+		     const char *dir, char *val);
 
 /*
  * Apply one option with its arguments.
@@ -272,29 +330,17 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		NEED(1);
 		a->dev = rest[0];
 		return 1;
-	} else if (!strcmp(opt, "tls-crypt")) {
+	} else if (!strcmp(opt, "tls-crypt") || !strcmp(opt, "tls-crypt-v2") ||
+		   !strcmp(opt, "cert") || !strcmp(opt, "key") ||
+		   !strcmp(opt, "ca") || !strcmp(opt, "peer-fingerprint") ||
+		   !strcmp(opt, "remote-cert-tls") ||
+		   !strcmp(opt, "server-poll-timeout") ||
+		   !strcmp(opt, "connect-timeout")) {
+		/* settings for connecting: the top's (see struct args) */
 		NEED(1);
-		a->tls_crypt_file = rest[0];
-		return 1;
-	} else if (!strcmp(opt, "tls-crypt-v2")) {
-		NEED(1);
-		a->tls_crypt_v2_file = rest[0];
-		return 1;
-	} else if (!strcmp(opt, "cert")) {
-		NEED(1);
-		a->cert_file = rest[0];
-		return 1;
-	} else if (!strcmp(opt, "key")) {
-		NEED(1);
-		a->key_file = rest[0];
-		return 1;
-	} else if (!strcmp(opt, "ca")) {
-		NEED(1);
-		a->ca_file = rest[0];
-		return 1;
-	} else if (!strcmp(opt, "peer-fingerprint")) {
-		NEED(1);
-		return add_fingerprint(a, rest[0]) < 0 ? -1 : 1;
+		return conn_item(&a->conn, "config", NULL, opt, rest[0]) < 0 ?
+			       -1 :
+			       1;
 	} else if (!strcmp(opt, "privkey")) {
 		/* our own Ed25519 private key (base64 DER PKCS#8) — selects
 		 * raw-key authentication (see <peer> blocks) */
@@ -351,24 +397,19 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		 */
 		a->pull = 1;
 		return 0;
-	} else if (!strcmp(opt, "remote-cert-tls")) {
-		/* Only the server variant: uvpn connects to servers (pull)
-		 * and to mesh peers, never to clients it would vet this way.
-		 */
-		NEED(1);
-		if (strcmp(rest[0], "server") != 0) {
-			logmsg("config: remote-cert-tls %s: only 'server' is supported\n",
-			       rest[0]);
+	} else if (!strcmp(opt, "remote-random")) {
+		struct peer_cfg *pe = top_peer(a);
+
+		if (!pe)
 			return -1;
-		}
-		a->remote_cert_tls_server = true;
-		return 1;
+		pe->remote_random = true;
+		return 0;
 	} else if (!strcmp(opt, "auth-user-pass")) {
 		/* optional FILE argument; bare form expects the credentials
 		 * inline (<auth-user-pass> block) or injected by an embedder
 		 */
 		if (nrest >= 1) {
-			a->auth_user_pass_file = rest[0];
+			a->conn.auth_user_pass_file = rest[0];
 			return 1;
 		}
 		return 0;
@@ -415,297 +456,649 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 /* Config file                                                          */
 /* ------------------------------------------------------------------ */
 
-/* Store an inline block's content in the right args field */
-static int store_inline(struct args *a, const char *tag, char *content)
+/*
+ * Read the file @fp (named @path in messages) whole, drop CRs from its
+ * line ends (as a config written on Windows has), and close it.  The
+ * buffer is intentionally never freed: option arguments and inline blocks
+ * point straight into it and are used for the whole process lifetime.
+ */
+static char *config_read_fp(FILE *fp, const char *path)
 {
-	if (!strcmp(tag, "ca")) {
-		a->ca_inline = content;
-	} else if (!strcmp(tag, "cert")) {
-		a->cert_inline = content;
-	} else if (!strcmp(tag, "key")) {
-		a->key_inline = content;
-	} else if (!strcmp(tag, "tls-crypt")) {
-		a->tls_crypt_inline = content;
-	} else if (!strcmp(tag, "tls-crypt-v2")) {
-		/* the key itself, never a path to open */
-		if (!strstr(content, "-----BEGIN OpenVPN tls-crypt-v2 client key-----")) {
-			logmsg("config: <tls-crypt-v2> holds no client key\n");
-			return -1;
-		}
-		a->tls_crypt_v2_inline = content;
-	} else if (!strcmp(tag, "auth-user-pass")) {
-		a->auth_user_pass_inline = content;
-	} else if (!strcmp(tag, "peer-fingerprint")) {
-		/* One fingerprint per line (OpenVPN 2.6 block form) */
-		char *save = NULL;
+	fseek(fp, 0, SEEK_END);
+	long size = ftell(fp);
 
-		for (char *l = strtok_r(content, "\n", &save); l;
-		     l = strtok_r(NULL, "\n", &save)) {
-			while (isspace((unsigned char)*l))
-				l++;
-			if (*l == '\0')
-				continue;
-			if (add_fingerprint(a, l) < 0)
+	fseek(fp, 0, SEEK_SET);
+	if (size < 0 || size > 1024 * 1024) {
+		logmsg("config: %s: unreasonable file size\n", path);
+		fclose(fp);
+		return NULL;
+	}
+
+	char *buf = malloc((size_t)size + 1);
+
+	if (!buf || fread(buf, 1, (size_t)size, fp) != (size_t)size) {
+		logmsg("config: failed to read %s\n", path);
+		free(buf);
+		fclose(fp);
+		return NULL;
+	}
+	buf[size] = '\0';
+	fclose(fp);
+
+	char *w = buf;
+
+	for (const char *r = buf; *r; r++)
+		if (*r != '\r')
+			*w++ = *r;
+	*w = '\0';
+	return buf;
+}
+
+static char *config_read_path(const char *path)
+{
+	/* binary: in text mode Windows would shrink CRLFs, so the read would
+	 * come up short of the size ftell() reports
+	 */
+	FILE *fp = fopen(path, "rb");
+
+	if (!fp) {
+		logmsg("%s: %s\n", path, strerror(errno));
+		return NULL;
+	}
+	return config_read_fp(fp, path);
+}
+
+/* ------------------------------------------------------------------ */
+/* Block bodies: <connection> and <peer>                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * block_next - the next item of the block body at *@pp: a directive line,
+ * split into @dir and @val (the rest of the line, possibly empty), or a
+ * nested <tag>...</tag> block, with @dir NULL, @tag its name and @val its
+ * content, taken verbatim.  Blank and comment lines are skipped.  Returns
+ * 1 per item, 0 at the end, -1 on a malformed block (logged, naming @what).
+ */
+static int block_next(char **pp, const char *what, char *tag, size_t tagsz,
+		      char **dir, char **val)
+{
+	char *p = *pp;
+
+	while (*p) {
+		char *l = p;
+		char *nl = strchr(p, '\n');
+
+		if (nl) {
+			*nl = '\0';
+			p = nl + 1;
+		} else {
+			p += strlen(p);
+		}
+
+		/* trim surrounding whitespace (incl. a trailing CR) */
+		while (isspace((unsigned char)*l))
+			l++;
+		size_t ll = strlen(l);
+
+		while (ll && isspace((unsigned char)l[ll - 1]))
+			l[--ll] = '\0';
+		if (*l == '\0' || *l == '#' || *l == ';')
+			continue;
+
+		if (l[0] == '<' && l[1] != '/' && l[ll - 1] == '>') {
+			size_t tl = ll - 2;
+			char closing[40];
+			char *content = p;
+			char *end = NULL;
+
+			if (tl == 0 || tl >= tagsz) {
+				logmsg("config: <%s>: bad tag\n", what);
 				return -1;
-		}
-	} else if (!strcmp(tag, "peer")) {
-		/* A trusted peer for raw-key authentication.  The block body
-		 * holds 'name' and 'pubkey' sub-directives (one per line); an
-		 * unknown sub-directive or a missing field is a hard error
-		 * (silently dropping a peer key is security-relevant).
-		 */
-		if (a->peer_count >= MAX_PEERS) {
-			logmsg("config: too many <peer> blocks (max %d)\n",
-				MAX_PEERS);
-			return -1;
-		}
-
-		struct peer_id *pe = &a->peers[a->peer_count];
-		char *save = NULL;
-
-		for (char *l = strtok_r(content, "\n", &save); l;
-		     l = strtok_r(NULL, "\n", &save)) {
-			while (isspace((unsigned char)*l))
-				l++;
-			if (*l == '\0' || *l == '#' || *l == ';')
-				continue;
-
-			/* split the first token (sub-directive) from its value */
-			char *val = l;
-
-			while (*val && !isspace((unsigned char)*val))
-				val++;
-			if (*val) {
-				*val++ = '\0';
-				while (isspace((unsigned char)*val))
-					val++;
 			}
-
-			if (!strcmp(l, "name"))
-				pe->name = val;
-			else if (!strcmp(l, "pubkey"))
-				pe->pubkey_b64 = val;
-			else if (!strcmp(l, "vpn-ip")) {
-				/* pin the VPN IP this peer may claim (one per
-				 * family); see vpn_claim_resolve() */
-				char *end = val + strlen(val);
-				uint8_t buf[16];
-
-				while (end > val &&
-				       isspace((unsigned char)end[-1]))
-					*--end = '\0';
-				if (inet_pton(AF_INET, val, buf) == 1 &&
-				    !pe->vpn_ip4) {
-					pe->vpn_ip4 = val;
-				} else if (inet_pton(AF_INET6, val, buf) == 1 &&
-					   !pe->vpn_ip6) {
-					pe->vpn_ip6 = val;
-				} else {
-					logmsg("config: <peer>: bad or duplicate vpn-ip '%s'\n",
-					       val);
-					return -1;
+			memcpy(tag, l + 1, tl);
+			tag[tl] = '\0';
+			snprintf(closing, sizeof(closing), "</%s>", tag);
+			for (char *q = content; (q = strstr(q, closing)) != NULL;
+			     q++) {
+				if (q == content || q[-1] == '\n') {
+					end = q;
+					break;
 				}
-			} else {
-				logmsg("config: <peer>: unknown directive '%s'\n",
-					l);
+			}
+			if (!end) {
+				logmsg("config: <%s>: unterminated <%s> block\n",
+				       what, tag);
 				return -1;
 			}
-		}
-		if (!pe->name || !*pe->name || !pe->pubkey_b64 ||
-		    !*pe->pubkey_b64) {
-			logmsg("config: <peer> requires both 'name' and 'pubkey'\n");
-			return -1;
-		}
-		a->peer_count++;
-	} else if (!strcmp(tag, "connection")) {
-		/* Per-remote credentials (a uvpn extension): a 'remote' plus
-		 * the cert/key/ca/peer-fingerprint/tls-crypt it should use.
-		 * Omitted fields inherit the global defaults.  An unknown
-		 * sub-directive or a missing 'remote' is a hard error.
-		 */
-		if (a->connection_count >= MAX_REMOTES) {
-			logmsg("config: too many <connection> blocks (max %d)\n",
-				MAX_REMOTES);
-			return -1;
+			*end = '\0';
+			p = end + strlen(closing);
+			if (*p == '\n')
+				p++;
+			*dir = NULL;
+			*val = content;
+			*pp = p;
+			return 1;
 		}
 
-		struct conn_creds *cc = &a->connections[a->connection_count];
-		char *p = content;
+		char *v = l;
 
-		/* Walk the body line by line (not strtok, because nested inline
-		 * blocks span several lines and their content is taken verbatim).
-		 */
-		while (*p) {
-			char *l = p;
-			char *nl = strchr(p, '\n');
+		while (*v && !isspace((unsigned char)*v))
+			v++;
+		if (*v) {
+			*v++ = '\0';
+			while (isspace((unsigned char)*v))
+				v++;
+		}
+		*dir = l;
+		*val = v;
+		*pp = p;
+		return 1;
+	}
+	*pp = p;
+	return 0;
+}
 
-			if (nl) {
-				*nl = '\0';
-				p = nl + 1;
-			} else {
-				p += strlen(p);
+/* "HOST [PORT] [PROTO]", the value of a remote line in a block, into @r */
+static int parse_remote_val(char *val, const char *what, struct remote_cfg *r)
+{
+	char *sp = val;
+
+	while (*sp && !isspace((unsigned char)*sp))
+		sp++;
+	if (*sp) {
+		*sp++ = '\0';
+		while (isspace((unsigned char)*sp))
+			sp++;
+
+		/* sp: the first extra token; split a possible second off */
+		char *tok2 = sp;
+
+		while (*tok2 && !isspace((unsigned char)*tok2))
+			tok2++;
+		if (*tok2) {
+			*tok2++ = '\0';
+			while (isspace((unsigned char)*tok2))
+				tok2++;
+		}
+		if (is_number(sp)) {
+			r->port = atoi(sp);
+			if (*tok2 && parse_proto(tok2, &r->proto) < 0) {
+				logmsg("config: <%s>: unknown proto '%s'\n",
+				       what, tok2);
+				return -1;
 			}
+		} else if (*sp && parse_proto(sp, &r->proto) < 0) {
+			logmsg("config: <%s>: unknown proto '%s'\n", what, sp);
+			return -1;
+		}
+	}
+	if (!*val) {
+		logmsg("config: <%s>: remote needs a host\n", what);
+		return -1;
+	}
+	if (strlen(val) > REMOTE_HOST_MAX) {
+		logmsg("config: <%s>: remote host name too long\n", what);
+		return -1;
+	}
+	r->host = val;
+	return 0;
+}
 
-			/* trim surrounding whitespace (incl. a trailing CR) */
-			while (isspace((unsigned char)*l))
-				l++;
-			size_t ll = strlen(l);
-
-			while (ll && isspace((unsigned char)l[ll - 1]))
-				l[--ll] = '\0';
-			if (*l == '\0' || *l == '#' || *l == ';')
-				continue;
-
-			/* Nested inline credential block: <cert>/<key>/<ca> ...
-			 * </tag>.  Capture the inner PEM verbatim (as the global
-			 * <cert> blocks do) and store it as the *_inline field.
+/*
+ * One setting for connecting to a server or peer, given in a block or at
+ * the top of the config: @dir with its value @val, or, with @dir NULL, a
+ * nested block named @tag with its content @val.  Returns 0 when taken,
+ * OPT_UNKNOWN when it is none of these, -1 on a bad value (logged).
+ */
+static int conn_item(struct conn_cfg *c, const char *what, const char *tag,
+		     const char *dir, char *val)
+{
+	if (!dir) {
+		if (!strcmp(tag, "cert")) {
+			c->cert_inline = val;
+		} else if (!strcmp(tag, "key")) {
+			c->key_inline = val;
+		} else if (!strcmp(tag, "ca")) {
+			c->ca_inline = val;
+		} else if (!strcmp(tag, "auth-user-pass")) {
+			c->auth_user_pass_inline = val;
+		} else if (!strcmp(tag, "tls-crypt")) {
+			c->tls_crypt_inline = val;
+		} else if (!strcmp(tag, "tls-crypt-v2")) {
+			/* shares the one-line form's field, which is a file
+			 * unless it holds the key: so the key it must be
 			 */
-			if (l[0] == '<' && l[1] != '/' && l[ll - 1] == '>') {
-				char btag[16];
-				size_t tl = ll - 2;
-				char closing[20];
-				char *bcontent = p;
-				char *bend = NULL;
-
-				if (tl >= sizeof(btag)) {
-					logmsg("config: <connection>: bad tag\n");
-					return -1;
-				}
-				memcpy(btag, l + 1, tl);
-				btag[tl] = '\0';
-
-				snprintf(closing, sizeof(closing), "</%s>", btag);
-				for (char *q = bcontent;
-				     (q = strstr(q, closing)) != NULL; q++) {
-					if (q == bcontent || q[-1] == '\n') {
-						bend = q;
-						break;
-					}
-				}
-				if (!bend) {
-					logmsg("config: <connection>: unterminated <%s> block\n",
-						btag);
-					return -1;
-				}
-				*bend = '\0';
-				p = bend + strlen(closing);
-				if (*p == '\n')
-					p++;
-
-				if (!strcmp(btag, "cert"))
-					cc->cert_inline = bcontent;
-				else if (!strcmp(btag, "key"))
-					cc->key_inline = bcontent;
-				else if (!strcmp(btag, "ca"))
-					cc->ca_inline = bcontent;
-				else if (!strcmp(btag, "auth-user-pass"))
-					cc->auth_user_pass_inline = bcontent;
-				else {
-					logmsg("config: <connection>: unsupported inline <%s> block\n",
-						btag);
-					return -1;
-				}
-				continue;
-			}
-
-			/* split the directive from the rest of the line */
-			char *val = l;
-
-			while (*val && !isspace((unsigned char)*val))
-				val++;
-			if (*val) {
-				*val++ = '\0';
-				while (isspace((unsigned char)*val))
-					val++;
-			}
-
-			if (!strcmp(l, "remote")) {
-				/* "HOST [PORT] [PROTO]": split off an optional
-				 * numeric port and an optional proto token.
-				 */
-				char *sp = val;
-
-				while (*sp && !isspace((unsigned char)*sp))
-					sp++;
-				if (*sp) {
-					*sp++ = '\0';
-					while (isspace((unsigned char)*sp))
-						sp++;
-					/* sp -> first extra token; split a
-					 * possible second (proto) token off it
-					 */
-					char *tok2 = sp;
-
-					while (*tok2 && !isspace((unsigned char)*tok2))
-						tok2++;
-					if (*tok2) {
-						*tok2++ = '\0';
-						while (isspace((unsigned char)*tok2))
-							tok2++;
-					}
-					if (is_number(sp)) {
-						cc->port = atoi(sp);
-						if (*tok2 &&
-						    parse_proto(tok2, &cc->proto) < 0) {
-							logmsg("config: <connection>: unknown proto '%s'\n",
-								tok2);
-							return -1;
-						}
-					} else if (parse_proto(sp, &cc->proto) < 0) {
-						logmsg("config: <connection>: unknown proto '%s'\n",
-							sp);
-						return -1;
-					}
-				}
-				cc->host = val;
-			} else if (!strcmp(l, "proto")) {
-				if (parse_proto(val, &cc->proto) < 0) {
-					logmsg("config: <connection>: unknown proto '%s'\n",
-						val);
-					return -1;
-				}
-			} else if (!strcmp(l, "cert")) {
-				cc->cert_file = val;
-			} else if (!strcmp(l, "key")) {
-				cc->key_file = val;
-			} else if (!strcmp(l, "ca")) {
-				cc->ca_file = val;
-			} else if (!strcmp(l, "tls-crypt")) {
-				cc->tls_crypt = val;
-			} else if (!strcmp(l, "auth-user-pass")) {
-				/* bare form: credentials in a nested
-				 * <auth-user-pass> block */
-				if (*val)
-					cc->auth_user_pass_file = val;
-			} else if (!strcmp(l, "peer-fingerprint")) {
-				if (cc->fp_count >= MAX_FPS) {
-					logmsg("config: <connection>: too many peer-fingerprints (max %d)\n",
-						MAX_FPS);
-					return -1;
-				}
-				if (parse_fingerprint(val, cc->fps[cc->fp_count]) <
-				    0) {
-					logmsg("config: <connection>: invalid fingerprint: %s\n",
-						val);
-					return -1;
-				}
-				cc->fp_count++;
-			} else {
-				logmsg("config: <connection>: unknown directive '%s'\n",
-					l);
+			if (!strstr(val, "-----BEGIN OpenVPN tls-crypt-v2 client key-----")) {
+				logmsg("config: %s: <tls-crypt-v2> holds no client key\n",
+				       what);
 				return -1;
 			}
+			c->tls_crypt_v2 = val;
+		} else if (!strcmp(tag, "peer-fingerprint")) {
+			/* one per line (OpenVPN 2.6 block form) */
+			char *save = NULL;
+
+			for (char *l = strtok_r(val, "\n", &save); l;
+			     l = strtok_r(NULL, "\n", &save)) {
+				while (isspace((unsigned char)*l))
+					l++;
+				if (*l && add_fingerprint(c, what, l) < 0)
+					return -1;
+			}
+		} else {
+			return OPT_UNKNOWN;
 		}
-		if (!cc->host || !*cc->host) {
-			logmsg("config: <connection> requires a 'remote'\n");
+		return 0;
+	}
+
+	if (!strcmp(dir, "proto")) {
+		if (parse_proto(val, &c->proto) < 0) {
+			logmsg("config: %s: unknown proto '%s'\n", what, val);
 			return -1;
 		}
-		a->connection_count++;
+	} else if (!strcmp(dir, "cert")) {
+		c->cert_file = val;
+	} else if (!strcmp(dir, "key")) {
+		c->key_file = val;
+	} else if (!strcmp(dir, "ca")) {
+		c->ca_file = val;
+	} else if (!strcmp(dir, "tls-crypt")) {
+		c->tls_crypt = val;
+	} else if (!strcmp(dir, "tls-crypt-v2")) {
+		c->tls_crypt_v2 = val;
+	} else if (!strcmp(dir, "auth-user-pass")) {
+		/* bare form: credentials in an <auth-user-pass> block, or
+		 * injected by an embedder
+		 */
+		if (*val)
+			c->auth_user_pass_file = val;
+	} else if (!strcmp(dir, "peer-fingerprint")) {
+		return add_fingerprint(c, what, val);
+	} else if (!strcmp(dir, "remote-cert-tls")) {
+		/* Only the server variant: uvpn connects to servers (pull)
+		 * and to mesh peers, never to clients it would vet this way.
+		 */
+		if (strcmp(val, "server") != 0) {
+			logmsg("config: %s: remote-cert-tls %s: only 'server' is supported\n",
+			       what, val);
+			return -1;
+		}
+		c->remote_cert_tls_server = true;
+	} else if (!strcmp(dir, "server-poll-timeout") ||
+		   !strcmp(dir, "connect-timeout")) {
+		/* connect-timeout is stock's older name for it */
+		c->server_poll_timeout = atoi(val);
+		if (c->server_poll_timeout <= 0) {
+			logmsg("config: %s: %s must be positive\n", what, dir);
+			return -1;
+		}
 	} else {
 		return OPT_UNKNOWN;
 	}
 	return 0;
 }
+
+/* Give @c whatever @base sets and it does not */
+static void conn_inherit(struct conn_cfg *c, const struct conn_cfg *base)
+{
+	if (!c->cert_file && !c->cert_inline) {
+		c->cert_file = base->cert_file;
+		c->cert_inline = base->cert_inline;
+	}
+	if (!c->key_file && !c->key_inline) {
+		c->key_file = base->key_file;
+		c->key_inline = base->key_inline;
+	}
+	/* what to trust (ca, peer-fingerprints) is taken whole or not at
+	 * all
+	 */
+	if (!c->ca_file && !c->ca_inline && !c->fp_count) {
+		c->ca_file = base->ca_file;
+		c->ca_inline = base->ca_inline;
+		memcpy(c->fps, base->fps, sizeof(c->fps));
+		c->fp_count = base->fp_count;
+	}
+	if (!c->tls_crypt && !c->tls_crypt_inline && !c->tls_crypt_v2) {
+		c->tls_crypt = base->tls_crypt;
+		c->tls_crypt_inline = base->tls_crypt_inline;
+		c->tls_crypt_v2 = base->tls_crypt_v2;
+	}
+	if (!c->auth_user_pass_file && !c->auth_user_pass_inline) {
+		c->auth_user_pass_file = base->auth_user_pass_file;
+		c->auth_user_pass_inline = base->auth_user_pass_inline;
+	}
+	c->remote_cert_tls_server |= base->remote_cert_tls_server;
+	if (!c->server_poll_timeout)
+		c->server_poll_timeout = base->server_poll_timeout;
+	if (c->proto == UVPN_PROTO_UNSET)
+		c->proto = base->proto;
+}
+
+/*
+ * A <connection> block: a remote of @pe, with settings of its own (a uvpn
+ * extension; stock takes it as one of the alternatives).  Anything it does
+ * not know is an error at the top; in a <peer> (a profile) it is skipped,
+ * as it is there outside the block.
+ */
+static int parse_connection(struct peer_cfg *pe, char *content, bool lenient)
+{
+	struct remote_cfg *r = new_remote(pe);
+	struct conn_cfg *own = calloc(1, sizeof(*own));
+	char *p = content;
+	char tag[32];
+	char *dir, *val;
+	int n;
+
+	if (!r || !own) {
+		free(own);
+		return -1;
+	}
+	r->own = own; /* like the config buffer, kept for the process */
+	while ((n = block_next(&p, "connection", tag, sizeof(tag), &dir,
+			       &val)) > 0) {
+		int c;
+
+		if (dir && !strcmp(dir, "remote"))
+			c = parse_remote_val(val, "connection", r);
+		else
+			c = conn_item(own, "<connection>", tag, dir, val);
+		if (c == OPT_UNKNOWN && lenient) {
+			logmsg(dir ? "config: <connection>: ignoring '%s'\n" :
+				     "config: <connection>: ignoring <%s> block\n",
+			       dir ? dir : tag);
+			continue;
+		}
+		if (c == OPT_UNKNOWN) {
+			if (dir)
+				logmsg("config: <connection>: unknown directive '%s'\n",
+				       dir);
+			else
+				logmsg("config: <connection>: unsupported inline <%s> block\n",
+				       tag);
+			return -1;
+		}
+		if (c < 0)
+			return -1;
+	}
+	if (n < 0)
+		return -1;
+	if (!r->host) {
+		logmsg("config: <connection> requires a 'remote'\n");
+		return -1;
+	}
+	return 0;
+}
+
+static int peer_walk(struct peer_cfg *pe, char *content, int depth,
+		     bool *unknown);
+
+/* One item of a <peer> body; see parse_peer() */
+static int peer_item(struct peer_cfg *pe, const char *tag, char *dir,
+		     char *val, int depth, bool *unknown)
+{
+	int c;
+
+	if (!dir) {
+		if (!strcmp(tag, "connection"))
+			return parse_connection(pe, val, true);
+	} else if (!strcmp(dir, "name")) {
+		pe->name = val;
+		return 0;
+	} else if (!strcmp(dir, "pubkey")) {
+		pe->pubkey_b64 = val;
+		return 0;
+	} else if (!strcmp(dir, "vpn-ip")) {
+		/* pin the VPN IP this peer may claim (one per family); see
+		 * vpn_claim_resolve()
+		 */
+		uint8_t buf[16];
+
+		if (inet_pton(AF_INET, val, buf) == 1 && !pe->vpn_ip4) {
+			pe->vpn_ip4 = val;
+		} else if (inet_pton(AF_INET6, val, buf) == 1 &&
+			   !pe->vpn_ip6) {
+			pe->vpn_ip6 = val;
+		} else {
+			logmsg("config: <peer>: bad or duplicate vpn-ip '%s'\n",
+			       val);
+			return -1;
+		}
+		return 0;
+	} else if (!strcmp(dir, "pull") || !strcmp(dir, "client")) {
+		pe->pull = true;
+		return 0;
+	} else if (!strcmp(dir, "remote-random")) {
+		pe->remote_random = true;
+		return 0;
+	} else if (!strcmp(dir, "port") || !strcmp(dir, "rport")) {
+		/* in a profile, the server's port */
+		int port = atoi(val);
+
+		if (port < 1 || port > 65535) {
+			logmsg("config: <peer>: bad port '%s'\n", val);
+			return -1;
+		}
+		pe->port = port;
+		return 0;
+	} else if (!strcmp(dir, "remote")) {
+		struct remote_cfg *r = new_remote(pe);
+
+		return r ? parse_remote_val(val, "peer", r) : -1;
+	} else if (!strcmp(dir, "config")) {
+		/* a profile file: its settings are this peer's */
+		if (depth + 1 >= MAX_CONFIG_DEPTH) {
+			logmsg("config: include depth limit reached at %s\n",
+			       val);
+			return -1;
+		}
+
+		char *buf = config_read_path(val);
+
+		return buf ? peer_walk(pe, buf, depth + 1, unknown) : -1;
+	}
+
+	c = conn_item(&pe->conn, "<peer>", tag, dir, val);
+	if (c == OPT_UNKNOWN) {
+		/* instance-wide options (dev, port, verb, ...) and what uvpn
+		 * does not know are skipped, as in a config file
+		 */
+		if (dir)
+			logmsg("config: <peer>: ignoring '%s'\n", dir);
+		else
+			logmsg("config: <peer>: ignoring <%s> block\n", tag);
+		*unknown = true;
+		return 0;
+	}
+	return c;
+}
+
+static int peer_walk(struct peer_cfg *pe, char *content, int depth,
+		     bool *unknown)
+{
+	char *p = content;
+	char tag[32];
+	char *dir, *val;
+	int n;
+
+	while ((n = block_next(&p, "peer", tag, sizeof(tag), &dir, &val)) > 0)
+		if (peer_item(pe, tag, dir, val, depth, unknown) < 0)
+			return -1;
+	return n;
+}
+
+static bool conn_set(const struct conn_cfg *c)
+{
+	static const struct conn_cfg none;
+
+	return memcmp(c, &none, sizeof(none)) != 0;
+}
+
+/*
+ * A <peer> block: a mesh node, trusted by its raw public key (name, pubkey,
+ * optional vpn-ip pins); or, with pull, a server, with its remotes and its
+ * own settings, given inline or with 'config FILE' (a profile of its own:
+ * nothing is taken from the top of this config).
+ */
+static int parse_peer(struct args *a, char *content, int depth)
+{
+	struct peer_cfg *pe = new_peer(a);
+	bool unknown = false;
+
+	if (!pe || peer_walk(pe, content, depth, &unknown) < 0)
+		return -1;
+
+	if (!pe->name || !*pe->name) {
+		logmsg("config: <peer> requires a 'name'\n");
+		return -1;
+	}
+	if (strlen(pe->name) > PEER_NAME_MAX) {
+		logmsg("config: <peer> name longer than %d characters\n",
+		       PEER_NAME_MAX);
+		return -1;
+	}
+	if (!strcmp(pe->name, "profile")) {
+		/* the profile's own server */
+		logmsg("config: <peer>: the name 'profile' is reserved\n");
+		return -1;
+	}
+	for (int i = 0; i < a->peer_count - 1; i++) {
+		if (a->peers[i].name && !strcmp(a->peers[i].name, pe->name)) {
+			logmsg("config: <peer> %s: name used twice\n",
+			       pe->name);
+			return -1;
+		}
+	}
+
+	if (pe->pull) {
+		if (pe->pubkey_b64 || pe->vpn_ip4 || pe->vpn_ip6) {
+			logmsg("config: <peer> %s: pubkey and vpn-ip are for mesh peers, not for a server (pull)\n",
+			       pe->name);
+			return -1;
+		}
+		if (!pe->remote_count) {
+			logmsg("config: <peer> %s: a server needs a 'remote'\n",
+			       pe->name);
+			return -1;
+		}
+		for (int i = 0; i < pe->remote_count; i++)
+			if (pe->remotes[i].own)
+				conn_inherit(pe->remotes[i].own, &pe->conn);
+		return 0;
+	}
+
+	if (pe->remote_count || pe->remote_random || conn_set(&pe->conn)) {
+		logmsg("config: <peer> %s: remotes and credentials are for a server (pull); a mesh peer takes name, pubkey and vpn-ip\n",
+		       pe->name);
+		return -1;
+	}
+	/* silently dropping a peer key is security-relevant */
+	if (unknown) {
+		logmsg("config: <peer> %s: unknown directive (see above)\n",
+		       pe->name);
+		return -1;
+	}
+	if (!pe->pubkey_b64 || !*pe->pubkey_b64) {
+		logmsg("config: <peer> requires both 'name' and 'pubkey'\n");
+		return -1;
+	}
+	return 0;
+}
+
+/* An inline block at the top of a config file */
+static int store_inline(struct args *a, const char *tag, char *content,
+			int depth)
+{
+	if (!strcmp(tag, "peer"))
+		return parse_peer(a, content, depth);
+	if (!strcmp(tag, "connection")) {
+		struct peer_cfg *pe = top_peer(a);
+
+		return pe ? parse_connection(pe, content, false) : -1;
+	}
+	return conn_item(&a->conn, "config", tag, NULL, content);
+}
+
+/* The next free entry of a->peers, or NULL (logged) when there is none */
+static struct peer_cfg *peer_slot(struct args *a)
+{
+	if (a->peer_count >= MAX_PEERS) {
+		logmsg("config: too many peers (max %d)\n", MAX_PEERS);
+		return NULL;
+	}
+	return &a->peers[a->peer_count++];
+}
+
+/*
+ * The peers, once the whole config is read.  The settings given at the top
+ * become the profile's own server's (with pull); without pull, each remote
+ * given at the top is a mesh peer of its own, as it always was.  A
+ * <connection> takes what it does not set from its peer.
+ */
+static int config_peers(struct args *a)
+{
+	struct peer_cfg *old = malloc(sizeof(a->peers));
+	int n = a->peer_count;
+
+	if (!old)
+		return -1;
+	memcpy(old, a->peers, sizeof(a->peers));
+	a->peer_count = 0;
+
+	for (int i = 0; i < n; i++) {
+		struct peer_cfg *pe = &old[i];
+
+		struct peer_cfg *m;
+
+		if (!pe->top) {
+			m = peer_slot(a);
+			if (!m)
+				goto fail;
+			*m = *pe;
+			continue;
+		}
+		for (int j = 0; j < pe->remote_count; j++)
+			if (pe->remotes[j].own)
+				conn_inherit(pe->remotes[j].own, &a->conn);
+		if (a->pull) {
+			if (pe->remote_count) {
+				pe->pull = true;
+				pe->conn = a->conn;
+				m = peer_slot(a);
+				if (!m)
+					goto fail;
+				*m = *pe;
+			}
+			continue;
+		}
+		for (int j = 0; j < pe->remote_count; j++) {
+			m = peer_slot(a);
+			if (!m)
+				goto fail;
+			memset(m, 0, sizeof(*m));
+			m->conn = a->conn;
+			m->remotes[0] = pe->remotes[j];
+			m->remote_count = 1;
+		}
+	}
+	free(old);
+
+	int total = 0;
+
+	for (int i = 0; i < a->peer_count; i++)
+		total += a->peers[i].remote_count;
+	if (total > MAX_REMOTES) {
+		logmsg("config: too many remotes (max %d in all)\n",
+		       MAX_REMOTES);
+		return -1;
+	}
+	return 0;
+fail:
+	free(old);
+	return -1;
+}
+
+static int config_load_buf(char *buf, const char *path, struct args *a,
+			   int depth);
 
 static int config_load_depth(const char *path, struct args *a, int depth)
 {
@@ -715,49 +1108,17 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 		return -1;
 	}
 
-	/* binary: in text mode Windows would shrink CRLFs, so the read would
-	 * come up short of the size ftell() reports
-	 */
-	FILE *fp = fopen(path, "rb");
+	char *buf = config_read_path(path);
 
-	if (!fp) {
-		logmsg("%s: %s\n", path, strerror(errno));
-		return -1;
-	}
+	return buf ? config_load_buf(buf, path, a, depth) : -1;
+}
 
-	/* Read the whole file.  The buffer is intentionally never freed:
-	 * option arguments and inline blocks point straight into it and are
-	 * used for the whole process lifetime.
-	 */
-	fseek(fp, 0, SEEK_END);
-	long size = ftell(fp);
-
-	fseek(fp, 0, SEEK_SET);
-	if (size < 0 || size > 1024 * 1024) {
-		logmsg("config: %s: unreasonable file size\n", path);
-		fclose(fp);
-		return -1;
-	}
-
-	char *buf = malloc((size_t)size + 1);
-
-	if (!buf || fread(buf, 1, (size_t)size, fp) != (size_t)size) {
-		logmsg("config: failed to read %s\n", path);
-		free(buf);
-		fclose(fp);
-		return -1;
-	}
-	buf[size] = '\0';
-	fclose(fp);
-
-	/* CRLF line ends, as a config written on Windows has: drop the CRs */
-	char *w = buf;
-
-	for (const char *r = buf; *r; r++)
-		if (*r != '\r')
-			*w++ = *r;
-	*w = '\0';
-
+/* Parse the config text @buf, read from @path (named in messages) by
+ * config_read_fp()
+ */
+static int config_load_buf(char *buf, const char *path, struct args *a,
+			   int depth)
+{
 	int lineno = 0;
 	char *p = buf;
 
@@ -830,7 +1191,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 					lineno++;
 			lineno++; /* the closing tag line */
 
-			int r = store_inline(a, tag, content);
+			int r = store_inline(a, tag, content, depth);
 
 			if (r == OPT_UNKNOWN) {
 				logmsg(
@@ -900,12 +1261,19 @@ static void wipe_str(const char **s)
 
 void config_wipe_inline_creds(struct args *a)
 {
-	wipe_str(&a->auth_user_pass_inline);
-	for (int i = 0; i < a->connection_count; i++)
-		wipe_str(&a->connections[i].auth_user_pass_inline);
+	wipe_str(&a->conn.auth_user_pass_inline);
+	for (int i = 0; i < a->peer_count; i++) {
+		struct peer_cfg *pe = &a->peers[i];
+
+		wipe_str(&pe->conn.auth_user_pass_inline);
+		for (int j = 0; j < pe->remote_count; j++)
+			if (pe->remotes[j].own)
+				wipe_str(&pe->remotes[j].own
+						  ->auth_user_pass_inline);
+	}
 }
 
-int parse_args(int argc, char **argv, struct args *a)
+static int parse_args_do(int argc, char **argv, struct args *a)
 {
 	memset(a, 0, sizeof(*a));
 	a->port = 1194;
@@ -939,34 +1307,69 @@ int parse_args(int argc, char **argv, struct args *a)
 		i += used;
 	}
 
-	/* Bare 'remote' (global creds) and <connection> blocks (per-remote
-	 * creds) are two ways to declare initiated remotes; combining them is
-	 * not supported (it would also let the two counts overflow the slot
-	 * table).
+	/* What the config holds: the remotes at the top (some <connection>
+	 * blocks with settings of their own?), servers in <peer> blocks, and
+	 * mesh peers trusted by their public key
 	 */
-	if (a->connection_count && a->remote_count) {
-		logmsg("uvpn: bare 'remote' and <connection> blocks cannot be combined\n");
-		return -1;
+	struct peer_cfg *top = NULL;
+	bool servers = false, top_own = false, top_auth = false;
+	int trusted = 0;
+
+	for (int i = 0; i < a->peer_count; i++) {
+		struct peer_cfg *pe = &a->peers[i];
+
+		if (pe->top)
+			top = pe;
+		else if (pe->pull)
+			servers = true;
+		else if (pe->pubkey_b64)
+			trusted++;
+	}
+	for (int i = 0; top && i < top->remote_count; i++) {
+		const struct conn_cfg *own = top->remotes[i].own;
+
+		if (own)
+			top_own = true;
+		if (own && (own->auth_user_pass_file ||
+			    own->auth_user_pass_inline))
+			top_auth = true;
+	}
+
+	int top_n = top ? top->remote_count : 0;
+	const struct conn_cfg *c = &a->conn;
+	bool tc = c->tls_crypt || c->tls_crypt_inline || c->tls_crypt_v2;
+
+	/* Servers in <peer> blocks.  Mixing them with mesh peers is still to
+	 * come: for now the remotes at the top, if any, must be a server too.
+	 */
+	if (servers) {
+		if (a->privkey_b64) {
+			logmsg("uvpn: servers in <peer> blocks cannot be combined with raw-key mode yet\n");
+			return -1;
+		}
+		if (!a->pull && top_n) {
+			logmsg("uvpn: with servers in <peer> blocks, the remotes at the top must be a server too (pull)\n");
+			return -1;
+		}
+		a->pull = 1;
 	}
 
 	/* Credential validation.  dev is optional (a free uvpnX name is
-	 * auto-assigned when omitted).  When <connection> blocks are used,
-	 * each remote's full credential set (its own fields merged over the
-	 * global defaults) is validated per-remote at startup (main.c), so
-	 * the global cert/key/ca/tls-crypt may be partial or absent here.
+	 * auto-assigned when omitted).  A remote with settings of its own,
+	 * and a server in a <peer> block, is validated when it is set up
+	 * (main.c), so then the top's may be partial or absent here.
 	 */
 	if (a->privkey_b64) {
 		/* Raw-key (WireGuard-style) mesh mode: mutually exclusive with
-		 * the X.509 credentials and with per-remote <connection> blocks;
-		 * needs our pubkey plus at least one trusted <peer>.
+		 * the X.509 credentials and with <connection> blocks; needs
+		 * our pubkey plus at least one trusted <peer>.
 		 */
-		if (a->connection_count) {
+		if (top_own) {
 			logmsg("uvpn: <connection> blocks cannot be combined with raw-key mode\n");
 			return -1;
 		}
-		if (a->cert_file || a->cert_inline || a->key_file ||
-		    a->key_inline || a->ca_file || a->ca_inline ||
-		    a->fp_count) {
+		if (c->cert_file || c->cert_inline || c->key_file ||
+		    c->key_inline || c->ca_file || c->ca_inline || c->fp_count) {
 			logmsg("uvpn: privkey (raw-key mode) is mutually exclusive with cert/key/ca/peer-fingerprint\n");
 			return -1;
 		}
@@ -974,76 +1377,80 @@ int parse_args(int argc, char **argv, struct args *a)
 			logmsg("uvpn: privkey requires pubkey\n");
 			return -1;
 		}
-		if (a->peer_count == 0) {
+		if (!trusted) {
 			logmsg("uvpn: raw-key mode requires at least one <peer> block\n");
 			return -1;
 		}
-		if (!a->tls_crypt_file && !a->tls_crypt_inline &&
-		    !a->tls_crypt_v2_file && !a->tls_crypt_v2_inline) {
+		if (!tc) {
 			logmsg("uvpn: tls-crypt is required\n");
 			return -1;
 		}
-	} else if (a->connection_count == 0) {
-		/* X.509 mode without <connection> blocks: the single global
-		 * credential set must be complete.
-		 */
-		if (!a->tls_crypt_file && !a->tls_crypt_inline &&
-		    !a->tls_crypt_v2_file && !a->tls_crypt_v2_inline) {
+	} else if (!top_own && (top_n || !servers)) {
+		/* the settings at the top are used as they are: complete */
+		if (!tc) {
 			logmsg("uvpn: tls-crypt is required\n");
 			return -1;
 		}
-		if ((!a->cert_file && !a->cert_inline) ||
-		    (!a->key_file && !a->key_inline)) {
+		if ((!c->cert_file && !c->cert_inline) ||
+		    (!c->key_file && !c->key_inline)) {
 			logmsg("uvpn: cert and key (or privkey) are required\n");
 			return -1;
 		}
-		if (!a->ca_file && !a->ca_inline && a->fp_count == 0) {
+		if (!c->ca_file && !c->ca_inline && c->fp_count == 0) {
 			logmsg("uvpn: one of ca or peer-fingerprint is required\n");
 			return -1;
 		}
 	}
+
 	/* auth-user-pass is for a server we pull from (stock refuses it
 	 * without pull, too): never sent to mesh peers.  A command-line typo
 	 * is fatal; in a (possibly third-party) config file it is ignored.
 	 */
-	bool any_conn_auth = false;
-
-	for (int i = 0; i < a->connection_count; i++)
-		if (a->connections[i].auth_user_pass_file ||
-		    a->connections[i].auth_user_pass_inline)
-			any_conn_auth = true;
-	if (!a->pull && (a->auth_user_pass_cli || a->auth_user_pass_file ||
-			 a->auth_user_pass_inline || any_conn_auth)) {
+	if (!a->pull && (a->auth_user_pass_cli || c->auth_user_pass_file ||
+			 c->auth_user_pass_inline || top_auth)) {
 		if (a->auth_user_pass_cli) {
 			logmsg("uvpn: --auth-user-pass requires --pull\n");
 			return -1;
 		}
 		logmsg("uvpn: warning: auth-user-pass without pull ignored (credentials are only sent to a server we pull from)\n");
 		config_wipe_inline_creds(a);
-		a->auth_user_pass_file = NULL;
-		for (int i = 0; i < a->connection_count; i++)
-			a->connections[i].auth_user_pass_file = NULL;
+		a->conn.auth_user_pass_file = NULL;
+		for (int i = 0; top && i < top->remote_count; i++)
+			if (top->remotes[i].own)
+				top->remotes[i].own->auth_user_pass_file = NULL;
 	}
 
 	/* tls-crypt-v2: only a client key is supported, which only works
 	 * toward a server; uvpn cannot unwrap other clients' keys
 	 */
-	if (a->tls_crypt_v2_file || a->tls_crypt_v2_inline) {
+	if (c->tls_crypt_v2) {
 		if (!a->pull) {
 			logmsg("uvpn: tls-crypt-v2 requires pull\n");
 			return -1;
 		}
-		if (a->tls_crypt_file || a->tls_crypt_inline) {
+		if (c->tls_crypt || c->tls_crypt_inline) {
 			logmsg("uvpn: use either tls-crypt or tls-crypt-v2\n");
 			return -1;
 		}
 	}
 
-	if (a->remote_cert_tls_server && !a->pull)
+	if (!a->pull && ((top && top->remote_random) || c->server_poll_timeout))
+		logmsg("uvpn: warning: remote-random and server-poll-timeout only apply with pull; mesh peers are all connected at once\n");
+
+	if (c->remote_cert_tls_server && !a->pull)
 		logmsg("uvpn: warning: remote-cert-tls server only applies to servers we pull from; ignored for mesh peers\n");
 
 	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull)
 		logmsg(
 			"uvpn: warning: no ifconfig — peers will have no route to this node\n");
-	return 0;
+	return config_peers(a);
+}
+
+int parse_args(int argc, char **argv, struct args *a)
+{
+	int ret = parse_args_do(argc, argv, a);
+
+	if (ret < 0) /* what was read so far is not used: wipe it */
+		config_wipe_inline_creds(a);
+	return ret;
 }

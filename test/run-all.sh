@@ -23,7 +23,11 @@ TESTS=(
     run-server-interop-test
     run-tls-crypt-v2-test
     run-multi-server-test
+    run-restart-test
+    run-admission-test
     run-multi-cred-test
+    run-failover-test
+    run-failover-peer-test
     run-dynamic-test
     run-dynamic-trust-test
     run-simopen-test

@@ -30,8 +30,10 @@ elsewhere.
   options ignored. Interop is tested against release 2.7.0 and later of the
   reference OpenVPN-compatible implementation.
 - **Multiple servers**: one instance can pull from several servers over a
-  single interface, even when they assign the same peer-id, and servers can be
-  added or removed at runtime with `SIGHUP`.
+  single interface, each a `<peer>` block with its own settings, even when they
+  assign the same peer-id, and servers can be added or removed at runtime with
+  `SIGHUP`. A profile's own `remote` lines are alternatives for one server, as
+  in stock.
 - UDP and TCP transports; IPv4, IPv6, dual stack and IPv6-only.
 - **Authentication**: X.509 certificates verified against a CA or pinned
   fingerprints, raw Ed25519 keys, tls-crypt (tls-crypt-v2 client keys toward
@@ -103,6 +105,18 @@ proto udp
 <cert> ... </cert>
 <key> ... </key>
 <tls-crypt> ... </tls-crypt>
+```
+
+Its `remote` lines, if there are several, are alternatives for one server,
+tried in turn. To connect to another server at the same time, add it as a
+`<peer>` block holding its own settings, inline or as a profile file of its
+own:
+
+```
+<peer>
+name lab
+config lab.ovpn
+</peer>
 ```
 
 Run it with `CAP_NET_ADMIN`, e.g. `sudo uvpn --config node-a.conf`. `SIGHUP`

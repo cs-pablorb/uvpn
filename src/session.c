@@ -27,7 +27,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
-#include "config.h" /* struct peer_id (raw-key trusted peers) */
+#include "config.h" /* struct peer_cfg (raw-key trusted peers) */
 #include "libdco.h"
 #include "clock.h"
 #include "log.h"
@@ -578,11 +578,12 @@ static int vpn_claim_resolve(struct session *sess, struct vpn_claim *c)
 		return -1;
 	}
 
-	const struct peer_id *pe = NULL;
+	const struct peer_cfg *pe = NULL;
 
 	if (sess->rawkey_mode && sess->matched_peer_name[0])
 		for (int i = 0; i < sess->cfg.peer_count; i++)
-			if (!strcmp(sess->cfg.peers[i].name,
+			if (sess->cfg.peers[i].pubkey_b64 &&
+			    !strcmp(sess->cfg.peers[i].name,
 				    sess->matched_peer_name))
 				pe = &sess->cfg.peers[i];
 	if (!pe || (!pe->vpn_ip4 && !pe->vpn_ip6))
@@ -1945,6 +1946,8 @@ static int verify_peer_rawkey_cb(int preverify_ok __attribute__((unused)),
 	 * and adopt that peer's name as this session's identity.
 	 */
 	for (int i = 0; i < sess->cfg.peer_count; i++) {
+		if (!sess->cfg.peers[i].pubkey_b64)
+			continue; /* a server, or a mesh remote outside <peer> */
 		if (rawkey_cert_pubkey_matches(cert,
 					       sess->cfg.peers[i].pubkey_b64) == 1) {
 			snprintf(sess->matched_peer_name,
@@ -2235,6 +2238,11 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 				   cfg->remote_cert_tls_server ?
 					   verify_peer_ca_cb :
 					   NULL);
+	} else {
+		/* never run a session that does not verify its peer */
+		plogmsg(sess->peer_name,
+			"no ca or peer-fingerprint to verify the peer against\n");
+		goto err;
 	}
 
 	/* Create the SSL object with memory BIOs */
