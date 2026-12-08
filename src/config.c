@@ -63,6 +63,7 @@ void usage(const char *prog)
 		"                              defaults to --port; IPv6 host bare)\n"
 		"  tls-crypt FILE|BASE64       tls-crypt static key: a file, or\n"
 		"                              (if not a file) a base64 key\n"
+		"  no-tls-crypt                a server we pull from has none\n"
 		"  tls-crypt-v2 FILE           tls-crypt-v2 client key (pull only)\n"
 		"  cert FILE | key FILE        own certificate / private key\n"
 		"  ca FILE                     CA bundle for peer verification\n"
@@ -397,6 +398,9 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		 */
 		a->pull = 1;
 		return 0;
+	} else if (!strcmp(opt, "no-tls-crypt")) {
+		a->conn.no_tls_crypt = true;
+		return 0;
 	} else if (!strcmp(opt, "remote-random")) {
 		struct peer_cfg *pe = top_peer(a);
 
@@ -714,6 +718,8 @@ static int conn_item(struct conn_cfg *c, const char *what, const char *tag,
 			c->auth_user_pass_file = val;
 	} else if (!strcmp(dir, "peer-fingerprint")) {
 		return add_fingerprint(c, what, val);
+	} else if (!strcmp(dir, "no-tls-crypt")) {
+		c->no_tls_crypt = true;
 	} else if (!strcmp(dir, "remote-cert-tls")) {
 		/* Only the server variant: uvpn connects to servers (pull)
 		 * and to mesh peers, never to clients it would vet this way.
@@ -749,8 +755,8 @@ static void conn_inherit(struct conn_cfg *c, const struct conn_cfg *base)
 		c->key_file = base->key_file;
 		c->key_inline = base->key_inline;
 	}
-	/* what to trust (ca, peer-fingerprints) is taken whole or not at
-	 * all
+	/* what to trust (ca, peer-fingerprints) and the control channel
+	 * key (or no-tls-crypt) are each taken whole or not at all
 	 */
 	if (!c->ca_file && !c->ca_inline && !c->fp_count) {
 		c->ca_file = base->ca_file;
@@ -758,10 +764,12 @@ static void conn_inherit(struct conn_cfg *c, const struct conn_cfg *base)
 		memcpy(c->fps, base->fps, sizeof(c->fps));
 		c->fp_count = base->fp_count;
 	}
-	if (!c->tls_crypt && !c->tls_crypt_inline && !c->tls_crypt_v2) {
+	if (!c->tls_crypt && !c->tls_crypt_inline && !c->tls_crypt_v2 &&
+	    !c->no_tls_crypt) {
 		c->tls_crypt = base->tls_crypt;
 		c->tls_crypt_inline = base->tls_crypt_inline;
 		c->tls_crypt_v2 = base->tls_crypt_v2;
+		c->no_tls_crypt = base->no_tls_crypt;
 	}
 	if (!c->auth_user_pass_file && !c->auth_user_pass_inline) {
 		c->auth_user_pass_file = base->auth_user_pass_file;
@@ -1386,8 +1394,10 @@ static int parse_args_do(int argc, char **argv, struct args *a)
 			return -1;
 		}
 	} else if (!top_own && (top_n || !servers)) {
-		/* the settings at the top are used as they are: complete */
-		if (!tc) {
+		/* the settings at the top are used as they are: complete.  A
+		 * server we pull from may go without tls-crypt, when told so.
+		 */
+		if (!tc && !(a->pull && c->no_tls_crypt)) {
 			logmsg("uvpn: tls-crypt is required\n");
 			return -1;
 		}

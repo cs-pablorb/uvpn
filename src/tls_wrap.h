@@ -38,6 +38,11 @@ struct tls_wrap_key {
 	 */
 	uint16_t wkc_len;
 	uint8_t wkc[TLS_CRYPT_V2_MAX_WKC_LEN];
+	/* No tls-crypt: control packets go as they are, as stock sends them
+	 * to a server without tls-crypt or tls-auth.  Only for a server we
+	 * pull from; TLS still authenticates it.
+	 */
+	bool none;
 };
 
 /*

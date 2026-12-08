@@ -19,7 +19,10 @@
 #      S2's address and installs S1's
 #
 # Set UVPN_FAILOVER_PEER=1 to give the two remotes in a <peer> block, in a
-# config file with CRLF line ends (run-failover-peer-test).
+# config file with CRLF line ends (run-failover-peer-test).  There each is
+# a <connection> that overrides what it inherits: its own tls-crypt over
+# the peer's no-tls-crypt, and for S2 its own ca over the peer's
+# fingerprint, which is S1's only.
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
 #
@@ -176,8 +179,30 @@ tls-crypt $CERTS_DIR/tc.key
 EOF
 )
     if [ "${UVPN_FAILOVER_PEER:-0}" = 1 ]; then
-        printf 'dev tun0\nkeepalive 2 10\nreneg-sec 0\n\n<peer>\nname svc\nclient\n%s\n</peer>\n' \
-            "$server" | sed 's/$/\r/' >"$CLI_CONF"
+        cat <<EOF | sed 's/$/\r/' >"$CLI_CONF"
+dev tun0
+keepalive 2 10
+reneg-sec 0
+
+<peer>
+name svc
+client
+server-poll-timeout $POLL_TIMEOUT
+cert $CERTS_DIR/nodeA.crt
+key $CERTS_DIR/nodeA.key
+peer-fingerprint $(cat "$CERTS_DIR/nodeB.fp")
+no-tls-crypt
+<connection>
+remote $S1_TRANSPORT $VPN_PORT
+tls-crypt $CERTS_DIR/tc.key
+</connection>
+<connection>
+remote $S2_TRANSPORT $VPN_PORT
+tls-crypt $CERTS_DIR/tc.key
+ca $CERTS_DIR/nodeC.crt
+</connection>
+</peer>
+EOF
     else
         printf 'client\ndev tun0\n%s\nkeepalive 2 10\nreneg-sec 0\n' \
             "$server" >"$CLI_CONF"

@@ -74,7 +74,8 @@ meson setup build-wolf -Dcrypto=wolfssl
 ## Quick start
 
 uvpn takes options on the command line (`--opt args`) or one per line in a
-config file (`--config FILE`). A tls-crypt key is always required. Generate
+config file (`--config FILE`). A tls-crypt key is required; a server uvpn
+pulls from that has none takes `no-tls-crypt` in its settings. Generate
 keys with `uvpn --genkey` (an Ed25519 keypair) and `uvpn --genkey-tls-crypt`
 (a tls-crypt key).
 

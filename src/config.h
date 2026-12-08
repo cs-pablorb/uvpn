@@ -46,6 +46,7 @@ struct conn_cfg {
 	const char *tls_crypt; /* a file, or the key in base64 */
 	const char *tls_crypt_inline; /* a <tls-crypt> block */
 	const char *tls_crypt_v2; /* a client key: a file, or its PEM */
+	bool no_tls_crypt; /* a server we pull from that has none: explicit */
 	/* auth-user-pass: a file, or an inline <auth-user-pass> block (two
 	 * lines, user and pass; a uvpn extension, stock has no inline form)
 	 */

@@ -475,6 +475,12 @@ int tls_crypt_wrap(struct tls_wrap_key *key, struct tls_crypt_pid *pid,
 	 */
 	if (plain_len < 1 + SESSION_ID_SIZE)
 		return -1;
+	if (key->none) {
+		if (plain_len > out_max)
+			return -1;
+		memcpy(out, plain, plain_len);
+		return (int)plain_len;
+	}
 
 	size_t payload_len = plain_len - 1 - SESSION_ID_SIZE;
 	size_t out_need =
@@ -534,6 +540,13 @@ int tls_crypt_wrap(struct tls_wrap_key *key, struct tls_crypt_pid *pid,
 int tls_crypt_unwrap(struct tls_wrap_key *key, const uint8_t *pkt,
 		     size_t pkt_len, uint8_t *plain_out, size_t *plain_len)
 {
+	if (key->none) {
+		if (pkt_len < 1 + SESSION_ID_SIZE)
+			return -1;
+		*plain_len = pkt_len - 1 - SESSION_ID_SIZE;
+		memcpy(plain_out, pkt + 1 + SESSION_ID_SIZE, *plain_len);
+		return 0;
+	}
 	if (pkt_len < MIN_CRYPT_PKT)
 		return -1;
 

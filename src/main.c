@@ -565,9 +565,25 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 		logmsg("uvpn: %s: failed to load tls-crypt key\n", rs->label);
 		return -1;
 	}
-	if (k == 0) {
-		logmsg("uvpn: %s: tls-crypt is required\n", rs->label);
+	if (k > 0 && c->no_tls_crypt) {
+		logmsg("uvpn: %s: no-tls-crypt, yet a tls-crypt key\n",
+		       rs->label);
 		return -1;
+	}
+	if (k == 0 && (!pe->pull || !c->no_tls_crypt)) {
+		logmsg(pe->pull ? "uvpn: %s: tls-crypt is required (or no-tls-crypt)\n" :
+				  "uvpn: %s: tls-crypt is required\n",
+		       rs->label);
+		return -1;
+	}
+	if (k == 0) {
+		/* no-tls-crypt, to a server without tls-crypt or tls-auth, as
+		 * stock allows: TLS still authenticates it, but anyone can
+		 * start a handshake
+		 */
+		plogmsg(rs->label, "no tls-crypt: control channel not wrapped\n");
+		rs->initiator_key.none = true;
+		rs->responder_key.none = true;
 	}
 
 	/* credentials, for a server we pull from */

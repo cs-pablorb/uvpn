@@ -551,7 +551,10 @@ Two mutually exclusive modes:
   keyed on the key, and the session adopts the matched peer's `name` as its
   identity. Ed25519 certificate signatures need TLS 1.3, which every session
   requires anyway. `uvpn --genkey` prints a fresh keypair as
-  ready-to-paste directives. tls-crypt stays mandatory in both modes.
+  ready-to-paste directives. tls-crypt stays mandatory in both modes, and
+  for every peer uvpn answers. Only a server uvpn pulls from may go without
+  it, as stock allows: its control packets then go unwrapped, TLS still
+  authenticates the server, but anyone can reach its TLS handshake.
 
 ## Configuration
 

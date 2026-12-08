@@ -38,9 +38,14 @@
 # that the client key opens no inbound session: a mesh peer using it as a
 # plain tls-crypt key must not get a session up (run-tls-crypt-v2-test).
 #
+# Set UVPN_NO_TLS_CRYPT=1 to use neither: plain TLS on the control channel,
+# as stock allows with a server that has no tls-crypt or tls-auth.  uvpn
+# must be told so with no-tls-crypt; without it, it refuses to start.
+#
 # Usage:  bash test/run-server-interop-test.sh
 #         UVPN_SERVER_IPV6=1 bash test/run-server-interop-test.sh
 #         UVPN_TLS_CRYPT_V2=1 bash test/run-server-interop-test.sh
+#         UVPN_NO_TLS_CRYPT=1 bash test/run-server-interop-test.sh
 
 set -euo pipefail
 
@@ -100,6 +105,7 @@ CLI_VPN6=2001:db8:96::1000
 SRV_RENEG=15                    # server drives the soft resets
 
 TLS_CRYPT_V2="${UVPN_TLS_CRYPT_V2:-0}"
+NO_TLS_CRYPT="${UVPN_NO_TLS_CRYPT:-0}"
 PUSH_ROUTES=80
 V2_SRV_KEY="/tmp/uvpn-srvinterop-v2srv-$$.key"
 V2_CLI_KEY="/tmp/uvpn-srvinterop-v2cli-$$.key"
@@ -221,6 +227,9 @@ start_server() {
             --genkey tls-crypt-v2-client "$V2_CLI_KEY" >/dev/null
         tc=(--tls-crypt-v2 "$V2_SRV_KEY")
         echo "[srv-interop] Using tls-crypt-v2 (fresh server and client keys)."
+    elif [ "$NO_TLS_CRYPT" = 1 ]; then
+        tc=()
+        echo "[srv-interop] No tls-crypt: plain TLS control channel."
     fi
     # Enough routes that the server splits its PUSH_REPLY into several
     # parts (push-continuation), as large real deployments do.
@@ -264,6 +273,8 @@ start_client() {
         { echo "<tls-crypt-v2>"; cat "$V2_CLI_KEY"; echo "</tls-crypt-v2>"; } \
             >> "$CLI_CONF"
         tc=()
+    elif [ "$NO_TLS_CRYPT" = 1 ]; then
+        tc=(--no-tls-crypt)
     fi
     ip netns exec "$CLI_NS" \
         "$UVPN" \
@@ -285,6 +296,24 @@ start_client() {
 # ------------------------------------------------------------------ #
 # Checks                                                               #
 # ------------------------------------------------------------------ #
+
+# Without tls-crypt and without no-tls-crypt, uvpn must not start
+no_tls_crypt_refused() {
+    local out
+    if out=$(ip netns exec "$CLI_NS" timeout 5 "$UVPN" --pull --dev tun9 \
+            --port "$VPN_PORT" --remote "$SRV_TRANSPORT" "$VPN_PORT" \
+            --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
+            --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" 2>&1); then
+        echo "[srv-interop] ERROR: uvpn ran without tls-crypt or no-tls-crypt"
+        return 1
+    fi
+    grep -q "tls-crypt is required" <<<"$out" || {
+        echo "[srv-interop] ERROR: uvpn failed, but not for want of tls-crypt:"
+        echo "$out" | tail -3
+        return 1
+    }
+    echo "[srv-interop] Without no-tls-crypt, uvpn refuses to start."
+}
 
 both_alive() {
     kill -0 "$SRV_PID" 2>/dev/null || { echo "[srv-interop] ERROR: openvpn server died"; return 1; }
@@ -452,6 +481,7 @@ check_prereqs
 ensure_certs
 setup_namespaces
 start_server
+[ "$NO_TLS_CRYPT" = 1 ] && no_tls_crypt_refused
 start_client
 wait_for_tunnel
 push_checks
