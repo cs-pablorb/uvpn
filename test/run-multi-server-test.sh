@@ -267,8 +267,8 @@ start_client() {
     # connected at once.  (Remotes listed together at the top would be
     # alternatives for one server.)
     # The top has no ca or peer-fingerprint, so no inbound peer is
-    # answered (check 6).  s2 is written as a profile may be: port, and
-    # a <connection> with an option uvpn skips.
+    # answered (check 6).  s2 is written as a profile may be: port, a
+    # <connection> with an option uvpn skips, an indented closing tag.
     cat >"$CLI_CONF" <<EOF
 dev tun0
 port $VPN_PORT
@@ -295,7 +295,7 @@ port $S2_PORT
 <connection>
 remote $S2_TRANSPORT
 explicit-exit-notify 1
-</connection>
+  </connection>
 tls-crypt $CERTS_DIR/tc.key
 cert $CERTS_DIR/nodeA.crt
 key $CERTS_DIR/nodeA.key
