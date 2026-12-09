@@ -47,7 +47,6 @@ uvpn_sources = [
     'src/crypto.c',
     'src/rawkey.c',
     'src/session.c',
-    'src/transport.c',
     'src/log.c',
 ]
 
