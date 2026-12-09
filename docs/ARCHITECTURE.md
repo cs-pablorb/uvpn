@@ -395,7 +395,7 @@ uvpn separates the two notions of "peer id":
 To let the kernel tell two same-rx_id peers apart, **each pulled remote gets its
 own dedicated ephemeral-port UDP socket** (`struct remote_slot.udp_sock` in
 `main.c`; bound once at startup; `NULL` for non-pull). The peer is then registered
-with `ldco_new_peer_sock()` using its unique `dco_peer_id` as the handle but
+with `ldco_new_peer()` using its unique `dco_peer_id` as the handle but
 `rx_id = tx_id =` the pushed peer-id, plus the per-remote socket. The kernel
 matches inbound DATA_V2 on `rx_id` and breaks ties between same-rx_id peers by
 the **receiving socket** (the `OVPN_A_PEER_RX_ID` attribute). This attribute

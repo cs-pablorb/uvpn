@@ -990,7 +990,7 @@ static int install_keys(struct session *sess)
 		 * TCP peer and udco does not need one).  UDP: the remote is
 		 * the peer's address.
 		 */
-		ret = ldco_new_peer_sock(
+		ret = ldco_new_peer(
 			sess->cfg.dco, sess->cfg.dco_peer_id, tx_id, rx_id,
 			sess->cfg.sock, NULL,
 			sess->cfg.tcp ?
