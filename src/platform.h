@@ -16,9 +16,10 @@
  *     to apply the corresponding configuration (a JNI bridge forwards them
  *     as callbacks; a test harness reads them from the log).
  *
- * socket_created() fires for every UDP transport socket right after
- * bind(): an Android embedder must VpnService.protect() the fd there so
- * tunnel transport escapes the VPN's own routes.
+ * socket_created() fires for every transport socket (UDP, the TCP
+ * listener, each TCP connection) before it carries traffic: an Android
+ * embedder must VpnService.protect() the fd there so tunnel transport
+ * escapes the VPN's own routes.
  *
  * Copyright (C) 2026 Clavenza Srl
  * Author: Antonio Quartulli <antonio@clavenza.it>
@@ -78,7 +79,7 @@ struct platform_ops {
 	void (*stats)(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
 		      uint64_t tx_pkts);
 
-	/* a UDP transport socket was created and bound */
+	/* a transport socket (UDP, TCP listener or connection) was created */
 	void (*socket_created)(int fd);
 
 	/* The server deferred authentication and requires off-band MFA.

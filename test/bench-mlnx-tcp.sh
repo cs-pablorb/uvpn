@@ -6,7 +6,7 @@
 # interconnected Mellanox SFP ports (mlnx0/mlnx1, cabled together) so traffic
 # actually crosses the card.  Unlike bench-mlnx.sh (UDP transport), every uvpn
 # instance here runs with `--proto tcp`, so control AND data ride one TCP byte
-# stream (src/transport.c), which uvpn sets TCP_NODELAY on unconditionally.
+# stream (owned by libdco), which sets TCP_NODELAY on it unconditionally.
 #
 # measured for each data-plane backend:
 #   udco        uvpn userspace data plane (LIBDCO_BACKEND=userspace)

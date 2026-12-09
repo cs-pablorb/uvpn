@@ -180,16 +180,20 @@ Once keys are derived, `install_keys` (`session.c`) registers the peer with
 data path. The new key is staged in DCO's secondary slot and promoted with
 `dco_swap_keys()` so the data plane never stalls across a rekey.
 
-libdco is always opened in `DCO_MODE_MP`. libdco also owns uvpn's UDP sockets
-(`ldco_udp_open`): it polls them through `ldco_get_fd()`, drains them in
+libdco is always opened in `DCO_MODE_MP`. libdco also owns all of uvpn's
+sockets: UDP sockets (`ldco_udp_open`), the TCP listener (`ldco_tcp_listen`)
+and TCP connections (`ldco_tcp_connect`, or accepted through the `tcp_accept`
+callback). It polls them through `ldco_get_fd()`, drains them in
 `ldco_process_events()`, handles data packets itself (the userspace backend
 decrypts them; the kernel backend never lets them surface) and hands only
 control packets back, through the `control_rx` callback (`on_control_rx` in
-`main.c`). uvpn sends its control packets with `ldco_socket_send()`. Keeping
-the transport behind libdco's API is what lets a backend whose data plane owns
-the sockets itself (such as a Windows driver) be added without touching uvpn.
-TCP connections are still uvpn's own: on the userspace backend a data packet
-read off a stream is handed to `ldco_rx()`. Managed-tun mode (`--tun-fd`, for
+`main.c`). uvpn sends its control packets with `ldco_socket_send()`. Over TCP
+libdco adds and removes OpenVPN's 2-byte length prefix and keeps one ordered
+send queue per connection, shared by control and data packets; a connection
+that fails is reported through `socket_closed`, and uvpn tears its session
+down after the event pass. Keeping the transport behind libdco's API is what
+lets a backend whose data plane owns the sockets itself (such as a Windows
+driver) be added without touching uvpn. Managed-tun mode (`--tun-fd`, for
 Android embedding) forces the userspace backend and points it at the
 embedder's fd.
 
@@ -220,8 +224,8 @@ addresses, AF_INET fallback) is bound to `--port` and shared by all mesh peers
 and stock-p2p peers. Pulled remotes are the exception: each gets its own
 ephemeral-port socket (see [multi-server](#multi-server-mode-pull)). All of
 them are opened through libdco, which polls and drains them (see
-[the data plane](#the-data-plane-libdco)); the poll loop itself watches only
-the libdco fd, the TCP listener and TCP connections.
+[the data plane](#the-data-plane-libdco)), as are the TCP listener and TCP
+connections; the poll loop itself watches only the libdco fd.
 
 **Crypto-free demux.** Inbound datagrams are routed *before* any cryptography,
 using only the cleartext outer header (opcode in byte 0, sender session-id in
