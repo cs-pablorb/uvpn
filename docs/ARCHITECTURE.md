@@ -568,7 +568,7 @@ a peer that announces no `IV_IPV4` gets its VPN IP from the optional second
 (DATA_V2 + REQUEST_PUSH + TLS_KEY_EXPORT + NCP_P2P + CC_EXIT_NOTIFY) makes the
 peer enable DATA_V2 with that peer-id in p2p mode.
 
-Not supported: net30 topology, TCP, compression.
+Not supported: net30 topology, compression.
 
 ### Packet-size invariants
 
