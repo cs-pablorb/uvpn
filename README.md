@@ -114,6 +114,9 @@ the kernel module.
 
 ## Testing
 
+`meson test -C build --suite unit` runs the unit tests (`test/unit/`): the
+config parser, the link table and the per-session trust, without a network.
+
 `test/` holds 25 end-to-end tests that run unprivileged in user and network
 namespaces; `bash test/run-all.sh` runs each on both data-plane backends. The
 interop tests need an OpenVPN-compatible reference binary, release 2.7.0 or

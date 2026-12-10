@@ -71,3 +71,29 @@ executable('uvpn',
     include_directories  : include_directories('.'),
     dependencies         : [libdco] + crypto_deps,
     install              : true)
+
+# Unit tests (meson test).  A test may include the source file it covers, to
+# reach its static helpers; it then links every other source.
+unit_tests = {
+    'config'  : ['src/config.c', 'src/log.c'],
+    'main'    : uvpn_sources,
+    'session' : uvpn_sources,
+}
+foreach name, srcs : unit_tests
+    covered = name == 'config' ? [] : ['src/@0@.c'.format(name)]
+    linked = []
+    foreach s : srcs
+        if s not in covered and s != 'src/main.c'
+            linked += s
+        endif
+    endforeach
+    test(name,
+        executable('test-' + name,
+            sources             : ['test/unit/test-@0@.c'.format(name)] +
+                                  linked + [version_h],
+            c_args              : uvpn_c_args,
+            include_directories : include_directories('.'),
+            dependencies        : [libdco] + crypto_deps,
+            build_by_default    : false),
+        suite : 'unit')
+endforeach

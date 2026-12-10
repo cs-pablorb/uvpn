@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: MPL-2.0
+/*
+ * uvpn — unit tests of the config parser: <peer>, <pull> and <connection>
+ * blocks, failover remotes, and the validation of mixed configurations.
+ *
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
+ */
+#define _GNU_SOURCE
+
+#include "src/config.h"
+#include "unit.h"
+
+#define FP_A                                                                  \
+	"SHA256:57:4E:43:8A:37:34:C1:79:E0:63:0C:EB:DE:F0:56:C7:D2:AD:59:FA:" \
+	"77:6B:FC:6C:72:F8:A5:49:ED:54:B6:56"
+#define FP_B                                                                  \
+	"11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:" \
+	"11:11:11:11:11:11:11:11:11:11"
+
+/* Our own identities and the shared tls-crypt key (paths: the parser only
+ * records them) */
+#define TC "tls-crypt tc.key\n"
+#define RAWKEY "privkey PRIV\npubkey PUB\n"
+#define X509_ID "cert node.crt\nkey node.key\n"
+
+#define PEER_PUB(name) "<peer>\nname " name "\npubkey PUB_" name "\n</peer>\n"
+
+static struct args A;
+
+static int parse(const char *text)
+{
+	char *argv[] = { "uvpn", "--config", (char *)unit_write_file(text),
+			 NULL };
+	int ret;
+
+	unit_log_reset();
+	ret = parse_args(3, argv, &A);
+	unlink(argv[2]);
+	return ret;
+}
+
+/* Assert @text is refused, logging @why */
+#define REJECT(text, why)                \
+	do {                             \
+		CHECK(parse(text) < 0);  \
+		CHECK_LOG(why);          \
+	} while (0)
+
+static void test_peer_pubkey_remotes(void)
+{
+	CHECK(parse(TC RAWKEY "<peer>\n"
+			      "name node-b\n"
+			      "pubkey PUB_B\n"
+			      "remote 192.0.2.1 1195 tcp\n"
+			      "remote b.example\n"
+			      "remote 2001:db8::1 udp\n"
+			      "vpn-ip 10.0.0.2\n"
+			      "vpn-ip fd00::2\n"
+			      "</peer>\n") == 0);
+	CHECK(A.peer_count == 1);
+
+	const struct peer_id *pe = &A.peers[0];
+
+	CHECK(!strcmp(pe->name, "node-b"));
+	CHECK(!strcmp(pe->pubkey_b64, "PUB_B"));
+	CHECK(!pe->has_fp);
+	CHECK(pe->remote_count == 3);
+	CHECK(!strcmp(pe->remotes[0].host, "192.0.2.1"));
+	CHECK(pe->remotes[0].port == 1195);
+	CHECK(pe->remotes[0].proto == UVPN_PROTO_TCP);
+	/* port and proto left to inherit */
+	CHECK(!strcmp(pe->remotes[1].host, "b.example"));
+	CHECK(pe->remotes[1].port == 0);
+	CHECK(pe->remotes[1].proto == UVPN_PROTO_UNSET);
+	/* a proto without a port */
+	CHECK(!strcmp(pe->remotes[2].host, "2001:db8::1"));
+	CHECK(pe->remotes[2].port == 0);
+	CHECK(pe->remotes[2].proto == UVPN_PROTO_UDP);
+	CHECK(!strcmp(pe->vpn_ip4, "10.0.0.2"));
+	CHECK(!strcmp(pe->vpn_ip6, "fd00::2"));
+	/* a <peer> is not a server and not a bare remote */
+	CHECK(A.remote_count == 0 && A.pull_count == 0);
+}
+
+static void test_peer_fingerprint_x509(void)
+{
+	/* X.509 mesh trusting by <peer> fingerprint: no ca needed */
+	CHECK(parse(TC X509_ID "<peer>\n"
+			    "name node-a\n"
+			    "peer-fingerprint " FP_A "\n"
+			    "remote 192.0.2.1\n"
+			    "</peer>\n"
+			    "<peer>\n"
+			    "name node-b\n"
+			    "peer-fingerprint " FP_B "\n"
+			    "</peer>\n") == 0);
+	CHECK(A.peer_count == 2);
+	CHECK(A.peers[0].has_fp && !A.peers[0].pubkey_b64);
+	CHECK(A.peers[0].fp[0] == 0x57 && A.peers[0].fp[31] == 0x56);
+	CHECK(A.peers[0].remote_count == 1);
+	/* the "SHA256:" prefix is optional */
+	CHECK(A.peers[1].has_fp && A.peers[1].fp[0] == 0x11);
+	CHECK(A.peers[1].remote_count == 0);
+}
+
+static void test_peer_mixed_identities(void)
+{
+	/* an X.509 node may trust a raw-key peer by its public key */
+	CHECK(parse(TC X509_ID PEER_PUB("node-b")) == 0);
+	/* a raw-key node may trust an X.509 peer by its fingerprint */
+	CHECK(parse(TC RAWKEY "<peer>\nname node-a\npeer-fingerprint " FP_A
+			      "\n</peer>\n") == 0);
+}
+
+static void test_peer_block_errors(void)
+{
+	const char *need = "requires a 'name' and either a 'pubkey' or a "
+			   "'peer-fingerprint'";
+
+	REJECT(TC RAWKEY "<peer>\npubkey P\n</peer>\n", need);
+	REJECT(TC RAWKEY "<peer>\nname n\n</peer>\n", need);
+	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\npeer-fingerprint " FP_A
+			 "\n</peer>\n",
+	       need);
+	REJECT(TC RAWKEY "<peer>\nname n\npeer-fingerprint " FP_A
+			 "\npeer-fingerprint " FP_B "\n</peer>\n",
+	       "bad or duplicate peer-fingerprint");
+	REJECT(TC RAWKEY "<peer>\nname n\npeer-fingerprint 12:34\n</peer>\n",
+	       "bad or duplicate peer-fingerprint");
+	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\nremote\n</peer>\n",
+	       "'remote' needs a host");
+	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\nremote h 1 sctp\n</peer>\n",
+	       "unknown proto 'sctp'");
+	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\n"
+			 "remote h1\nremote h2\nremote h3\nremote h4\n"
+			 "remote h5\nremote h6\nremote h7\nremote h8\n"
+			 "remote h9\n</peer>\n",
+	       "<peer>: too many remotes (max 8)");
+	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\nvpn-ip 10.0.0.1\n"
+			 "vpn-ip 10.0.0.2\n</peer>\n",
+	       "bad or duplicate vpn-ip");
+	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\nvpn-ip nope\n</peer>\n",
+	       "bad or duplicate vpn-ip");
+	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\nproto tcp\n</peer>\n",
+	       "<peer>: unknown directive 'proto'");
+}
+
+static void test_peer_names(void)
+{
+	char conf[1024];
+	char name[80];
+
+	REJECT(TC RAWKEY "<peer>\nname node b\npubkey P\n</peer>\n",
+	       "must be 1-63 characters without spaces");
+	REJECT(TC RAWKEY PEER_PUB("node-b") PEER_PUB("node-b"),
+	       "duplicate <peer> name 'node-b'");
+
+	/* 63 characters is the longest a session identity holds */
+	memset(name, 'n', 63);
+	name[63] = '\0';
+	snprintf(conf, sizeof(conf), TC RAWKEY "<peer>\nname %s\npubkey P\n"
+					       "</peer>\n",
+		 name);
+	CHECK(parse(conf) == 0);
+	strcat(name, "n");
+	snprintf(conf, sizeof(conf), TC RAWKEY "<peer>\nname %s\npubkey P\n"
+					       "</peer>\n",
+		 name);
+	REJECT(conf, "must be 1-63 characters without spaces");
+}
+
+static void test_mesh_identity_required(void)
+{
+	/* <peer>s, but nothing to present to them */
+	REJECT(TC PEER_PUB("node-b"),
+	       "<peer> blocks need privkey/pubkey or cert/key");
+	REJECT(TC "cert node.crt\n" PEER_PUB("node-b"),
+	       "<peer> blocks need privkey/pubkey or cert/key");
+	REJECT(TC "privkey PRIV\n" PEER_PUB("node-b"),
+	       "privkey requires pubkey");
+	REJECT(TC RAWKEY, "requires at least one <peer> block");
+	REJECT(RAWKEY PEER_PUB("node-b"), "tls-crypt is required");
+	/* X.509 dialing with nothing to verify the peer by */
+	REJECT(TC X509_ID "remote 192.0.2.1\n",
+	       "one of ca, peer-fingerprint or <peer> is required");
+	CHECK(parse(TC X509_ID "ca ca.crt\nremote 192.0.2.1\n") == 0);
+	CHECK(parse(TC X509_ID "peer-fingerprint " FP_A "\nremote 192.0.2.1\n") ==
+	      0);
+}
+
+static void test_pull_blocks(void)
+{
+	CHECK(parse(TC "<pull>\n"
+		       "name s1\n"
+		       "remote 192.0.2.1 1194 udp\n"
+		       "remote 192.0.2.2 443 tcp\n"
+		       "cert s1.crt\nkey s1.key\nca s1-ca.crt\n"
+		       "</pull>\n"
+		       "<pull>\n"
+		       "proto tcp\n"
+		       "remote 198.51.100.1\n"
+		       "cert s2.crt\nkey s2.key\n"
+		       "peer-fingerprint " FP_A "\n"
+		       "</pull>\n") == 0);
+	CHECK(A.pull_count == 2 && A.connection_count == 0);
+	CHECK(!strcmp(A.pulls[0].name, "s1"));
+	CHECK(A.pulls[0].remote_count == 2);
+	CHECK(A.pulls[0].remotes[1].port == 443);
+	CHECK(A.pulls[0].remotes[1].proto == UVPN_PROTO_TCP);
+	CHECK(!strcmp(A.pulls[0].ca_file, "s1-ca.crt"));
+	CHECK(!A.pulls[1].name);
+	CHECK(A.pulls[1].proto == UVPN_PROTO_TCP);
+	CHECK(A.pulls[1].fp_count == 1);
+}
+
+static void test_pull_errors(void)
+{
+	REJECT(TC X509_ID "ca c\n<pull>\nname s\n</pull>\n",
+	       "<pull> requires a 'remote'");
+	REJECT(TC X509_ID "ca c\n<pull>\nname s 1\nremote h\n</pull>\n",
+	       "must be 1-63 characters without spaces");
+	REJECT(TC X509_ID "ca c\n<pull>\nname s\nremote h\n</pull>\n"
+		       "<pull>\nname s\nremote h2\n</pull>\n",
+	       "duplicate <pull> name 's'");
+	REJECT(TC X509_ID "ca c\n<pull>\nremote h\npubkey P\n</pull>\n",
+	       "<pull>: unknown directive 'pubkey'");
+	/* 'name' is a <pull> directive only */
+	REJECT(TC X509_ID "ca c\n<connection>\nname s\nremote h\n</connection>\n",
+	       "<connection>: unknown directive 'name'");
+}
+
+static void test_connection_alternatives(void)
+{
+	CHECK(parse(TC X509_ID "ca c\n<connection>\n"
+			    "proto tcp\n"
+			    "remote 192.0.2.1\n"
+			    "remote 192.0.2.2 1195 udp\n"
+			    "</connection>\n") == 0);
+	CHECK(A.connection_count == 1);
+	CHECK(A.connections[0].proto == UVPN_PROTO_TCP);
+	CHECK(A.connections[0].remote_count == 2);
+	CHECK(A.connections[0].remotes[0].proto == UVPN_PROTO_UNSET);
+	CHECK(A.connections[0].remotes[1].proto == UVPN_PROTO_UDP);
+	REJECT(TC X509_ID "ca c\nremote h\n<connection>\nremote h2\n"
+		       "</connection>\n",
+	       "bare 'remote' and <connection> blocks cannot be combined");
+}
+
+static void test_servers_and_mesh_together(void)
+{
+	/* a raw-key mesh next to X.509 servers: each block keeps its role */
+	CHECK(parse(TC RAWKEY X509_ID "ca ca.crt\n"
+				   "<pull>\nname office\nremote 192.0.2.1\n"
+				   "</pull>\n"
+				   "<peer>\nname node-b\npubkey PUB_B\n"
+				   "remote 192.0.2.7\n</peer>\n"
+				   "<peer>\nname node-c\npeer-fingerprint " FP_A
+				   "\n</peer>\n") == 0);
+	CHECK(A.pull_count == 1 && A.peer_count == 2);
+	CHECK(A.privkey_b64 && A.cert_file && A.ca_file);
+	CHECK(A.remote_count == 0 && A.connection_count == 0);
+}
+
+static void test_peer_tls_crypt_required(void)
+{
+	/* <peer>s use the global key: an X.509 node needs it too, even with
+	 * servers bringing their own */
+	REJECT(X509_ID PEER_PUB("node-b"), "tls-crypt is required");
+	REJECT(X509_ID "<pull>\nremote h\nca c\ntls-crypt s.key\n</pull>\n"
+		       PEER_PUB("node-b"),
+	       "tls-crypt is required");
+	CHECK(parse(X509_ID "<pull>\nremote h\nca c\ntls-crypt s.key\n"
+			    "</pull>\n") == 0);
+}
+
+static void test_peer_identity_halves(void)
+{
+	REJECT(TC "key node.key\n" PEER_PUB("node-b"),
+	       "<peer> blocks need privkey/pubkey or cert/key");
+	/* the raw key may serve the mesh next to <connection> servers */
+	CHECK(parse(TC RAWKEY X509_ID "ca c\n<connection>\nremote h\n"
+				      "</connection>\n" PEER_PUB("node-b")) ==
+	      0);
+}
+
+static void test_peer_body_whitespace(void)
+{
+	/* CRLF line endings and trailing blanks never reach the values */
+	CHECK(parse(TC RAWKEY "<peer>\r\nname node-b \r\npubkey PUB_B\t\r\n"
+			      "remote 192.0.2.1 1195\r\n</peer>\n") == 0);
+	CHECK(!strcmp(A.peers[0].name, "node-b"));
+	CHECK(!strcmp(A.peers[0].pubkey_b64, "PUB_B"));
+	CHECK(A.peers[0].remotes[0].port == 1195);
+	REJECT(TC RAWKEY "<peer>\nname\npubkey P\n</peer>\n",
+	       "requires a 'name' and either");
+	REJECT(TC RAWKEY "<peer>\nname a\tb\npubkey P\n</peer>\n",
+	       "must be 1-63 characters without spaces");
+}
+
+static void test_peer_table_full(void)
+{
+	char conf[8192];
+	size_t n = 0;
+
+	n += snprintf(conf + n, sizeof(conf) - n, TC RAWKEY);
+	for (int i = 0; i <= MAX_PEERS; i++)
+		n += snprintf(conf + n, sizeof(conf) - n,
+			      "<peer>\nname p%d\npubkey P\n</peer>\n", i);
+	REJECT(conf, "too many <peer> blocks (max 16)");
+}
+
+/* Build a config with @pulls one-remote <pull> blocks and @dialed dialing
+ * plus @listening non-dialing <peer>s */
+static int parse_counts(int pulls, int dialed, int listening)
+{
+	static char conf[16384];
+	size_t n = 0;
+
+	n += snprintf(conf + n, sizeof(conf) - n, TC RAWKEY X509_ID "ca c\n");
+	for (int i = 0; i < pulls; i++)
+		n += snprintf(conf + n, sizeof(conf) - n,
+			      "<pull>\nremote 192.0.2.%d\n</pull>\n", i + 1);
+	for (int i = 0; i < dialed + listening; i++)
+		n += snprintf(conf + n, sizeof(conf) - n,
+			      "<peer>\nname p%d\npubkey P%d\n%s</peer>\n", i,
+			      i, i < dialed ? "remote 198.51.100.1\n" : "");
+	return parse(conf);
+}
+
+static void test_link_count(void)
+{
+	/* only the <peer>s we dial take a link */
+	CHECK(parse_counts(MAX_REMOTES - 1, 1, MAX_PEERS - 1) == 0);
+	CHECK(parse_counts(MAX_REMOTES - 1, 2, 0) < 0);
+	CHECK_LOG("too many remotes, <pull> and dialed <peer> blocks");
+	/* bare remotes count too */
+	CHECK(parse(TC RAWKEY "remote h1\nremote h2\n"
+			      "<peer>\nname a\npubkey P\nremote x\n</peer>\n") ==
+	      0);
+	CHECK(A.remote_count == 2 && A.peer_count == 1);
+	CHECK(parse_counts(0, 0, MAX_PEERS) == 0);
+	CHECK(parse_counts(0, MAX_REMOTES, 0) == 0);
+}
+
+int main(void)
+{
+	unit_init();
+	RUN(test_peer_pubkey_remotes);
+	RUN(test_peer_fingerprint_x509);
+	RUN(test_peer_mixed_identities);
+	RUN(test_peer_block_errors);
+	RUN(test_peer_names);
+	RUN(test_mesh_identity_required);
+	RUN(test_pull_blocks);
+	RUN(test_pull_errors);
+	RUN(test_connection_alternatives);
+	RUN(test_servers_and_mesh_together);
+	RUN(test_link_count);
+	RUN(test_peer_tls_crypt_required);
+	RUN(test_peer_identity_halves);
+	RUN(test_peer_body_whitespace);
+	RUN(test_peer_table_full);
+	return unit_done();
+}

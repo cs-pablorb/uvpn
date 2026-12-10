@@ -2,15 +2,16 @@
 # SPDX-License-Identifier: MPL-2.0
 # run-all.sh — the full uvpn test matrix, CI entry point
 #
-# Runs every integration test against both libdco data-plane backends
-# (kernel DCO and userspace/udco).  With UVPN_BIN/LIBDCO_BUILD pointing at
+# Runs the unit tests, then every integration test against both libdco
+# data-plane backends (kernel DCO and userspace/udco).  With
+# UVPN_BIN/LIBDCO_BUILD pointing at
 # a wolfSSL build (and LD_LIBRARY_PATH at the wolfSSL lib), the same matrix
 # covers that crypto backend — see CLAUDE.md.
 #
 # Exit code: 0 only if every test passes.  ~15 minutes.
 #
 # Usage:  bash test/run-all.sh
-#         UVPN_BIN=... LIBDCO_BUILD=... bash test/run-all.sh
+#         UVPN_BIN=... LIBDCO_BUILD=... [UNIT_BUILD=...] bash test/run-all.sh
 
 set -u
 
@@ -44,6 +45,23 @@ TESTS=(
 )
 
 fail=0
+
+# unit tests first, from the build directory under test: UNIT_BUILD, else
+# UVPN_BIN's, else ../build
+if [ -n "${UVPN_BIN:-}" ]; then
+    UNIT_BUILD="${UNIT_BUILD:-$(dirname "$UVPN_BIN")}"
+fi
+UNIT_BUILD="${UNIT_BUILD:-$SCRIPT_DIR/../build}"
+printf "%-26s %-12s " "unit" "(meson):"
+log="/tmp/uvpn-runall-unit.log"
+if meson test -C "$UNIT_BUILD" --suite unit >"$log" 2>&1; then
+    echo PASS
+    rm -f "$log"
+else
+    echo "FAIL (log: $log)"
+    fail=1
+fi
+
 for backend in kernel userspace; do
     if [ "$backend" = userspace ]; then
         export LIBDCO_BACKEND=userspace
