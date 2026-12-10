@@ -2027,6 +2027,11 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 				   cfg->remote_cert_tls_server ?
 					   verify_peer_ca_cb :
 					   NULL);
+	} else {
+		/* never a handshake that verifies nobody */
+		plogmsg(sess->peer_name,
+			"no ca or peer-fingerprint to verify the peer with\n");
+		goto err;
 	}
 
 	/* Create the SSL object with memory BIOs */

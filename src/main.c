@@ -288,6 +288,7 @@ struct app_ctx {
 	int udp_family; /* AF_INET or AF_INET6 (dual-stack); also resolve family */
 	ldco_context_t *dco;
 	struct tls_wrap_key initiator_key, responder_key;
+	bool have_global_tc; /* the two keys above are loaded */
 
 	/* Per-poll traffic accumulator: zeroed before each stats poll, then
 	 * summed across the active peers by on_peer_stats()
@@ -1302,10 +1303,26 @@ static bool session_preauth(const struct session *s)
  *   authentication at once (a TCP connection flood from one host, or a
  *   tls-crypt key holder spraying resets).
  */
+/* Can an inbound peer be authenticated at all?  It needs the global tls-crypt
+ * key, and a <peer> list, CA or peer-fingerprint to verify it against (the
+ * live trust set: a reload may change it).  Otherwise the config only ever
+ * dials out. */
+static bool inbound_enabled(const struct app_ctx *ctx)
+{
+	const struct args *a = ctx->args;
+
+	return ctx->have_global_tc &&
+	       (a->privkey_b64 ? a->peer_count > 0 :
+				 a->fp_count > 0 || a->ca_file || a->ca_inline);
+}
+
 static bool admit_responder(const struct app_ctx *ctx,
 			    const struct sockaddr *src)
 {
 	int free_slots = 0, reserved = 0, preauth = 0;
+
+	if (!inbound_enabled(ctx))
+		return false;
 
 	for (int i = 0; i < MAX_SESSIONS; i++) {
 		const struct session *s = ctx->slots[i];
@@ -1508,7 +1525,7 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 	uint8_t scratch[MAX_PKT_SIZE];
 	size_t scratch_len;
 
-	if (len > sizeof(scratch) + TLS_CRYPT_OVERHEAD ||
+	if (!inbound_enabled(ctx) || len > sizeof(scratch) + TLS_CRYPT_OVERHEAD ||
 	    tls_crypt_unwrap(&ctx->responder_key, buf, len, scratch,
 			     &scratch_len) < 0)
 		return -1;
@@ -1738,6 +1755,9 @@ static int uvpn_run(int argc, char **argv)
 			return 1;
 		}
 	}
+	ctx.have_global_tc = have_global_tc;
+	if (!inbound_enabled(&ctx))
+		logmsg("uvpn: no global tls-crypt and trust anchor: inbound peers are refused\n");
 
 	/* Build the initiated-remote table.  Bare `remote`s use the global
 	 * credentials and tls-crypt key; <connection> and <pull> blocks use
