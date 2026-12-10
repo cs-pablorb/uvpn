@@ -110,7 +110,11 @@ static void on_signal(int sig)
  * so an IPv6 literal like "2001:db8::1" is passed through verbatim.
  *
  * @family is the bound socket's family: on a dual-stack AF_INET6
- * socket, IPv4 destinations must resolve to v4-mapped IPv6 addresses.
+ * socket, IPv4 destinations must become v4-mapped IPv6 addresses.  Those
+ * are mapped by hand rather than with AI_V4MAPPED, which Android's bionic
+ * rejects and Windows applies only to names with no AAAA record at all:
+ * resolving AF_UNSPEC keeps the system's address order (RFC 6724), which
+ * puts IPv4 first on a host without IPv6 connectivity.
  */
 static int resolve_remote(const char *host, int port, int family, int socktype,
 			  struct sockaddr_storage *addr, socklen_t *addrlen)
@@ -121,21 +125,11 @@ static int resolve_remote(const char *host, int port, int family, int socktype,
 
 	struct addrinfo hints = {
 		.ai_socktype = socktype,
-		.ai_family = family,
-		.ai_flags = family == AF_INET6 ? AI_V4MAPPED : 0,
+		.ai_family = family == AF_INET6 ? AF_UNSPEC : family,
 	};
 	struct addrinfo *res = NULL;
 	int err = getaddrinfo(host, port_str, &hints, &res);
 
-	if (err && family == AF_INET6) {
-		/* Android's bionic rejects AI_V4MAPPED (EAI_BADFLAGS) and
-		 * other libcs may simply not implement it: resolve
-		 * unconstrained and v4-map an IPv4 result by hand below.
-		 */
-		hints.ai_family = AF_UNSPEC;
-		hints.ai_flags = 0;
-		err = getaddrinfo(host, port_str, &hints, &res);
-	}
 	if (err) {
 		plogmsg(host, "cannot resolve: %s\n", gai_strerror(err));
 		return -1;
