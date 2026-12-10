@@ -1872,7 +1872,7 @@ static int uvpn_run(int argc, char **argv)
 			for (int i = 0; i < MAX_SESSIONS; i++) {
 				struct session *s = ctx.slots[i];
 
-				if (s && session_is_active(s)) {
+				if (s && session_has_keys(s)) {
 					ldco_get_peer_stats(ctx.dco,
 							   s->cfg.dco_peer_id);
 					any = true;

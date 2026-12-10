@@ -425,6 +425,14 @@ static inline bool session_is_active(const struct session *sess)
 	return sess->state == SESS_ACTIVE;
 }
 
+/* Data-channel keys are installed: ACTIVE, or renegotiating from it (the
+ * data plane keeps the current keys until the new ones are in).
+ */
+static inline bool session_has_keys(const struct session *sess)
+{
+	return sess->state == SESS_ACTIVE || sess->rekeying;
+}
+
 /*
  * session_handshake_stalled - true when the session has not reached
  * ACTIVE within @max_secs of its creation.  While waiting on off-band
