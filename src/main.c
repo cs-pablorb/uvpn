@@ -281,6 +281,10 @@ struct app_ctx {
 	int udp_family; /* AF_INET or AF_INET6 (dual-stack); also resolve family */
 	ldco_context_t *dco;
 	struct tls_wrap_key initiator_key, responder_key;
+	/* inbound sessions allowed: responder_key holds a tls-crypt key
+	 * (never a tls-crypt-v2 client key, which is outbound only)
+	 */
+	bool responder_ok;
 
 	/* Per-poll traffic accumulator: zeroed before each stats poll, then
 	 * summed across the active peers by on_peer_stats()
@@ -384,7 +388,8 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 			const struct conn_creds *cc)
 {
 	const struct args *a = ctx->args;
-	bool have_global_tc = a->tls_crypt_file || a->tls_crypt_inline;
+	bool have_global_tc = a->tls_crypt_file || a->tls_crypt_inline ||
+			      a->tls_crypt_v2_file || a->tls_crypt_v2_inline;
 
 	rs->host = cc->host;
 	rs->port = cc->port ? cc->port : a->port;
@@ -1350,7 +1355,7 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 	uint8_t scratch[MAX_PKT_SIZE];
 	size_t scratch_len;
 
-	if (len > sizeof(scratch) + TLS_CRYPT_OVERHEAD ||
+	if (!ctx->responder_ok || len > sizeof(scratch) + TLS_CRYPT_OVERHEAD ||
 	    tls_crypt_unwrap(&ctx->responder_key, buf, len, scratch,
 			     &scratch_len) < 0)
 		return -1;
@@ -1433,7 +1438,7 @@ static void on_tcp_accept(ldco_socket_t *listener, ldco_socket_t *conn,
 	struct app_ctx *ctx = user_data;
 
 	(void)listener;
-	if (!admit_responder(ctx, src)) {
+	if (!ctx->responder_ok || !admit_responder(ctx, src)) {
 		ldco_socket_close(ctx->dco, conn);
 		return;
 	}
@@ -1561,9 +1566,18 @@ static int uvpn_run(int argc, char **argv)
 	 * blocks may override it per remote.  Loaded here (before the remote
 	 * table) so each remote can copy or fall back to it.
 	 */
-	bool have_global_tc = a.tls_crypt_file || a.tls_crypt_inline;
+	bool have_global_tc = a.tls_crypt_file || a.tls_crypt_inline ||
+			      a.tls_crypt_v2_file || a.tls_crypt_v2_inline;
 
-	if (have_global_tc) {
+	if (a.tls_crypt_v2_file || a.tls_crypt_v2_inline) {
+		if (tls_wrap_key_load_v2(a.tls_crypt_v2_inline ?
+						 a.tls_crypt_v2_inline :
+						 a.tls_crypt_v2_file,
+					 &ctx.initiator_key) < 0) {
+			logmsg("uvpn: failed to load tls-crypt-v2 key\n");
+			return 1;
+		}
+	} else if (have_global_tc) {
 		int kret = a.tls_crypt_inline ?
 				   tls_wrap_key_load_both_mem(a.tls_crypt_inline,
 							      &ctx.initiator_key,
@@ -1575,6 +1589,7 @@ static int uvpn_run(int argc, char **argv)
 			logmsg("uvpn: failed to load tls-crypt key\n");
 			return 1;
 		}
+		ctx.responder_ok = true;
 	}
 
 	/* Build the initiated-remote table.  Bare `remote`s use the global

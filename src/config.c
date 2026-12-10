@@ -12,7 +12,8 @@
  *   -----END CERTIFICATE-----
  *   </cert>
  *
- * Supported blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>
+ * Supported blocks: <ca> <cert> <key> <tls-crypt> <tls-crypt-v2>
+ * <peer-fingerprint>
  * (the latter holding one fingerprint per line, as in OpenVPN 2.6) and
  * <peer> (raw-key auth: a 'name' and a 'pubkey' line per trusted peer,
  * plus optional 'vpn-ip' lines pinning the VPN IPs it may claim).
@@ -62,6 +63,7 @@ void usage(const char *prog)
 		"                              defaults to --port; IPv6 host bare)\n"
 		"  tls-crypt FILE|BASE64       tls-crypt static key: a file, or\n"
 		"                              (if not a file) a base64 key\n"
+		"  tls-crypt-v2 FILE           tls-crypt-v2 client key (pull only)\n"
 		"  cert FILE | key FILE        own certificate / private key\n"
 		"  ca FILE                     CA bundle for peer verification\n"
 		"  peer-fingerprint SHA256:..  acceptable peer cert (repeatable)\n"
@@ -274,6 +276,10 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		NEED(1);
 		a->tls_crypt_file = rest[0];
 		return 1;
+	} else if (!strcmp(opt, "tls-crypt-v2")) {
+		NEED(1);
+		a->tls_crypt_v2_file = rest[0];
+		return 1;
 	} else if (!strcmp(opt, "cert")) {
 		NEED(1);
 		a->cert_file = rest[0];
@@ -420,6 +426,13 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		a->key_inline = content;
 	} else if (!strcmp(tag, "tls-crypt")) {
 		a->tls_crypt_inline = content;
+	} else if (!strcmp(tag, "tls-crypt-v2")) {
+		/* the key itself, never a path to open */
+		if (!strstr(content, "-----BEGIN OpenVPN tls-crypt-v2 client key-----")) {
+			logmsg("config: <tls-crypt-v2> holds no client key\n");
+			return -1;
+		}
+		a->tls_crypt_v2_inline = content;
 	} else if (!strcmp(tag, "auth-user-pass")) {
 		a->auth_user_pass_inline = content;
 	} else if (!strcmp(tag, "peer-fingerprint")) {
@@ -954,7 +967,8 @@ int parse_args(int argc, char **argv, struct args *a)
 			logmsg("uvpn: raw-key mode requires at least one <peer> block\n");
 			return -1;
 		}
-		if (!a->tls_crypt_file && !a->tls_crypt_inline) {
+		if (!a->tls_crypt_file && !a->tls_crypt_inline &&
+		    !a->tls_crypt_v2_file && !a->tls_crypt_v2_inline) {
 			logmsg("uvpn: tls-crypt is required\n");
 			return -1;
 		}
@@ -962,7 +976,8 @@ int parse_args(int argc, char **argv, struct args *a)
 		/* X.509 mode without <connection> blocks: the single global
 		 * credential set must be complete.
 		 */
-		if (!a->tls_crypt_file && !a->tls_crypt_inline) {
+		if (!a->tls_crypt_file && !a->tls_crypt_inline &&
+		    !a->tls_crypt_v2_file && !a->tls_crypt_v2_inline) {
 			logmsg("uvpn: tls-crypt is required\n");
 			return -1;
 		}
@@ -997,6 +1012,20 @@ int parse_args(int argc, char **argv, struct args *a)
 		a->auth_user_pass_file = NULL;
 		for (int i = 0; i < a->connection_count; i++)
 			a->connections[i].auth_user_pass_file = NULL;
+	}
+
+	/* tls-crypt-v2: only a client key is supported, which only works
+	 * toward a server; uvpn cannot unwrap other clients' keys
+	 */
+	if (a->tls_crypt_v2_file || a->tls_crypt_v2_inline) {
+		if (!a->pull) {
+			logmsg("uvpn: tls-crypt-v2 requires pull\n");
+			return -1;
+		}
+		if (a->tls_crypt_file || a->tls_crypt_inline) {
+			logmsg("uvpn: use either tls-crypt or tls-crypt-v2\n");
+			return -1;
+		}
 	}
 
 	if (a->remote_cert_tls_server && !a->pull)

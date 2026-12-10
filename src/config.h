@@ -95,6 +95,8 @@ struct args {
 	int proto; /* enum uvpn_proto; global default, UNSET = UDP */
 	const char *dev;
 	const char *tls_crypt_file, *tls_crypt_inline;
+	/* tls-crypt-v2 client key, in place of tls-crypt (pull only) */
+	const char *tls_crypt_v2_file, *tls_crypt_v2_inline;
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
 	const char *ca_file, *ca_inline;
