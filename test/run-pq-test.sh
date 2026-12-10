@@ -63,6 +63,7 @@ PQ_GROUPS='X25519MLKEM768|SecP384r1MLKEM1024'
 
 REF_LOG="/tmp/uvpn-pq-ref-$$.log"
 CLI_LOG="/tmp/uvpn-pq-cli-$$.log"
+CLI_CONF="/tmp/uvpn-pq-cli-$$.conf"
 REF_PID=""
 CLI_PID=""
 CASE=""
@@ -89,7 +90,7 @@ cleanup() {
         echo; echo "=== reference peer log ==="; cat "$REF_LOG" 2>/dev/null || true
         echo; echo "=== uvpn log ==="; cat "$CLI_LOG" 2>/dev/null || true
     fi
-    rm -f "$REF_LOG" "$CLI_LOG"
+    rm -f "$REF_LOG" "$CLI_LOG" "$CLI_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -134,17 +135,22 @@ start_ref() {
     REF_PID=$!
 }
 
-# start_cli <init|resp>: uvpn dials the reference, or only listens
+# start_cli <init|resp>: uvpn dials the reference, or only listens; the
+# reference is a <peer> (config file only), the rest stays on the CLI
 start_cli() {
-    local remote=()
-
-    [ "$1" = init ] && remote=(--remote "$REF_TRANSPORT" "$VPN_PORT")
+    {
+        echo "<peer>"
+        echo "name ref"
+        echo "peer-fingerprint $(cat "$CERTS_DIR/nodeB.fp")"
+        [ "$1" = init ] && echo "remote $REF_TRANSPORT $VPN_PORT"
+        echo "</peer>"
+    } > "$CLI_CONF"
+    chmod 600 "$CLI_CONF"
     ip netns exec "$CLI_NS" "$UVPN" \
+        --config "$CLI_CONF" \
         --port "$VPN_PORT" --dev tun0 \
-        "${remote[@]}" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
         --ifconfig "$CLI_VPN" "$REF_VPN" \
         --keepalive 2 10 --reneg-sec "$CLI_RENEG" \
         >"$CLI_LOG" 2>&1 &

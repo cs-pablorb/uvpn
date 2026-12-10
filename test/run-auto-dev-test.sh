@@ -70,12 +70,15 @@ keepalive 2 10
 tls-crypt $CERTS_DIR/tc.key
 cert $CERTS_DIR/nodeA.crt
 key $CERTS_DIR/nodeA.key
+<peer>
+name node-B
 peer-fingerprint $(cat "$CERTS_DIR/nodeB.fp")
+</peer>
 EOF
     chmod 600 "$CONF"
 }
 
-# start a no-remote listener with NO dev directive; wait for the chosen name
+# start a listener (one <peer>, no remote) with NO dev directive; wait for the chosen name
 # to be logged.  Echoes nothing; sets $PID.
 start_nodev() {
     : > "$LOG"

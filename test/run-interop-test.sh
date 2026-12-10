@@ -9,7 +9,8 @@
 #
 #   [uvpn-osrv] stock openvpn   transport 192.168.97.1, VPN 10.97.0.1
 #   [uvpn-ocli] uvpn           transport 192.168.97.2, VPN 10.97.0.2
-#                                (initiates the connection)
+#                                (initiates the connection; the stock
+#                                node is a mesh <peer> it dials)
 #
 # Since stock announces no IV_ID / IV_IPV4, this exercises uvpn's
 # interop fallbacks: the p2p DATA_V2 peer-id derived from the TLS
@@ -92,6 +93,7 @@ CLI_RENEG=12                    # uvpn's timer; the faster side wins
 SRV_LOG="/tmp/uvpn-interop-srv-$$.log"
 CLI_LOG="/tmp/uvpn-interop-cli1-$$.log"
 CLI_LOG2="/tmp/uvpn-interop-cli2-$$.log"
+CLI_CONF="/tmp/uvpn-interop-cli-$$.conf"
 SRV_PID=""
 CLI_PID=""
 
@@ -123,7 +125,7 @@ cleanup() {
         echo "=== uvpn log (phase 2) ==="
         cat "$CLI_LOG2" 2>/dev/null || echo "  (empty)"
     fi
-    rm -f "$SRV_LOG" "$CLI_LOG" "$CLI_LOG2"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$CLI_LOG2" "$CLI_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -236,16 +238,20 @@ start_server() {
 start_client() {
     local reneg=$1 log=$2
 
+    # the stock node is a mesh <peer> that uvpn dials
+    printf '<peer>\nname stock\npeer-fingerprint %s\nremote %s %s\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeB.fp")" "$SRV_TRANSPORT" "$VPN_PORT" >"$CLI_CONF"
+    chmod 600 "$CLI_CONF"
+
     echo "[interop] Starting uvpn (initiator, reneg-sec $reneg)..."
     ip netns exec "$CLI_NS" \
         "$UVPN" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
-            --remote    "$SRV_TRANSPORT" "$VPN_PORT" \
+            --config    "$CLI_CONF" \
             --tls-crypt "$CERTS_DIR/tc.key" \
             --cert      "$CERTS_DIR/nodeA.crt" \
             --key       "$CERTS_DIR/nodeA.key" \
-            --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
             --ifconfig  "$CLI_VPN" "$SRV_VPN" \
             --keepalive 2 10 \
             --reneg-sec "$reneg" \

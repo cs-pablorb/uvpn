@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #define MAX_REMOTES 16
-#define MAX_ALTS 8 /* failover remotes of one server or peer */
+#define MAX_ALTS 16 /* failover remotes of one server or peer */
 #define MAX_FPS 16
 #define MAX_PEERS 16
 
@@ -62,10 +62,11 @@ struct peer_id {
 };
 
 /*
- * A server to pull from (<pull> block), or a remote with its own credentials
- * (<connection> block): failover remotes plus the client cert/key, CA or
- * peer-fingerprint, and tls-crypt key to use, letting one uvpn talk to
- * several stock servers each with its own identity.
+ * A server to pull from (<pull> block): failover remotes plus the client
+ * cert/key, CA or peer-fingerprint, and tls-crypt key to use, letting one
+ * uvpn talk to several stock servers each with its own identity.  Also one
+ * <connection> block of the main server, which holds only its remotes and
+ * proto.
  * cert/key/ca may be given as a file path or as a nested inline PEM block
  * (<cert>...</cert> etc.; inline wins, as globally); either form overrides the
  * global default, and a field left unset inherits it.  All pointers reference
@@ -76,6 +77,7 @@ struct conn_creds {
 	/* failover alternatives, tried in order (at least one) */
 	struct remote_addr remotes[MAX_ALTS];
 	int remote_count;
+	bool remote_random; /* try them in a random order instead */
 	int proto; /* the block's 'proto': default for its remotes */
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
@@ -98,19 +100,18 @@ struct conn_creds {
  * the config-file buffer, which stays alive for the process lifetime.
  */
 struct args {
-	/* Remotes: host (IP literal or hostname) and port are kept separate,
-	 * as in OpenVPN's space-separated "remote HOST [PORT]".  A 0 port
-	 * means "use --port" (@port below).
+	/* The server: its failover remotes, as bare 'remote's or one per
+	 * <connection> block (which carry addresses and a proto only), with
+	 * the global credentials below.  Host and port are kept separate, as
+	 * in the OpenVPN-compatible "remote HOST [PORT]"; a 0 port means @port below.
 	 */
-	struct remote_addr remotes[MAX_REMOTES];
+	struct remote_addr remotes[MAX_ALTS];
 	int remote_count;
-	/* Per-remote credentials from <connection> blocks (a uvpn extension).
-	 * Each becomes an initiated remote using its own cert/key/CA/tls-crypt,
-	 * inheriting the global defaults below for any field it omits.
-	 */
-	struct conn_creds connections[MAX_REMOTES];
+	struct conn_creds connections[MAX_ALTS];
 	int connection_count;
-	/* <pull> blocks: each one a server to pull from */
+	bool remote_random; /* try the server's remotes in a random order */
+	/* <pull> blocks: each one more server, with its own credentials
+	 * (any field omitted inherits the global one) */
 	struct conn_creds pulls[MAX_REMOTES];
 	int pull_count;
 	int port;
@@ -137,7 +138,6 @@ struct args {
 	int keepalive_interval;
 	int keepalive_timeout;
 	int reneg_sec;
-	int pull; /* request/apply server-pushed options */
 	/* Locally-configured redirect-gateway: send the default route through
 	 * the tunnel without waiting for the server to push it (like stock
 	 * OpenVPN's client-side --redirect-gateway).  Reported to the embedder
@@ -153,7 +153,7 @@ struct args {
 	const char *auth_user_pass_file;
 	const char *auth_user_pass_inline;
 	/* --auth-user-pass was given on the command line (strict: it then
-	 * requires --pull; from a config file it is ignored with a warning)
+	 * requires a server; from a config file it is ignored with a warning)
 	 */
 	bool auth_user_pass_cli;
 	/* remote-cert-tls server: pulled servers must present a TLS server
@@ -173,9 +173,10 @@ int parse_args(int argc, char **argv, struct args *a);
 
 /*
  * config_wipe_inline_creds - erase every inline <auth-user-pass> block of
- * @a (global and per-<connection>) from the config buffer, which lives for
+ * @a (global and per-<pull>) from the config buffer, which lives for
  * the process lifetime, and drop the pointers.  Called once the
- * credentials have been copied where they are used.
+ * credentials have been copied where they are used, or the config is
+ * refused.
  */
 void config_wipe_inline_creds(struct args *a);
 
@@ -183,8 +184,9 @@ void config_wipe_inline_creds(struct args *a);
  * config_load - parse an OpenVPN-style config file into @a.
  *
  * One option per line (no "--" prefix), '#'/';' comments, and inline
- * blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint> <peer>
- * <connection> (a remote plus its own per-remote credentials).
+ * blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>, <connection>
+ * (failover remotes of the server), <pull> (another server, with its own
+ * credentials) and <peer> (a mesh peer).
  * The file content is kept in memory for the process lifetime.
  * Returns 0 on success, -1 on error (after printing a message).
  */

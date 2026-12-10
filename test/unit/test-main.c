@@ -200,6 +200,7 @@ static void test_remote_retry(void)
 			  { .host = "b", .port = 2 },
 			  { .host = "c", .port = 3 } },
 		.alt_count = 3,
+		.order = { 0, 1, 2 },
 		.backoff = 4,
 	};
 	time_t t0 = now_secs();
@@ -217,11 +218,63 @@ static void test_remote_retry(void)
 	CHECK(rs.cur == 0 && !strcmp(rs.addr, "a:1"));
 	CHECK(rs.retry_at - t0 >= 4 && rs.backoff == 8);
 
+	/* the failover order, not the configured one */
+	rs.order[0] = 2;
+	rs.order[1] = 0;
+	rs.order[2] = 1;
+	remote_select(&rs, 0);
+	CHECK(!strcmp(rs.addr, "c:3"));
+	remote_retry(&rs);
+	CHECK(rs.cur == 1 && !strcmp(rs.addr, "a:1"));
+	CHECK(remote_cur(&rs) == &rs.alts[0]);
+
 	rs.alt_count = 1;
+	rs.order[0] = 0;
 	rs.backoff = BACKOFF_MAX;
 	remote_retry(&rs);
 	CHECK(rs.cur == 0 && rs.backoff == BACKOFF_MAX);
 	CHECK(rs.retry_at - t0 >= BACKOFF_MAX);
+}
+
+static void test_remote_random(void)
+{
+	char conf[1024];
+	size_t n = snprintf(conf, sizeof(conf), TC X509_ID "ca c\n");
+	bool shuffled = false;
+
+	for (int i = 0; i < MAX_ALTS; i++)
+		n += snprintf(conf + n, sizeof(conf) - n, "remote h%d\n", i);
+	snprintf(conf + n, sizeof(conf) - n, "remote-random\n");
+
+	for (int t = 0; t < 8; t++) {
+		bool seen[MAX_ALTS] = { false };
+		const struct remote_slot *rs;
+		struct conn_creds cc;
+
+		start(conf);
+		rs = &C.remotes[0];
+		CHECK(rs->alt_count == MAX_ALTS);
+		/* a permutation of the alternatives... */
+		for (int i = 0; i < MAX_ALTS; i++) {
+			CHECK(rs->order[i] >= 0 && rs->order[i] < MAX_ALTS);
+			CHECK(!seen[rs->order[i]]);
+			seen[rs->order[i]] = true;
+			if (rs->order[i] != i)
+				shuffled = true;
+		}
+		/* ...which keeps them, and the label, in config order: a
+		 * reload still recognises the link */
+		CHECK(!strcmp(rs->alts[0].host, "h0"));
+		CHECK(!strcmp(rs->label, "h0:1194"));
+		cc = (struct conn_creds){ .remote_count = MAX_ALTS };
+		memcpy(cc.remotes, A.remotes, sizeof(cc.remotes));
+		CHECK(remote_matches(rs, &cc, true, &A));
+	}
+	CHECK(shuffled); /* identity 8 times in a row: (1/16!)^8 */
+
+	start(TC X509_ID "ca c\nremote h0\nremote h1\nremote h2\n");
+	for (int i = 0; i < 3; i++)
+		CHECK(C.remotes[0].order[i] == i);
 }
 
 static void test_remote_matches(void)
@@ -327,24 +380,21 @@ static void test_session_trust_x509_mesh(void)
 {
 	struct session_cfg cfg = { 0 };
 
-	/* no <peer>s: a bare mesh remote and a responder trust the
-	 * fingerprints */
-	start(TC X509_ID "peer-fingerprint " FP_A "\nremote 192.0.2.9\n");
-	session_cfg_trust(&C, 0, &cfg);
-	CHECK(!cfg.peers && !cfg.peer_count && !cfg.privkey_b64);
+	/* an X.509 node: the server by its fingerprint, mesh peers by <peer>
+	 * only, never by the server's fingerprint or CA */
+	start(TC X509_ID "ca c\npeer-fingerprint " FP_A "\nremote 192.0.2.9\n"
+		      "<peer>\nname n\npeer-fingerprint " FP_B "\n</peer>\n");
+	session_cfg_trust(&C, find_link("192.0.2.9:1194"), &cfg);
+	CHECK(cfg.pull && !cfg.peers && !cfg.peer_count);
 	CHECK(cfg.peer_fingerprint_count == 1);
 	CHECK(cfg.peer_fingerprints == (const uint8_t(*)[32])A.fps);
+	CHECK(!strcmp(cfg.ca_file, "c"));
 	memset(&cfg, 0, sizeof(cfg));
 	session_cfg_trust(&C, -1, &cfg);
-	CHECK(cfg.peer_fingerprint_count == 1 && !cfg.peer_count);
-
-	/* X.509 with <peer>s: a bare mesh remote trusts any of them */
-	start(TC X509_ID "remote 192.0.2.9\n<peer>\nname n\npeer-fingerprint " FP_A
-		      "\n</peer>\n");
-	memset(&cfg, 0, sizeof(cfg));
-	session_cfg_trust(&C, find_link("192.0.2.9:1194"), &cfg);
 	CHECK(cfg.peers == A.peers && *cfg.peer_count == 1);
-	CHECK(!cfg.peer_fingerprints && !cfg.privkey_b64);
+	CHECK(!cfg.peer_fingerprints && !cfg.peer_fingerprint_count);
+	CHECK(!cfg.ca_file && !cfg.ca_inline && !cfg.privkey_b64);
+	CHECK(!strcmp(cfg.cert_file, "node.crt"));
 }
 
 static void test_session_trust_keys_and_addresses(void)
@@ -384,52 +434,69 @@ static void test_session_trust_keys_and_addresses(void)
 	CHECK(!strcmp(cfg.static_peer_vpn4, "10.0.0.2"));
 }
 
-static void test_session_trust_global_pull(void)
+static void test_session_trust_bare_server(void)
 {
 	struct session_cfg cfg = { 0 };
+	const struct remote_slot *rs;
 
-	/* the global pull flag makes bare remotes and <connection>s
-	 * servers */
-	start(TC X509_ID "ca c\npull\nremote 192.0.2.1\n");
-	CHECK(C.remotes[0].server);
+	/* bare remotes are one server: failover alternatives, no 'pull' */
+	start(TC X509_ID "ca c\nremote 192.0.2.1\nremote 192.0.2.2 443 tcp\n");
+	CHECK(C.remote_count == 1);
+	rs = &C.remotes[0];
+	CHECK(rs->server && !rs->has_peer && rs->alt_count == 2);
+	CHECK(!strcmp(rs->label, "192.0.2.1:1194"));
+	CHECK(rs->alts[1].port == 443 && rs->alts[1].proto == UVPN_PROTO_TCP);
 	session_cfg_trust(&C, 0, &cfg);
 	CHECK(cfg.pull && !cfg.remote_cert_tls_server && !cfg.auth_user);
 	CHECK(!strcmp(cfg.ca_file, "c"));
 
-	start(TC X509_ID "ca c\npull\n<connection>\nremote 192.0.2.1\n"
-			 "</connection>\n");
-	CHECK(C.remotes[0].server);
+	/* so are <connection> blocks, each block's proto applying to its
+	 * own remotes */
+	start(TC X509_ID "ca c\nproto udp\n"
+			 "<connection>\nremote 192.0.2.1\nproto tcp\n</connection>\n"
+			 "<connection>\nremote 192.0.2.2 1195\n"
+			 "remote 192.0.2.3 1196 tcp\n</connection>\n");
+	CHECK(C.remote_count == 1);
+	rs = &C.remotes[0];
+	CHECK(rs->server && rs->alt_count == 3);
+	CHECK(rs->alts[0].proto == UVPN_PROTO_TCP && rs->alts[0].port == 1194);
+	CHECK(rs->alts[1].proto == UVPN_PROTO_UDP && rs->alts[1].port == 1195);
+	CHECK(rs->alts[2].proto == UVPN_PROTO_TCP);
 }
 
 static void test_session_trust_rawkey_without_peers(void)
 {
 	struct session_cfg cfg = { 0 };
 
-	/* a raw-key node with no <peer> left (the parser refuses one, this
-	 * is a safety net): its mesh sessions trust nobody rather than the
-	 * servers' CA or fingerprints */
+	/* with no <peer> left (the parser refuses a raw-key node without one,
+	 * a reload may empty an X.509 node's list), mesh sessions trust
+	 * nobody rather than the server's CA or fingerprints */
 	start(TC RAWKEY X509_ID "ca c\npeer-fingerprint " FP_A "\n"
 				"remote 192.0.2.9\n"
 				"<peer>\nname n\npubkey P\n</peer>\n");
 	A.peer_count = 0;
-	session_cfg_trust(&C, find_link("192.0.2.9:1194"), &cfg);
+	session_cfg_trust(&C, -1, &cfg);
 	CHECK(cfg.peer_count && *cfg.peer_count == 0);
 	CHECK(!cfg.peer_fingerprints && !cfg.peer_fingerprint_count);
 	CHECK(!cfg.ca_file && !cfg.ca_inline);
-	memset(&cfg, 0, sizeof(cfg));
-	session_cfg_trust(&C, -1, &cfg);
-	CHECK(cfg.peer_count && *cfg.peer_count == 0 && !cfg.ca_file);
 
-	/* an X.509 node with <peer>s ignores its CA for the mesh */
-	start(TC X509_ID "ca c\n<peer>\nname n\npubkey P\n</peer>\n");
-	memset(&cfg, 0, sizeof(cfg));
-	session_cfg_trust(&C, -1, &cfg);
-	CHECK(cfg.peer_count && !cfg.ca_file);
-	/* and falls back to it once a reload removes them */
+	start(TC X509_ID "ca c\nremote h\n<peer>\nname n\npubkey P\n"
+			 "remote 192.0.2.7\n</peer>\n");
 	A.peer_count = 0;
 	memset(&cfg, 0, sizeof(cfg));
 	session_cfg_trust(&C, -1, &cfg);
-	CHECK(!cfg.peer_count && !strcmp(cfg.ca_file, "c"));
+	CHECK(cfg.peer_count && *cfg.peer_count == 0 && !cfg.ca_file);
+	CHECK(!cfg.peer_fingerprint_count);
+	/* a <peer> link still trusts its own copy of its peer */
+	memset(&cfg, 0, sizeof(cfg));
+	int ln = find_link("n");
+
+	CHECK(ln >= 0);
+	if (ln < 0)
+		return;
+	session_cfg_trust(&C, ln, &cfg);
+	CHECK(cfg.peers == &C.remotes[ln].peer);
+	CHECK(*cfg.peer_count == 1 && !cfg.ca_file);
 }
 
 static void test_inbound_enabled(void)
@@ -438,21 +505,17 @@ static void test_inbound_enabled(void)
 	CHECK(inbound_enabled(&C));
 	C.have_global_tc = false; /* nothing to unwrap with */
 	CHECK(!inbound_enabled(&C));
-
-	start(TC X509_ID "ca c\n");
-	CHECK(inbound_enabled(&C));
-	start(TC X509_ID "peer-fingerprint " FP_A "\n");
-	CHECK(inbound_enabled(&C));
 	start(TC X509_ID "<peer>\nname n\npubkey P\n</peer>\n");
 	CHECK(inbound_enabled(&C));
 
-	/* a raw-key node never trusts by the servers' anchors */
-	start(TC RAWKEY X509_ID "ca c\n<peer>\nname n\npubkey P\n</peer>\n");
-	A.peer_count = 0;
+	/* only a <peer> may dial us: never by the servers' anchors */
+	start(TC X509_ID "ca c\npeer-fingerprint " FP_A "\nremote h\n");
 	CHECK(!inbound_enabled(&C));
-
-	/* only servers to pull from, with their own trust */
 	start(TC X509_ID "<pull>\nremote h\nca c\n</pull>\n");
+	CHECK(!inbound_enabled(&C));
+	start(TC RAWKEY X509_ID "ca c\nremote h\n<peer>\nname n\npubkey P\n"
+				"</peer>\n");
+	A.peer_count = 0; /* a reload emptied the list */
 	CHECK(!inbound_enabled(&C));
 }
 
@@ -557,9 +620,10 @@ static void test_reload_plan_kinds(void)
 	bool keep[MAX_REMOTES] = { false };
 	struct reload_plan p;
 
-	/* a bare mesh remote never stands in for a <peer> link with the
-	 * same label and address: it would trust every <peer> */
-	start(TC RAWKEY "remote 192.0.2.7\n<peer>\nname n\npubkey P\n</peer>\n");
+	/* the server never stands in for a <peer> link with the same label
+	 * and address */
+	start(TC RAWKEY X509_ID "ca c\nremote 192.0.2.7\n"
+				"<peer>\nname n\npubkey P\n</peer>\n");
 	CHECK(parse_into(&NA, TC RAWKEY "<peer>\nname 192.0.2.7:1194\n"
 					"pubkey P\nremote 192.0.2.7\n</peer>\n") ==
 	      0);
@@ -614,13 +678,20 @@ static void test_reload_plan_blocks(void)
 	bool keep[MAX_REMOTES] = { false };
 	struct reload_plan p;
 
-	/* a <connection> turning into a server is a new link */
-	start(TC X509_ID "ca c\n<connection>\nremote h\n</connection>\n");
-	CHECK(!C.remotes[0].server);
-	CHECK(parse_into(&NA, TC X509_ID "ca c\npull\n<connection>\n"
-					 "remote h\n</connection>\n") == 0);
+	/* the server's remotes: listed bare or in <connection>s, the same
+	 * link; one more is a new one */
+	start(TC X509_ID "ca c\nremote h1\nremote h2\n");
+	CHECK(C.remotes[0].server);
+	CHECK(parse_into(&NA, TC X509_ID "ca c\n<connection>\nremote h1\n"
+					 "</connection>\n<connection>\n"
+					 "remote h2\n</connection>\n") == 0);
 	reload_plan(&C, &NA, &p, keep);
-	CHECK(p.n == 1 && p.add[0] && p.server[0] && !keep[0]);
+	CHECK(p.n == 1 && !p.add[0] && p.server[0] && keep[0]);
+	memset(keep, 0, sizeof(keep));
+	CHECK(parse_into(&NA, TC X509_ID "ca c\nremote h1\nremote h2\n"
+					 "remote h3\n") == 0);
+	reload_plan(&C, &NA, &p, keep);
+	CHECK(p.n == 1 && p.add[0] && !keep[0]);
 
 	/* reordered blocks are still the same links */
 	memset(keep, 0, sizeof(keep));
@@ -660,13 +731,14 @@ int main(void)
 	RUN(test_setup_links);
 	RUN(test_setup_remote_requirements);
 	RUN(test_remote_retry);
+	RUN(test_remote_random);
 	RUN(test_remote_matches);
 	RUN(test_session_trust_server);
 	RUN(test_session_trust_peer_link);
 	RUN(test_session_trust_responder);
 	RUN(test_session_trust_x509_mesh);
 	RUN(test_session_trust_keys_and_addresses);
-	RUN(test_session_trust_global_pull);
+	RUN(test_session_trust_bare_server);
 	RUN(test_session_trust_rawkey_without_peers);
 	RUN(test_inbound_enabled);
 	RUN(test_peer_present);

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # run-authpending-test.sh — off-band MFA (pending auth) vs stock OpenVPN
 #
-# uvpn --pull connects to a stock openvpn --server whose auth verify script
+# uvpn (pulling) connects to a stock openvpn --server whose auth verify script
 # DEFERS the decision (exit 2) and requests pending authentication, exactly
 # as the canonical sample/sample-scripts/totpauth.py does:
 #   - webauth: write auth_pending_file "<t>\nwebauth\nWEB_AUTH:external:<url>",
@@ -153,7 +153,7 @@ start_client() {
     : > "$CLI_LOG"
     printf 'testuser\ntestpass\n' > "$CREDS"
     ip netns exec "$CLI_NS" "$UVPN" \
-        --port "$VPN_PORT" --dev tun0 --pull \
+        --port "$VPN_PORT" --dev tun0 \
         --remote "$SRV_TRANSPORT" "$VPN_PORT" \
         --auth-user-pass "$CREDS" \
         --tls-crypt "$CERTS_DIR/tc.key" \

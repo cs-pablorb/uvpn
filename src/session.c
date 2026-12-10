@@ -2019,8 +2019,8 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 		goto err;
 	}
 
-	/* Peer verification: against the <peer> list when given (mesh), else
-	 * the peer-fingerprints or the CA */
+	/* Peer verification: a mesh peer against the <peer> list, a server
+	 * against its peer-fingerprints or CA */
 	if (cfg->peer_count && *cfg->peer_count > 0) {
 		SSL_CTX_set_verify(sess->ssl_ctx,
 				   SSL_VERIFY_PEER |

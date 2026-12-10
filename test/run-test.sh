@@ -229,9 +229,8 @@ setup_namespaces() {
 # start_node <name> [remote-node ...]
 #
 # Nodes A/B/C are configured via an OpenVPN-style config file with ALL
-# credentials inline (<cert>/<key>/<tls-crypt>/<peer-fingerprint>),
-# exercising the config-file path.  The rogue node (rogue_check) keeps
-# using command-line flags so that path stays covered too.
+# credentials inline (<cert>/<key>/<tls-crypt>), plus one <peer> block per
+# other node (its fingerprint, and a 'remote' for each node dialed).
 start_node() {
     local n=$1; shift
     local conf="/tmp/uvpn-$n-$$.conf"
@@ -243,16 +242,18 @@ start_node() {
         echo "ifconfig ${VPN[$n]}"
         echo "keepalive 2 10"
         echo "reneg-sec $RENEG_SEC"
-        for r in "$@"; do
-            echo "remote ${TRANSPORT[$r]} $VPN_PORT"
-        done
-        # Trust every other node's fingerprint
-        echo "<peer-fingerprint>"
+        # One <peer> per other node, trusted by fingerprint; a 'remote'
+        # only for the nodes this one dials
         for o in "${NODES[@]}"; do
             [ "$o" = "$n" ] && continue
-            cat "$CERTS_DIR/node$o.fp"
+            echo "<peer>"
+            echo "name node-$o"
+            echo "peer-fingerprint $(cat "$CERTS_DIR/node$o.fp")"
+            for r in "$@"; do
+                [ "$r" = "$o" ] && echo "remote ${TRANSPORT[$r]} $VPN_PORT"
+            done
+            echo "</peer>"
         done
-        echo "</peer-fingerprint>"
         echo "<tls-crypt>"
         cat "$CERTS_DIR/tc.key"
         echo "</tls-crypt>"
@@ -436,18 +437,26 @@ rogue_check() {
     echo
     echo "[test] --- Rogue node check (untrusted certificate) ---"
 
+    # R trusts and dials C, but C lists no <peer> for R
+    local conf="/tmp/uvpn-R-$$.conf"
+    {
+        echo "port $VPN_PORT"
+        echo "dev tun0"
+        echo "tls-crypt $CERTS_DIR/tc.key"
+        echo "cert $CERTS_DIR/nodeR.crt"
+        echo "key $CERTS_DIR/nodeR.key"
+        echo "ifconfig ${VPN[R]}"
+        echo "keepalive 2 10"
+        echo "<peer>"
+        echo "name node-C"
+        echo "peer-fingerprint $(cat "$CERTS_DIR/nodeC.fp")"
+        echo "remote ${TRANSPORT[C]} $VPN_PORT"
+        echo "</peer>"
+    } > "$conf"
+    chmod 600 "$conf"
+
     echo "[test] Starting rogue node R -> C..."
-    ip netns exec "uvpn-R" \
-        "$UVPN" \
-            --port      "$VPN_PORT" \
-            --dev       tun0 \
-            --tls-crypt "$CERTS_DIR/tc.key" \
-            --cert      "$CERTS_DIR/nodeR.crt" \
-            --key       "$CERTS_DIR/nodeR.key" \
-            --ifconfig  "${VPN[R]}" \
-            --keepalive 2 10 \
-            --peer-fingerprint "$(cat "$CERTS_DIR/nodeC.fp")" \
-            --remote    "${TRANSPORT[C]}" \
+    ip netns exec "uvpn-R" "$UVPN" --config "$conf" \
         >>"${LOG[R]}" 2>&1 &
     PID[R]=$!
 
@@ -457,7 +466,7 @@ rogue_check() {
         echo "[test] ERROR: rogue node established a session!"
         return 1
     fi
-    if ! grep -q "matches no configured fingerprint" "${LOG[C]}"; then
+    if ! grep -q "matches no configured <peer>" "${LOG[C]}"; then
         echo "[test] ERROR: node C never rejected the rogue certificate"
         return 1
     fi

@@ -3,7 +3,7 @@
 # run-simopen-test.sh — simultaneous open: both peers initiate
 #
 # Topology: two uvpn nodes on a veth pair, EACH configured with the
-# other as a --remote (both "outbound"):
+# other as a <peer> with a remote (both "outbound"):
 #
 #   [uvpn-soa] uvpn  transport 10.0.0.1  VPN 172.16.0.1  remote: B
 #   [uvpn-sob] uvpn  transport 10.0.0.2  VPN 172.16.0.2  remote: A
@@ -63,6 +63,8 @@ A_LOG="/tmp/uvpn-simopen-a-$$.log"
 B_LOG="/tmp/uvpn-simopen-b-$$.log"
 A_PID=""
 B_PID=""
+A_CONF="/tmp/uvpn-simopen-a-$$.conf"
+B_CONF="/tmp/uvpn-simopen-b-$$.conf"
 
 cleanup() {
     local rc=$?
@@ -78,7 +80,7 @@ cleanup() {
         echo; echo "=== node A log ==="; cat "$A_LOG" 2>/dev/null || echo "  (empty)"
         echo; echo "=== node B log ==="; cat "$B_LOG" 2>/dev/null || echo "  (empty)"
     fi
-    rm -f "$A_LOG" "$B_LOG"
+    rm -f "$A_LOG" "$B_LOG" "$A_CONF" "$B_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -118,25 +120,35 @@ setup_namespaces() {
     echo "[simopen] Transport link OK."
 }
 
-# start_node <ns> <local-vpn> <remote-transport> <cert-node> <logfile>
+# start_node <ns> <local-vpn> <remote-transport> <cert-node> <logfile> <conf>
+# The other node is a <peer> (config file only); the rest stays on the CLI.
 start_node() {
-    local ns=$1 vpn=$2 raddr=$3 node=$4 log=$5
+    local ns=$1 vpn=$2 raddr=$3 node=$4 log=$5 conf=$6
+    local other
+    other=$([ "$node" = A ] && echo B || echo A)
+    {
+        echo "<peer>"
+        echo "name node-$other"
+        echo "peer-fingerprint $(cat "$CERTS_DIR/node$other.fp")"
+        echo "remote $raddr $VPN_PORT"
+        echo "</peer>"
+    } > "$conf"
+    chmod 600 "$conf"
     ip netns exec "$ns" "$UVPN" \
+        --config "$conf" \
         --port "$VPN_PORT" --dev tun0 \
         --ifconfig "$vpn" \
-        --remote "$raddr" "$VPN_PORT" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/node$node.crt" \
         --key  "$CERTS_DIR/node$node.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/node$([ "$node" = A ] && echo B || echo A).fp")" \
         --keepalive 2 10 \
         >>"$log" 2>&1 &
 }
 
 start_both() {
-    echo "[simopen] Starting both nodes, each with the other as --remote..."
-    start_node "$A_NS" "$A_VPN" "$B_TRANSPORT" A "$A_LOG"; A_PID=$!
-    start_node "$B_NS" "$B_VPN" "$A_TRANSPORT" B "$B_LOG"; B_PID=$!
+    echo "[simopen] Starting both nodes, each dialing the other as a <peer>..."
+    start_node "$A_NS" "$A_VPN" "$B_TRANSPORT" A "$A_LOG" "$A_CONF"; A_PID=$!
+    start_node "$B_NS" "$B_VPN" "$A_TRANSPORT" B "$B_LOG" "$B_CONF"; B_PID=$!
     echo "[simopen] PIDs: A=$A_PID B=$B_PID"
 }
 

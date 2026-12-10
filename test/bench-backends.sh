@@ -65,6 +65,8 @@ ITERS="${BENCH_ITERS:-1}"
 A_PID=""; B_PID=""
 SRV_LOG="/tmp/uvpn-bench-srv-$$.log"
 CLI_LOG="/tmp/uvpn-bench-cli-$$.log"
+A_PEERS="/tmp/uvpn-bench-A-$$.conf"   # A's <peer> node-B (dialed)
+B_PEERS="/tmp/uvpn-bench-B-$$.conf"   # B's <peer> node-A (dials B)
 
 cleanup() {
     [ -n "$A_PID" ] && kill "$A_PID" 2>/dev/null || true
@@ -72,7 +74,7 @@ cleanup() {
     sleep 0.3
     ip netns del "$A_NS" 2>/dev/null || true
     ip netns del "$B_NS" 2>/dev/null || true
-    rm -f "$SRV_LOG" "$CLI_LOG"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$A_PEERS" "$B_PEERS"
 }
 trap cleanup EXIT
 
@@ -131,18 +133,22 @@ run_backend() {
     local label=$1; shift
 
     setup_namespaces
+    # mesh peers live in <peer> blocks: A dials node-B, B accepts node-A
+    printf '<peer>\nname node-B\npeer-fingerprint %s\nremote %s %s\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeB.fp")" "$B_XPORT" "$VPN_PORT" >"$A_PEERS"
+    printf '<peer>\nname node-A\npeer-fingerprint %s\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeA.fp")" >"$B_PEERS"
+    chmod 600 "$A_PEERS" "$B_PEERS"
     ip netns exec "$A_NS" env "$@" "$UVPN" --port "$VPN_PORT" --dev tun0 \
-        --ifconfig "$A_VPN" --remote "$B_XPORT" "$VPN_PORT" \
+        --ifconfig "$A_VPN" --config "$A_PEERS" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
         --keepalive 10 60 --reneg-sec 0 >/dev/null 2>&1 &
     A_PID=$!
     ip netns exec "$B_NS" env "$@" "$UVPN" --port "$VPN_PORT" --dev tun0 \
-        --ifconfig "$B_VPN" \
+        --ifconfig "$B_VPN" --config "$B_PEERS" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeB.crt" --key "$CERTS_DIR/nodeB.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeA.fp")" \
         --keepalive 10 60 --reneg-sec 0 >/dev/null 2>&1 &
     B_PID=$!
 

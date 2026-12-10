@@ -154,7 +154,8 @@ echo "[rawkey] Namespaces ready."
 # Start a node.  trust_list: node names whose pubkey this node trusts #
 # ------------------------------------------------------------------ #
 
-# start_node <name> "<remotes>" "<trusted nodes>"
+# start_node <name> "<dialed nodes>" "<trusted nodes>"
+# (a dialed node must also be trusted: its <peer> carries the remote)
 start_node() {
     local n=$1 remotes=$2 trusted=$3
     local conf="/tmp/uvpn-rawkey-$n-$$.conf"
@@ -166,13 +167,13 @@ start_node() {
         echo "reneg-sec $RENEG_SEC"
         echo "privkey ${PRIV[$n]}"
         echo "pubkey ${PUB[$n]}"
-        for r in $remotes; do
-            echo "remote ${TRANSPORT[$r]} $VPN_PORT"
-        done
         for t in $trusted; do
             echo "<peer>"
             echo "name ${NAME[$t]}"
             echo "pubkey ${PUB[$t]}"
+            case " $remotes " in
+                *" $t "*) echo "remote ${TRANSPORT[$t]} $VPN_PORT" ;;
+            esac
             if [ "$n" = B ] && [ -n "${PIN[$t]:-}" ]; then
                 echo "vpn-ip ${PIN[$t]}"
             fi

@@ -155,7 +155,6 @@ echo "[managed-tun] Starting uvpn over an externally-created tun fd..."
 ip netns exec "$CLI_NS" "$HELPER" "$TUN_IF" "$TUN_MTU" \
     "$UVPN" \
         --tun-fd FD \
-        --pull \
         --port "$VPN_PORT" \
         --dev "$TUN_IF" \
         --remote "$SRV_TRANSPORT" "$VPN_PORT" \

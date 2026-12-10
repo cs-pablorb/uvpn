@@ -13,9 +13,8 @@
  *   </cert>
  *
  * Supported blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>
- * (the latter holding one fingerprint per line, as in OpenVPN 2.6) and
- * <peer> (raw-key auth: a 'name' and a 'pubkey' line per trusted peer,
- * plus optional 'vpn-ip' lines pinning the VPN IPs it may claim).
+ * (the latter holding one fingerprint per line, as OpenVPN-compatible 2.6 configs do), plus
+ * <connection>, <pull> and <peer>, described in the --help text.
  *
  * Copyright (C) 2026 Clavenza Srl
  * Author: Antonio Quartulli <antonio@clavenza.it>
@@ -57,14 +56,18 @@ void usage(const char *prog)
 		"  port N                      UDP port to bind (default 1194)\n"
 		"  dev IFACE                   ovpn interface name (optional;\n"
 		"                              default: first free uvpnX)\n"
-		"  remote HOST [PORT]          peer to connect to, OpenVPN style\n"
-		"                              (repeatable; PORT space-separated,\n"
-		"                              defaults to --port; IPv6 host bare)\n"
+		"  remote HOST [PORT] [PROTO]  the server to pull from; repeated, its\n"
+		"                              failover addresses (PORT defaults to\n"
+		"                              --port; IPv6 host bare), as in\n"
+		"                              OpenVPN-compatible configs\n"
+		"  remote-random               try the server's remotes in a\n"
+		"                              random order\n"
 		"  tls-crypt FILE|BASE64       tls-crypt static key: a file, or\n"
 		"                              (if not a file) a base64 key\n"
 		"  cert FILE | key FILE        own certificate / private key\n"
-		"  ca FILE                     CA bundle for peer verification\n"
-		"  peer-fingerprint SHA256:..  acceptable peer cert (repeatable)\n"
+		"  ca FILE                     CA bundle to verify servers by\n"
+		"  peer-fingerprint SHA256:..  acceptable server cert\n"
+		"                              (repeatable)\n"
 		"  privkey BASE64              own Ed25519 private key (raw-key\n"
 		"                              auth; base64 DER PKCS#8, see\n"
 		"                              --genkey)\n"
@@ -79,24 +82,23 @@ void usage(const char *prog)
 		"  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n"
 		"  reneg-sec N                 renegotiate data keys every N\n"
 		"                              seconds (default 3600, 0 = off)\n"
-		"  pull                        request and apply server-pushed\n"
-		"                              options (connect to OpenVPN\n"
-		"                              servers in --mode server); each\n"
-		"                              remote talks over its own UDP\n"
-		"                              socket\n"
 		"\n"
 		"In a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\n"
-		"given inline as OpenVPN-style <tag>...</tag> blocks.  Raw-key auth\n"
-		"lists trusted peers as <peer> blocks holding 'name' and 'pubkey'\n"
-		"lines, plus optional 'vpn-ip' lines pinning the VPN IPs the peer\n"
-		"may claim (mutually exclusive with cert/ca/peer-fingerprint).  To reach\n"
-		"several servers with different identities, give each its own\n"
-		"<connection> block holding a 'remote' plus its cert/key/ca (or\n"
-		"peer-fingerprint) and tls-crypt; omitted fields inherit the\n"
-		"globals.  <connection> blocks and bare 'remote' lines do not mix.\n"
-		"A <pull> block is a server to pull from (no 'pull' needed): its\n"
-		"'remote' lines are failover alternatives, an optional 'name'\n"
-		"labels it, and it takes the same credentials as <connection>.\n"
+		"given inline as OpenVPN-compatible <tag>...</tag> blocks.\n"
+		"\n"
+		"Servers: the bare 'remote' lines, or <connection> blocks (each\n"
+		"holding 'remote' and 'proto' lines), are failover addresses of\n"
+		"one server, which uses the global credentials.  Each <pull>\n"
+		"block is one more server: its 'remote' lines, 'remote-random',\n"
+		"an optional 'name' and its own cert/key/ca/peer-fingerprint/\n"
+		"tls-crypt/auth-user-pass; omitted fields inherit the globals.\n"
+		"\n"
+		"Mesh peers: one <peer> block each, holding a 'name', its 'pubkey'\n"
+		"(raw key) or 'peer-fingerprint' (certificate), optional 'remote'\n"
+		"lines to dial it at (else it dials us) and optional 'vpn-ip'\n"
+		"lines pinning the VPN IPs it may claim.  We present privkey/\n"
+		"pubkey to them if given, else cert/key; they use the global\n"
+		"tls-crypt key.\n"
 		"\n"
 		"One-shot:\n"
 		"  --genkey                    print a fresh Ed25519 keypair as\n"
@@ -146,9 +148,8 @@ static int add_fingerprint(struct args *a, const char *str)
 
 static int add_remote(struct args *a, const char *host, int port, int proto)
 {
-	if (a->remote_count >= MAX_REMOTES) {
-		logmsg("config: too many remotes (max %d)\n",
-			MAX_REMOTES);
+	if (a->remote_count >= MAX_ALTS) {
+		logmsg("config: too many remotes (max %d)\n", MAX_ALTS);
 		return -1;
 	}
 	a->remotes[a->remote_count++] =
@@ -378,13 +379,8 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		NEED(1);
 		a->reneg_sec = atoi(rest[0]);
 		return 1;
-	} else if (!strcmp(opt, "pull") || !strcmp(opt, "client")) {
-		/* Stock OpenVPN's "client" expands to "tls-client" + "pull".
-		 * uvpn has no client/server split (see is_initiator), so the
-		 * pull half is the only part that matters here — accepting the
-		 * alias lets a stock client config be used unmodified.
-		 */
-		a->pull = 1;
+	} else if (!strcmp(opt, "remote-random")) {
+		a->remote_random = true;
 		return 0;
 	} else if (!strcmp(opt, "remote-cert-tls")) {
 		/* Only the server variant: uvpn connects to servers (pull)
@@ -568,19 +564,22 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		}
 		a->peer_count++;
 	} else if (!strcmp(tag, "connection") || !strcmp(tag, "pull")) {
-		/* <pull>: a server to pull from, with an optional 'name'.
-		 * <connection>: per-remote credentials (a uvpn extension).
-		 * Both hold failover 'remote's plus the cert/key/ca/
+		/* <pull>: one more server, with an optional 'name', failover
+		 * 'remote's, 'remote-random' and the cert/key/ca/
 		 * peer-fingerprint/tls-crypt/auth-user-pass to use; omitted
-		 * fields inherit the global defaults.  An unknown sub-directive
-		 * or a missing 'remote' is a hard error.
+		 * fields inherit the global defaults.
+		 * <connection>: one failover alternative of the main server, as
+		 * in OpenVPN-compatible configs: its 'remote's and 'proto' only.
+		 * An unknown sub-directive or a missing 'remote' is a hard
+		 * error.
 		 */
 		bool is_pull = !strcmp(tag, "pull");
 		int *count = is_pull ? &a->pull_count : &a->connection_count;
+		int max = is_pull ? MAX_REMOTES : MAX_ALTS;
 
-		if (*count >= MAX_REMOTES) {
+		if (*count >= max) {
 			logmsg("config: too many <%s> blocks (max %d)\n", tag,
-			       MAX_REMOTES);
+			       max);
 			return -1;
 		}
 
@@ -649,19 +648,27 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				if (*p == '\n')
 					p++;
 
+				const char **field;
+
 				if (!strcmp(btag, "cert"))
-					cc->cert_inline = bcontent;
+					field = &cc->cert_inline;
 				else if (!strcmp(btag, "key"))
-					cc->key_inline = bcontent;
+					field = &cc->key_inline;
 				else if (!strcmp(btag, "ca"))
-					cc->ca_inline = bcontent;
+					field = &cc->ca_inline;
 				else if (!strcmp(btag, "auth-user-pass"))
-					cc->auth_user_pass_inline = bcontent;
+					field = &cc->auth_user_pass_inline;
 				else {
 					logmsg("config: <%s>: unsupported inline <%s> block\n",
 					       tag, btag);
 					return -1;
 				}
+				if (*field) {
+					logmsg("config: <%s>: duplicate <%s> block\n",
+					       tag, btag);
+					return -1;
+				}
+				*field = bcontent;
 				continue;
 			}
 
@@ -689,6 +696,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				cc->remote_count++;
 			} else if (is_pull && !strcmp(l, "name")) {
 				cc->name = val;
+			} else if (is_pull && !strcmp(l, "remote-random")) {
+				cc->remote_random = true;
 			} else if (!strcmp(l, "proto")) {
 				if (parse_proto(val, &cc->proto) < 0) {
 					logmsg("config: <%s>: unknown proto '%s'\n",
@@ -729,6 +738,14 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		}
 		if (cc->remote_count == 0) {
 			logmsg("config: <%s> requires a 'remote'\n", tag);
+			return -1;
+		}
+		if (!is_pull &&
+		    (cc->cert_file || cc->cert_inline || cc->key_file ||
+		     cc->key_inline || cc->ca_file || cc->ca_inline ||
+		     cc->tls_crypt || cc->fp_count ||
+		     cc->auth_user_pass_file || cc->auth_user_pass_inline)) {
+			logmsg("config: <connection> holds only 'remote' and 'proto': give another server its own credentials in a <pull> block\n");
 			return -1;
 		}
 		(*count)++;
@@ -850,6 +867,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 					lineno++;
 			lineno++; /* the closing tag line */
 
+			size_t clen = end - content;
 			int r = store_inline(a, tag, content);
 
 			if (r == OPT_UNKNOWN) {
@@ -858,8 +876,12 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 					path, lineno, tag);
 				continue;
 			}
-			if (r < 0)
+			if (r < 0) {
+				/* a refused block may hold credentials not
+				 * yet pointed to: erase all of it */
+				OPENSSL_cleanse(content, clen);
 				return -1;
+			}
 			continue;
 		}
 
@@ -921,8 +943,6 @@ static void wipe_str(const char **s)
 void config_wipe_inline_creds(struct args *a)
 {
 	wipe_str(&a->auth_user_pass_inline);
-	for (int i = 0; i < a->connection_count; i++)
-		wipe_str(&a->connections[i].auth_user_pass_inline);
 	for (int i = 0; i < a->pull_count; i++)
 		wipe_str(&a->pulls[i].auth_user_pass_inline);
 }
@@ -961,16 +981,24 @@ int parse_args(int argc, char **argv, struct args *a)
 		i += used;
 	}
 
-	/* Bare 'remote' (global creds) and <connection> blocks (per-remote
-	 * creds) are two ways to declare initiated remotes; combining them is
-	 * not supported (it would also let the two counts overflow the slot
-	 * table).
-	 */
+	/* The server's failover remotes: bare 'remote's or <connection>
+	 * blocks, the two OpenVPN-compatible ways to list them, which do not mix */
 	if (a->connection_count && a->remote_count) {
 		logmsg("uvpn: bare 'remote' and <connection> blocks cannot be combined\n");
 		return -1;
 	}
-	int dialed = a->remote_count + a->connection_count + a->pull_count;
+	int alts = a->remote_count;
+
+	for (int i = 0; i < a->connection_count; i++)
+		alts += a->connections[i].remote_count;
+	if (alts > MAX_ALTS) {
+		logmsg("uvpn: too many remotes for the server (max %d)\n",
+		       MAX_ALTS);
+		return -1;
+	}
+
+	bool server = alts > 0;
+	int links = server + a->pull_count;
 
 	for (int i = 0; i < a->peer_count; i++) {
 		const char *n = a->peers[i].name;
@@ -982,7 +1010,7 @@ int parse_args(int argc, char **argv, struct args *a)
 			return -1;
 		}
 		if (a->peers[i].remote_count)
-			dialed++;
+			links++;
 		for (int j = 0; j < i; j++)
 			if (!strcmp(a->peers[j].name, a->peers[i].name)) {
 				logmsg("uvpn: duplicate <peer> name '%s'\n",
@@ -990,8 +1018,8 @@ int parse_args(int argc, char **argv, struct args *a)
 				return -1;
 			}
 	}
-	if (dialed > MAX_REMOTES) {
-		logmsg("uvpn: too many remotes, <pull> and dialed <peer> blocks (max %d)\n",
+	if (links > MAX_REMOTES) {
+		logmsg("uvpn: too many servers and dialed <peer> blocks (max %d)\n",
 		       MAX_REMOTES);
 		return -1;
 	}
@@ -1013,18 +1041,32 @@ int parse_args(int argc, char **argv, struct args *a)
 				return -1;
 			}
 	}
+	if (!server && !a->pull_count && !a->peer_count) {
+		logmsg("uvpn: nothing to connect to: give a 'remote', a <pull> or a <peer>\n");
+		return -1;
+	}
 
 	/* Credential validation.  dev is optional (a free uvpnX name is
-	 * auto-assigned when omitted).  The remotes of <connection> and <pull>
-	 * blocks have their full credential set (their own fields merged over
-	 * the global defaults) validated per-remote at startup (main.c), so
-	 * with no bare remote the global cert/key/ca/tls-crypt may be partial
-	 * or absent here.
+	 * auto-assigned when omitted).  A <pull> block has its credentials
+	 * (its own fields merged over the globals) validated at startup, so
+	 * without a bare server the globals may be partial or absent here.
 	 */
-	/* <peer>s, dialed or dialing us, use the global tls-crypt key */
-	if (a->peer_count && !a->tls_crypt_file && !a->tls_crypt_inline) {
+	if ((server || a->peer_count) && !a->tls_crypt_file &&
+	    !a->tls_crypt_inline) {
+		/* the server's, and the <peer>s' (dialed or dialing us) */
 		logmsg("uvpn: tls-crypt is required\n");
 		return -1;
+	}
+	if (server) {
+		if ((!a->cert_file && !a->cert_inline) ||
+		    (!a->key_file && !a->key_inline)) {
+			logmsg("uvpn: cert and key are required for the server\n");
+			return -1;
+		}
+		if (!a->ca_file && !a->ca_inline && a->fp_count == 0) {
+			logmsg("uvpn: one of ca or peer-fingerprint is required for the server\n");
+			return -1;
+		}
 	}
 	if (a->privkey_b64) {
 		/* Raw-key (WireGuard-style) mesh identity: needs our pubkey
@@ -1039,66 +1081,39 @@ int parse_args(int argc, char **argv, struct args *a)
 			logmsg("uvpn: raw-key mode requires at least one <peer> block\n");
 			return -1;
 		}
-		if (!a->tls_crypt_file && !a->tls_crypt_inline) {
-			logmsg("uvpn: tls-crypt is required\n");
-			return -1;
-		}
 	} else if (a->peer_count &&
 		   ((!a->cert_file && !a->cert_inline) ||
 		    (!a->key_file && !a->key_inline))) {
 		/* the mesh identity presented to every <peer> */
 		logmsg("uvpn: <peer> blocks need privkey/pubkey or cert/key\n");
 		return -1;
-	} else if (a->remote_count ||
-		   (a->connection_count == 0 && a->pull_count == 0)) {
-		/* X.509 mode with bare remotes, or only listening: the single
-		 * global credential set must be complete.
-		 */
-		if (!a->tls_crypt_file && !a->tls_crypt_inline) {
-			logmsg("uvpn: tls-crypt is required\n");
-			return -1;
-		}
-		if ((!a->cert_file && !a->cert_inline) ||
-		    (!a->key_file && !a->key_inline)) {
-			logmsg("uvpn: cert and key (or privkey) are required\n");
-			return -1;
-		}
-		if (!a->ca_file && !a->ca_inline && a->fp_count == 0 &&
-		    a->peer_count == 0) {
-			logmsg("uvpn: one of ca, peer-fingerprint or <peer> is required\n");
-			return -1;
-		}
 	}
-	/* auth-user-pass is for a server we pull from (stock refuses it
-	 * without pull, too): never sent to mesh peers.  A command-line typo
-	 * is fatal; in a (possibly third-party) config file it is ignored.
-	 */
-	bool any_conn_auth = false;
-	bool servers = a->pull || a->pull_count;
 
-	for (int i = 0; i < a->connection_count; i++)
-		if (a->connections[i].auth_user_pass_file ||
-		    a->connections[i].auth_user_pass_inline)
-			any_conn_auth = true;
+	/* auth-user-pass is for a server (stock refuses it without pull,
+	 * too): never sent to mesh peers.  A command-line typo is fatal; in a
+	 * (possibly third-party) config file it is ignored.
+	 */
+	bool servers = server || a->pull_count;
+
 	if (!servers && (a->auth_user_pass_cli || a->auth_user_pass_file ||
-			 a->auth_user_pass_inline || any_conn_auth)) {
+			 a->auth_user_pass_inline)) {
 		if (a->auth_user_pass_cli) {
-			logmsg("uvpn: --auth-user-pass requires a server (--pull or a <pull> block)\n");
+			logmsg("uvpn: --auth-user-pass requires a server (a remote or a <pull> block)\n");
 			return -1;
 		}
-		logmsg("uvpn: warning: auth-user-pass without a server ignored (credentials are only sent to a server we pull from)\n");
+		logmsg("uvpn: warning: auth-user-pass without a server ignored (credentials are only sent to servers)\n");
 		config_wipe_inline_creds(a);
 		a->auth_user_pass_file = NULL;
-		for (int i = 0; i < a->connection_count; i++)
-			a->connections[i].auth_user_pass_file = NULL;
 	}
 
 	if (a->remote_cert_tls_server && !servers)
-		logmsg("uvpn: warning: remote-cert-tls server only applies to servers we pull from; ignored for mesh peers\n");
+		logmsg("uvpn: warning: remote-cert-tls server only applies to servers; ignored for mesh peers\n");
 
-	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull &&
-	    (a->remote_count || a->connection_count || !a->pull_count))
-		logmsg(
-			"uvpn: warning: no ifconfig — peers will have no route to this node\n");
+	/* a server pushes our addresses: a static one with only a server
+	 * looks like a mesh config of old, where 'remote' meant a peer */
+	if (server && !a->peer_count && (a->local_vpn4 || a->local_vpn6))
+		logmsg("uvpn: warning: static ifconfig with only a server: 'remote' is a server to pull from; declare mesh peers in <peer> blocks\n");
+	if (a->peer_count && !a->local_vpn4 && !a->local_vpn6)
+		logmsg("uvpn: warning: no ifconfig — mesh peers will have no route to this node\n");
 	return 0;
 }

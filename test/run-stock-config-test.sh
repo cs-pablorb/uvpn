@@ -7,16 +7,18 @@
 # builds a config full of stock directives uvpn does NOT implement
 # (nobind, persist-*, cipher, auth, verb, comp-lzo, an unknown
 # <tls-auth> inline block, surplus trailing args, ...) sprinkled around
-# the handful uvpn does use (incl. proto and "remote host port proto",
-# which uvpn now understands), and checks that node A still parses it and
-# forms a tunnel to a plain node B.
+# the handful uvpn does use (incl. proto), and checks that node A still
+# parses it and forms a tunnel to a plain node B.  B is a mesh peer, not a
+# server, so the stock "remote" + <peer-fingerprint> pair is replaced by the
+# one uvpn-specific element, a <peer> block (a bare "remote" would be a
+# server to pull from); the stock "client" line is ignored.
 #
 #   [uvpn-sca] node A  transport 10.7.0.1  VPN 10.8.0.1  (stock config)
 #   [uvpn-scb] node B  transport 10.7.0.2  VPN 10.8.0.2  (plain config)
 #
 # Checks:
 #   1. A starts despite the unsupported directives (config parse OK)
-#   2. A logs that it ignored the unsupported option / block / extra args
+#   2. A logs that it ignored the unsupported options / block / extra args
 #   3. the tunnel works both ways (the supported options took effect)
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
@@ -53,6 +55,7 @@ A_XPORT=10.7.0.1; B_XPORT=10.7.0.2
 A_VPN=10.8.0.1;   B_VPN=10.8.0.2
 
 A_CONF="/tmp/uvpn-stock-$$.conf"
+B_CONF="/tmp/uvpn-stock-b-$$.conf"
 A_LOG="/tmp/uvpn-stock-a-$$.log"
 B_LOG="/tmp/uvpn-stock-b-$$.log"
 A_PID=""; B_PID=""
@@ -72,7 +75,7 @@ cleanup() {
 		echo; echo "=== node A log ==="; cat "$A_LOG" 2>/dev/null || echo "  (empty)"
 		echo; echo "=== node B log ==="; cat "$B_LOG" 2>/dev/null || echo "  (empty)"
 	fi
-	rm -f "$A_CONF" "$A_LOG" "$B_LOG"
+	rm -f "$A_CONF" "$B_CONF" "$A_LOG" "$B_LOG"
 	exit $rc
 }
 trap cleanup EXIT
@@ -97,19 +100,17 @@ setup_namespaces() {
 		|| { echo "[stock-cfg] ERROR: transport link failed"; return 1; }
 }
 
-# A stock OpenVPN client config: only dev/remote/ifconfig/tls-crypt/cert/
-# key/peer-fingerprint are understood by uvpn; everything else must be
-# ignored.  Credentials are given as inline blocks, the common stock form.
+# A stock OpenVPN-compatible client config: only dev/proto/ifconfig/keepalive/tls-crypt/
+# cert/key are understood by uvpn (plus the <peer> block naming B); the rest
+# must be ignored.  Credentials are given as inline blocks, the common stock
+# form.
 write_stock_config() {
 	{
 		echo "# a perfectly ordinary OpenVPN client config"
-		# NB: no "client" here — this is a mesh peer, not a pull client,
-		# and uvpn now maps "client" to "pull" (see run-server-interop).
+		echo "client"                          # unsupported: ignored
 		echo "tls-client"
 		echo "dev tun0"
 		echo "proto udp"                       # uvpn understands this
-		# proto token consumed; the 4th token is surplus and ignored
-		echo "remote $B_XPORT $VPN_PORT udp surplus-ignored"
 		echo "nobind"
 		echo "persist-key"
 		echo "persist-tun"
@@ -122,7 +123,8 @@ write_stock_config() {
 		echo "comp-lzo no"
 		echo "verb 3"
 		echo "mute 20"
-		echo "keepalive 2 10"
+		# the 3rd token is surplus and ignored
+		echo "keepalive 2 10 surplus-ignored"
 		echo "ifconfig $A_VPN $B_VPN"
 		echo "<tls-auth>"            # unsupported inline block
 		echo "-----BEGIN OpenVPN Static key V1-----"
@@ -139,11 +141,17 @@ write_stock_config() {
 		echo "<key>"
 		cat "$CERTS_DIR/nodeA.key"
 		echo "</key>"
-		echo "<peer-fingerprint>"
-		cat "$CERTS_DIR/nodeB.fp"
-		echo "</peer-fingerprint>"
+		echo "<peer>"                # the mesh peer B, dialed by A
+		echo "name node-B"
+		echo "peer-fingerprint $(cat "$CERTS_DIR/nodeB.fp")"
+		echo "remote $B_XPORT $VPN_PORT udp"
+		echo "</peer>"
 	} > "$A_CONF"
 	chmod 600 "$A_CONF"
+	# B's only config-file content: the <peer> block trusting A
+	printf '<peer>\nname node-A\npeer-fingerprint %s\n</peer>\n' \
+		"$(cat "$CERTS_DIR/nodeA.fp")" > "$B_CONF"
+	chmod 600 "$B_CONF"
 }
 
 start_nodes() {
@@ -151,11 +159,10 @@ start_nodes() {
 	ip netns exec "$A_NS" "$UVPN" --config "$A_CONF" >>"$A_LOG" 2>&1 &
 	A_PID=$!
 	echo "[stock-cfg] Starting node B (plain config)..."
-	ip netns exec "$B_NS" "$UVPN" \
+	ip netns exec "$B_NS" "$UVPN" --config "$B_CONF" \
 		--port "$VPN_PORT" --dev tun0 --ifconfig "$B_VPN" \
 		--tls-crypt "$CERTS_DIR/tc.key" \
 		--cert "$CERTS_DIR/nodeB.crt" --key "$CERTS_DIR/nodeB.key" \
-		--peer-fingerprint "$(cat "$CERTS_DIR/nodeA.fp")" \
 		--keepalive 2 10 >>"$B_LOG" 2>&1 &
 	B_PID=$!
 }
@@ -187,10 +194,12 @@ parse_checks() {
 		|| { echo "[stock-cfg] ERROR: A never brought the tunnel up"; return 1; }
 	grep -q "ignoring unsupported option 'comp-lzo'" "$A_LOG" \
 		|| { echo "[stock-cfg] ERROR: A did not ignore 'comp-lzo'"; return 1; }
+	grep -q "ignoring unsupported option 'client'" "$A_LOG" \
+		|| { echo "[stock-cfg] ERROR: A did not ignore 'client'"; return 1; }
 	grep -q "ignoring unsupported <tls-auth> block" "$A_LOG" \
 		|| { echo "[stock-cfg] ERROR: A did not ignore the <tls-auth> block"; return 1; }
-	grep -q "ignoring extra arguments after 'remote'" "$A_LOG" \
-		|| { echo "[stock-cfg] ERROR: A did not tolerate the surplus remote arg"; return 1; }
+	grep -q "ignoring extra arguments after 'keepalive'" "$A_LOG" \
+		|| { echo "[stock-cfg] ERROR: A did not tolerate the surplus keepalive arg"; return 1; }
 	echo "[stock-cfg] Config parsed: proto understood; unsupported option/block/extra-arg ignored."
 }
 

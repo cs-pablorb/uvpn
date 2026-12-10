@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # run-auth-test.sh — auth-user-pass + auth-token against a stock server
 #
-# Topology as in run-server-interop-test.sh (stock --server, uvpn --pull
+# Topology as in run-server-interop-test.sh (stock --server, uvpn pulling
 # over a veth pair), but the server additionally requires username/password
 # authentication and issues renegotiation tokens:
 #
@@ -71,6 +71,8 @@ MESH_LOG="/tmp/uvpn-auth-mesh-$$.log"
 VERIFY="/tmp/uvpn-auth-verify-$$.sh"
 COUNTER="/tmp/uvpn-auth-count-$$"
 CREDS="/tmp/uvpn-auth-creds-$$"
+CLI_CONF="/tmp/uvpn-auth-cli-$$.conf"
+MESH_CONF="/tmp/uvpn-auth-mesh-$$.conf"
 SRV_PID=""
 CLI_PID=""
 MESH_PID=""
@@ -93,7 +95,8 @@ cleanup() {
         echo; echo "=== uvpn log (tail) ==="; tail -25 "$CLI_LOG" 2>/dev/null || true
         echo; echo "=== mesh peer log (tail) ==="; tail -25 "$MESH_LOG" 2>/dev/null || true
     fi
-    rm -f "$SRV_LOG" "$CLI_LOG" "$MESH_LOG" "$VERIFY" "$COUNTER" "$CREDS"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$MESH_LOG" "$VERIFY" "$COUNTER" "$CREDS" \
+        "$CLI_CONF" "$MESH_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -131,10 +134,14 @@ start_server() {
 start_client() {  # $1 = password
     : > "$CLI_LOG"
     printf '%s\n%s\n' "$AUTH_USER" "$1" > "$CREDS"
+    # the mesh peer of phase 3 (nodeB identity), which dials us
+    printf '<peer>\nname mesh\npeer-fingerprint %s\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeB.fp")" > "$CLI_CONF"
+    chmod 600 "$CLI_CONF"
     ip netns exec "$CLI_NS" "$UVPN" \
+        --config "$CLI_CONF" \
         --port "$VPN_PORT" \
         --dev tun0 \
-        --pull \
         --remote "$SRV_TRANSPORT" "$VPN_PORT" \
         --auth-user-pass "$CREDS" \
         --tls-crypt "$CERTS_DIR/tc.key" \
@@ -216,14 +223,16 @@ echo "[auth] $rekeys rekeys completed on the pushed token (verify script ran onc
 # that session the pulling uvpn used to put its server credentials into the
 # key_method_2 it sends; the peer logs it if any arrive.
 echo "[auth] Starting a mesh peer dialing the pulling uvpn..."
+printf '<peer>\nname pulling\npeer-fingerprint %s\nremote %s %s\n</peer>\n' \
+    "$(cat "$CERTS_DIR/nodeA.fp")" "$CLI_TRANSPORT" "$VPN_PORT" > "$MESH_CONF"
+chmod 600 "$MESH_CONF"
 ip netns exec "$SRV_NS" "$UVPN" \
+    --config "$MESH_CONF" \
     --port $((VPN_PORT + 1)) --dev tun1 \
     --ifconfig 10.96.0.9 \
-    --remote "$CLI_TRANSPORT" "$VPN_PORT" \
     --tls-crypt "$CERTS_DIR/tc.key" \
     --cert "$CERTS_DIR/nodeB.crt" \
     --key "$CERTS_DIR/nodeB.key" \
-    --peer-fingerprint "$(cat "$CERTS_DIR/nodeA.fp")" \
     --keepalive 2 10 \
     >>"$MESH_LOG" 2>&1 &
 MESH_PID=$!

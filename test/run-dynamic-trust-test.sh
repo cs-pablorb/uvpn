@@ -3,15 +3,16 @@
 # run-dynamic-trust-test.sh — authorize / revoke an inbound mesh peer at
 # RUNTIME (SIGHUP reload of the trust set), without a restart.
 #
-# Two uvpn nodes over a veth: S only responds (no --remote), C initiates to S
-# with cert nodeC.  S's trusted peer-fingerprints are rewritten live:
+# Two uvpn nodes over a veth: S only responds (its <peer>s have no remote), C
+# dials S (its <peer> node-A) with cert nodeC.  S's <peer> blocks (one per
+# trusted node, by peer-fingerprint) are rewritten live:
 #
-#   1. S trusts {nodeB} only          -> C (nodeC) is REJECTED, no tunnel
-#   2. reload S to add nodeC.fp        -> C is accepted, tunnel comes up
-#   3. reload S to drop nodeC.fp       -> S revokes C's live session; C cannot
+#   1. S has <peer> node-B only        -> C (nodeC) is REJECTED, no tunnel
+#   2. reload S to add <peer> node-C   -> C is accepted, tunnel comes up
+#   3. reload S to drop <peer> node-C  -> S revokes C's live session; C cannot
 #                                          re-establish
 #
-# Exercises the verify-callback fingerprint recording + targeted revocation.
+# Exercises the <peer> matching + targeted revocation on reload.
 # Runs UNPRIVILEGED.  Usage: bash test/run-dynamic-trust-test.sh
 
 set -euo pipefail
@@ -36,7 +37,7 @@ PORT=1194; TIMEOUT=40
 S_T=192.168.90.1; C_T=192.168.90.2
 S_VPN=10.8.0.1;   C_VPN=10.8.0.2
 
-S_CONF="/tmp/uvpn-tr-s-$$.conf"
+S_CONF="/tmp/uvpn-tr-s-$$.conf"; C_CONF="/tmp/uvpn-tr-c-$$.conf"
 S_LOG="/tmp/uvpn-tr-s-$$.log"; C_LOG="/tmp/uvpn-tr-c-$$.log"
 S_PID=""; C_PID=""
 
@@ -52,7 +53,7 @@ cleanup() {
         echo "=== S log ==="; tail -40 "$S_LOG" 2>/dev/null
         echo "=== C log ==="; tail -20 "$C_LOG" 2>/dev/null
     fi
-    rm -f "$S_CONF" "$S_LOG" "$C_LOG"
+    rm -f "$S_CONF" "$C_CONF" "$S_LOG" "$C_LOG"
     exit $rc
 }
 trap cleanup EXIT
@@ -71,15 +72,20 @@ ip link set veths netns "$S_NS"; ip link set vethc netns "$C_NS"
 ip netns exec "$S_NS" ip addr add "$S_T/24" dev veths; ip netns exec "$S_NS" ip link set veths up
 ip netns exec "$C_NS" ip addr add "$C_T/24" dev vethc; ip netns exec "$C_NS" ip link set vethc up
 
-# write_s_config <trusted-fp-node...>  (S authenticates as nodeA, trusts the listed nodes)
+# write_s_config <trusted-node...>  (S authenticates as nodeA; one <peer> per
+# listed node, no remote: they dial S)
 write_s_config() {
     {
         echo "dev tun0"; echo "port $PORT"
         echo "tls-crypt $CERTS_DIR/tc.key"
         echo "cert $CERTS_DIR/nodeA.crt"; echo "key $CERTS_DIR/nodeA.key"
         echo "ifconfig $S_VPN 255.255.255.0"
-        for n in "$@"; do echo "peer-fingerprint $(cat "$CERTS_DIR/node$n.fp")"; done
+        for n in "$@"; do
+            printf '<peer>\nname node-%s\npeer-fingerprint %s\n</peer>\n' \
+                "$n" "$(cat "$CERTS_DIR/node$n.fp")"
+        done
     } > "$S_CONF"
+    chmod 600 "$S_CONF"
 }
 
 ping_t() { ip netns exec "$1" ping -c"${3:-1}" -W2 -i0.3 "$2" >/dev/null 2>&1; }
@@ -91,14 +97,24 @@ ip netns exec "$S_NS" "$UVPN" --config "$S_CONF" >>"$S_LOG" 2>&1 &
 S_PID=$!
 sleep 1
 
-# --- start C (initiates to S, presents nodeC, trusts nodeA) ---
-ip netns exec "$C_NS" "$UVPN" \
-    --dev tun0 --port "$PORT" --remote "$S_T" "$PORT" \
-    --tls-crypt "$CERTS_DIR/tc.key" \
-    --cert "$CERTS_DIR/nodeC.crt" --key "$CERTS_DIR/nodeC.key" \
-    --peer-fingerprint "$(cat "$CERTS_DIR/nodeA.fp")" \
-    --ifconfig "$C_VPN" 255.255.255.0 --keepalive 2 10 --reneg-sec 0 \
-    >>"$C_LOG" 2>&1 &
+# --- start C (presents nodeC, dials its <peer> node-A = S) ---
+cat > "$C_CONF" <<EOF
+dev tun0
+port $PORT
+tls-crypt $CERTS_DIR/tc.key
+cert $CERTS_DIR/nodeC.crt
+key $CERTS_DIR/nodeC.key
+ifconfig $C_VPN 255.255.255.0
+keepalive 2 10
+reneg-sec 0
+<peer>
+name node-A
+peer-fingerprint $(cat "$CERTS_DIR/nodeA.fp")
+remote $S_T $PORT
+</peer>
+EOF
+chmod 600 "$C_CONF"
+ip netns exec "$C_NS" "$UVPN" --config "$C_CONF" >>"$C_LOG" 2>&1 &
 C_PID=$!
 
 # give the rejected handshake a few attempts
@@ -106,7 +122,7 @@ sleep 8
 if ping_t "$C_NS" "$S_VPN"; then
     echo "[trust] ERROR: C reached S while untrusted"; exit 1
 fi
-grep -q "matches no configured fingerprint" "$S_LOG" || {
+grep -q "matches no configured <peer>" "$S_LOG" || {
     echo "[trust] ERROR: S did not log the rejection"; exit 1; }
 echo "[trust] C correctly rejected while untrusted."
 
@@ -131,6 +147,6 @@ while ping_t "$C_NS" "$S_VPN"; do
     [ $((SECONDS - t)) -ge "$TIMEOUT" ] && { echo "[trust] ERROR: C still reachable after revoke"; exit 1; }
     sleep 1
 done
-grep -q "peer-fingerprint revoked" "$S_LOG" || {
+grep -q "<peer> revoked" "$S_LOG" || {
     echo "[trust] ERROR: S did not log the revocation"; exit 1; }
 echo "[trust] C revoked at runtime; session dropped and cannot re-establish."

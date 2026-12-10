@@ -142,7 +142,7 @@ struct session_cfg {
 	/* Periodic data-channel key renegotiation (seconds; 0 = disabled) */
 	int reneg_sec;
 
-	/* Pull mode (--pull), for connecting to an OpenVPN server in
+	/* Pull mode, for a server (a 'remote' or <pull> block) in
 	 * --mode server: after key_method_2 send PUSH_REQUEST and apply the
 	 * server's PUSH_REPLY (ifconfig, peer-id, cipher, route-gateway,
 	 * keepalive) before installing keys.  Initiated sessions only.

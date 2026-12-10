@@ -99,7 +99,7 @@ ip netns exec "$B_NS" ip addr add "$B_TR/24" dev vethB
 ip netns exec "$B_NS" ip link set vethB up
 ip netns exec "$B_NS" ip link set lo up
 
-# B: listener.  A: initiates to B.  tls-crypt given as base64 (no file).
+# B: listener, accepts its <peer> node-A.  A: dials its <peer> node-B.  tls-crypt given as base64 (no file).
 cat > /tmp/uvpn-tcb-B-$$.conf <<EOF
 port $VPN_PORT
 dev tun0
@@ -109,7 +109,10 @@ reneg-sec 0
 tls-crypt $TC_RAW_B64
 cert $CERTS_DIR/nodeB.crt
 key $CERTS_DIR/nodeB.key
+<peer>
+name node-A
 peer-fingerprint $(cat "$CERTS_DIR/nodeA.fp")
+</peer>
 EOF
 cat > /tmp/uvpn-tcb-A-$$.conf <<EOF
 port $VPN_PORT
@@ -117,11 +120,14 @@ dev tun0
 ifconfig $A_VPN
 keepalive 2 10
 reneg-sec 0
-remote $B_TR $VPN_PORT
 tls-crypt $TC_TEXT_B64
 cert $CERTS_DIR/nodeA.crt
 key $CERTS_DIR/nodeA.key
+<peer>
+name node-B
 peer-fingerprint $(cat "$CERTS_DIR/nodeB.fp")
+remote $B_TR $VPN_PORT
+</peer>
 EOF
 chmod 600 /tmp/uvpn-tcb-*-$$.conf
 

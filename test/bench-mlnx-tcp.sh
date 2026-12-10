@@ -68,6 +68,7 @@ command -v python3 >/dev/null || { echo "[mlnx-tcp] ERROR: python3 not found (rr
 
 A_PID=""; B_PID=""
 SRV_LOG="/tmp/mlnx-tcp-srv-$$.log"; CLI_LOG="/tmp/mlnx-tcp-cli-$$.log"
+A_PEERS="/tmp/mlnx-tcp-A-$$.conf"; B_PEERS="/tmp/mlnx-tcp-B-$$.conf"   # <peer> blocks
 
 teardown_ns() {
     ip -n "$A_NS" link set "$MLNX0" netns 1 2>/dev/null || true
@@ -82,7 +83,7 @@ cleanup() {
     [ -n "$B_PID" ] && kill "$B_PID" 2>/dev/null || true
     sleep 0.3
     teardown_ns
-    rm -f "$SRV_LOG" "$CLI_LOG"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$A_PEERS" "$B_PEERS"
 }
 trap cleanup EXIT
 
@@ -176,23 +177,26 @@ latency() {
 
 # run_backend <label> <env...>: uvpn --proto tcp p2p tunnel over the mlnx link.
 # The listener (B) and the connecting side (A) both use TCP transport; A dials
-# B via --remote.  Extra env (LIBDCO_BACKEND) is passed through to both uvpn
-# processes.
+# B through the 'remote' in its <peer> node-B; B accepts its <peer> node-A.
+# Extra env (LIBDCO_BACKEND) is passed through to both uvpn processes.
 run_backend() {
     local label=$1; shift
     clean_tun
+    printf '<peer>\nname node-B\npeer-fingerprint %s\nremote %s %s tcp\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeB.fp")" "$B_XPORT" "$VPN_PORT" >"$A_PEERS"
+    printf '<peer>\nname node-A\npeer-fingerprint %s\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeA.fp")" >"$B_PEERS"
+    chmod 600 "$A_PEERS" "$B_PEERS"
     ip netns exec "$A_NS" env "$@" "$UVPN" --proto tcp --port "$VPN_PORT" \
-        --dev tun0 --ifconfig "$A_VPN" --remote "$B_XPORT" "$VPN_PORT" \
+        --dev tun0 --ifconfig "$A_VPN" --config "$A_PEERS" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
         --keepalive 10 60 --reneg-sec 0 >/dev/null 2>&1 &
     A_PID=$!
     ip netns exec "$B_NS" env "$@" "$UVPN" --proto tcp --port "$VPN_PORT" \
-        --dev tun0 --ifconfig "$B_VPN" \
+        --dev tun0 --ifconfig "$B_VPN" --config "$B_PEERS" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeB.crt" --key "$CERTS_DIR/nodeB.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeA.fp")" \
         --keepalive 10 60 --reneg-sec 0 >/dev/null 2>&1 &
     B_PID=$!
 

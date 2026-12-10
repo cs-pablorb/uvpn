@@ -132,11 +132,17 @@ static void test_peer_block_errors(void)
 	       "'remote' needs a host");
 	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\nremote h 1 sctp\n</peer>\n",
 	       "unknown proto 'sctp'");
-	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\n"
-			 "remote h1\nremote h2\nremote h3\nremote h4\n"
-			 "remote h5\nremote h6\nremote h7\nremote h8\n"
-			 "remote h9\n</peer>\n",
-	       "<peer>: too many remotes (max 8)");
+	{
+		char conf[1024];
+		size_t n = snprintf(conf, sizeof(conf),
+				    TC RAWKEY "<peer>\nname n\npubkey P\n");
+
+		for (int i = 0; i <= MAX_ALTS; i++)
+			n += snprintf(conf + n, sizeof(conf) - n,
+				      "remote h%d\n", i);
+		snprintf(conf + n, sizeof(conf) - n, "</peer>\n");
+		REJECT(conf, "<peer>: too many remotes (max 16)");
+	}
 	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\nvpn-ip 10.0.0.1\n"
 			 "vpn-ip 10.0.0.2\n</peer>\n",
 	       "bad or duplicate vpn-ip");
@@ -179,11 +185,16 @@ static void test_mesh_identity_required(void)
 	       "<peer> blocks need privkey/pubkey or cert/key");
 	REJECT(TC "privkey PRIV\n" PEER_PUB("node-b"),
 	       "privkey requires pubkey");
-	REJECT(TC RAWKEY, "requires at least one <peer> block");
+	REJECT(TC RAWKEY X509_ID "ca c\nremote h\n",
+	       "requires at least one <peer> block");
 	REJECT(RAWKEY PEER_PUB("node-b"), "tls-crypt is required");
-	/* X.509 dialing with nothing to verify the peer by */
+	/* a server with nothing to verify it by: <peer>s do not count */
 	REJECT(TC X509_ID "remote 192.0.2.1\n",
-	       "one of ca, peer-fingerprint or <peer> is required");
+	       "one of ca or peer-fingerprint is required for the server");
+	REJECT(TC X509_ID "remote 192.0.2.1\n" PEER_PUB("node-b"),
+	       "one of ca or peer-fingerprint is required for the server");
+	REJECT(TC RAWKEY "ca c\nremote 192.0.2.1\n" PEER_PUB("node-b"),
+	       "cert and key are required for the server");
 	CHECK(parse(TC X509_ID "ca ca.crt\nremote 192.0.2.1\n") == 0);
 	CHECK(parse(TC X509_ID "peer-fingerprint " FP_A "\nremote 192.0.2.1\n") ==
 	      0);
@@ -228,6 +239,197 @@ static void test_pull_errors(void)
 	/* 'name' is a <pull> directive only */
 	REJECT(TC X509_ID "ca c\n<connection>\nname s\nremote h\n</connection>\n",
 	       "<connection>: unknown directive 'name'");
+}
+
+static void test_nothing_to_do(void)
+{
+	REJECT(TC X509_ID "ca c\n", "nothing to connect to");
+	REJECT(TC RAWKEY, "nothing to connect to");
+}
+
+static void test_pull_directive_gone(void)
+{
+	/* a stock client config's 'client' or 'pull' is not needed: a bare
+	 * remote is a server */
+	CHECK(parse(TC X509_ID "ca c\nclient\npull\nremote h\n") == 0);
+	CHECK_LOG("ignoring unsupported option 'client'");
+	CHECK_LOG("ignoring unsupported option 'pull'");
+
+	/* and a typo on the command line */
+	char *argv[] = { "uvpn", "--pull", NULL };
+
+	unit_log_reset();
+	CHECK(parse_args(2, argv, &A) < 0);
+	CHECK_LOG("unknown option: --pull");
+}
+
+static void test_server_remotes(void)
+{
+	char conf[2048];
+	size_t n;
+
+	CHECK(parse(TC X509_ID "ca c\nremote-random\nremote h1\n"
+			       "remote h2 443 tcp\n") == 0);
+	CHECK(A.remote_random && A.remote_count == 2);
+	CHECK(A.remotes[1].port == 443 && A.remotes[1].proto == UVPN_PROTO_TCP);
+
+	/* up to MAX_ALTS failover remotes, bare or in <connection>s */
+	n = snprintf(conf, sizeof(conf), TC X509_ID "ca c\n");
+	for (int i = 0; i < MAX_ALTS; i++)
+		n += snprintf(conf + n, sizeof(conf) - n, "remote h%d\n", i);
+	CHECK(parse(conf) == 0);
+	snprintf(conf + n, sizeof(conf) - n, "remote extra\n");
+	REJECT(conf, "too many remotes (max 16)");
+
+	n = snprintf(conf, sizeof(conf), TC X509_ID "ca c\n");
+	for (int i = 0; i < MAX_ALTS / 2; i++)
+		n += snprintf(conf + n, sizeof(conf) - n,
+			      "<connection>\nremote a%d\nremote b%d\n"
+			      "</connection>\n",
+			      i, i);
+	CHECK(parse(conf) == 0);
+	snprintf(conf + n, sizeof(conf) - n,
+		 "<connection>\nremote c\n</connection>\n");
+	REJECT(conf, "too many remotes for the server (max 16)");
+
+	n = snprintf(conf, sizeof(conf), TC X509_ID "ca c\n");
+	for (int i = 0; i <= MAX_ALTS; i++)
+		n += snprintf(conf + n, sizeof(conf) - n,
+			      "<connection>\nremote a%d\n</connection>\n", i);
+	REJECT(conf, "too many <connection> blocks (max 16)");
+
+	/* and on the command line */
+	char *argv[] = { "uvpn", "--remote-random", "--config",
+			 (char *)unit_write_file(TC X509_ID "ca c\nremote h\n"),
+			 NULL };
+
+	unit_log_reset();
+	CHECK(parse_args(4, argv, &A) == 0 && A.remote_random);
+	unlink(argv[3]);
+
+	/* <pull> takes remote-random too */
+	CHECK(parse(TC X509_ID "ca c\n<pull>\nremote h1\nremote h2\n"
+			       "remote-random\n</pull>\n") == 0);
+	CHECK(A.pulls[0].remote_random && !A.remote_random);
+}
+
+static void test_connection_no_credentials(void)
+{
+	const char *why = "<connection> holds only 'remote' and 'proto'";
+
+	REJECT(TC X509_ID "ca c\n<connection>\nremote h\ncert x.crt\n"
+			  "</connection>\n",
+	       why);
+	REJECT(TC X509_ID "ca c\n<connection>\nremote h\nca x\n"
+			  "</connection>\n",
+	       why);
+	REJECT(TC X509_ID "ca c\n<connection>\nremote h\ntls-crypt k\n"
+			  "</connection>\n",
+	       why);
+	REJECT(TC X509_ID "ca c\n<connection>\nremote h\npeer-fingerprint " FP_A
+			  "\n</connection>\n",
+	       why);
+	REJECT(TC X509_ID "ca c\n<connection>\nremote h\nauth-user-pass a\n"
+			  "</connection>\n",
+	       why);
+	REJECT(TC X509_ID "ca c\n<connection>\nremote h\n<key>\nK\n</key>\n"
+			  "</connection>\n",
+	       why);
+	REJECT(TC X509_ID "ca c\n<connection>\nremote h\nremote-random\n"
+			  "</connection>\n",
+	       "<connection>: unknown directive 'remote-random'");
+}
+
+/* The config buffer holding @text, found from the inline <ca> that opens it */
+#define CA_HEAD "<ca>\nCA\n</ca>\n"
+
+static bool buf_has(const char *text, const char *needle)
+{
+	const char *base = A.ca_inline - strlen("<ca>\n");
+
+	return A.ca_inline && memmem(base, strlen(text), needle, strlen(needle));
+}
+
+static void test_refused_block_wiped(void)
+{
+	/* a refused block is erased whole, credentials pointed to or not */
+	static const char *const refused[][2] = {
+		{ CA_HEAD TC X509_ID "<connection>\nremote h\n"
+		  "<auth-user-pass>\nuser\nsecret\n</auth-user-pass>\n"
+		  "</connection>\n",
+		  "<connection> holds only" },
+		{ CA_HEAD TC X509_ID "<pull>\nremote h\nbogus\n"
+		  "<auth-user-pass>\nuser\nsecret\n</auth-user-pass>\n"
+		  "</pull>\n",
+		  "<pull>: unknown directive 'bogus'" },
+		{ CA_HEAD TC X509_ID "<pull>\nremote h\n"
+		  "<auth-user-pass>\nuser\nsecret\n</auth-user-pass>\n"
+		  "<auth-user-pass>\nuser\nsecret\n</auth-user-pass>\n"
+		  "</pull>\n",
+		  "<pull>: duplicate <auth-user-pass> block" },
+	};
+	char conf[4096];
+	int n;
+
+	for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+		REJECT(refused[i][0], refused[i][1]);
+		CHECK(!buf_has(refused[i][0], "secret"));
+		CHECK(buf_has(refused[i][0], "CA"));
+	}
+
+	/* one block too many: refused before it is even looked at */
+	n = snprintf(conf, sizeof(conf), CA_HEAD TC X509_ID);
+	for (int i = 0; i <= MAX_REMOTES; i++)
+		n += snprintf(conf + n, sizeof(conf) - n,
+			      "<pull>\nremote a%d\n"
+			      "<auth-user-pass>\nu\nsecret%d\n</auth-user-pass>\n"
+			      "</pull>\n", i, i);
+	REJECT(conf, "too many <pull> blocks");
+	CHECK(!buf_has(conf, "secret16"));
+
+	/* an accepted block's credentials are wiped once used */
+	const char *ok = CA_HEAD TC X509_ID "<pull>\nremote h\n"
+			 "<auth-user-pass>\nuser\nsecret\n</auth-user-pass>\n"
+			 "</pull>\n";
+
+	CHECK(parse(ok) == 0 && buf_has(ok, "secret"));
+	config_wipe_inline_creds(&A);
+	CHECK(!A.pulls[0].auth_user_pass_inline && !buf_has(ok, "secret"));
+}
+
+static void test_old_mesh_config_hint(void)
+{
+	/* a static address with only a server: likely a mesh config of
+	 * old, where 'remote' meant a peer */
+	CHECK(parse(TC X509_ID "ca c\nifconfig 10.0.0.1\nremote h\n") == 0);
+	CHECK_LOG("'remote' is a server to pull from; declare mesh peers");
+	CHECK(parse(TC X509_ID "ca c\nremote h\n") == 0);
+	CHECK(!unit_log_has("declare mesh peers"));
+	CHECK(parse(TC X509_ID "ca c\nifconfig 10.0.0.1\nremote h\n"
+			       PEER_PUB("node-b")) == 0);
+	CHECK(!unit_log_has("declare mesh peers"));
+}
+
+static void test_auth_needs_server(void)
+{
+	/* a mesh-only node never sends credentials */
+	CHECK(parse(TC RAWKEY "auth-user-pass a.txt\n" PEER_PUB("node-b")) ==
+	      0);
+	CHECK_LOG("auth-user-pass without a server ignored");
+	CHECK(!A.auth_user_pass_file);
+
+	char *argv[] = { "uvpn", "--auth-user-pass", "a.txt", "--config",
+			 NULL, NULL };
+
+	argv[4] = (char *)unit_write_file(TC RAWKEY PEER_PUB("node-b"));
+	unit_log_reset();
+	CHECK(parse_args(5, argv, &A) < 0);
+	CHECK_LOG("--auth-user-pass requires a server");
+	unlink(argv[4]);
+
+	CHECK(parse(TC X509_ID "ca c\nauth-user-pass a.txt\nremote h\n") ==
+	      0);
+	CHECK(A.auth_user_pass_file);
 }
 
 static void test_connection_alternatives(void)
@@ -333,11 +535,12 @@ static void test_link_count(void)
 	/* only the <peer>s we dial take a link */
 	CHECK(parse_counts(MAX_REMOTES - 1, 1, MAX_PEERS - 1) == 0);
 	CHECK(parse_counts(MAX_REMOTES - 1, 2, 0) < 0);
-	CHECK_LOG("too many remotes, <pull> and dialed <peer> blocks");
-	/* bare remotes count too */
-	CHECK(parse(TC RAWKEY "remote h1\nremote h2\n"
-			      "<peer>\nname a\npubkey P\nremote x\n</peer>\n") ==
-	      0);
+	CHECK_LOG("too many servers and dialed <peer> blocks");
+	/* the bare remotes are one server, however many */
+	CHECK(parse_counts(MAX_REMOTES - 2, 1, 0) == 0);
+	CHECK(parse(TC RAWKEY X509_ID "ca c\nremote h1\nremote h2\n"
+				      "<peer>\nname a\npubkey P\nremote x\n"
+				      "</peer>\n") == 0);
 	CHECK(A.remote_count == 2 && A.peer_count == 1);
 	CHECK(parse_counts(0, 0, MAX_PEERS) == 0);
 	CHECK(parse_counts(0, MAX_REMOTES, 0) == 0);
@@ -354,6 +557,13 @@ int main(void)
 	RUN(test_mesh_identity_required);
 	RUN(test_pull_blocks);
 	RUN(test_pull_errors);
+	RUN(test_nothing_to_do);
+	RUN(test_pull_directive_gone);
+	RUN(test_server_remotes);
+	RUN(test_connection_no_credentials);
+	RUN(test_refused_block_wiped);
+	RUN(test_old_mesh_config_hint);
+	RUN(test_auth_needs_server);
 	RUN(test_connection_alternatives);
 	RUN(test_servers_and_mesh_together);
 	RUN(test_link_count);

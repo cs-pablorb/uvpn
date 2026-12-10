@@ -3,9 +3,10 @@
 # run-dynamic-test.sh — add/remove pulled servers at RUNTIME (SIGHUP reload)
 # without disturbing the links that stay.
 #
-# Topology mirrors run-multi-server-test.sh: one uvpn --pull client with a
+# Topology mirrors run-multi-server-test.sh: one uvpn client with a
 # dedicated veth link to each of two stock OpenVPN --server instances.  But
-# uvpn starts connected to S1 only, driven by a CONFIG FILE we rewrite live:
+# uvpn starts connected to S1 only, driven by a CONFIG FILE we rewrite live
+# (one <pull> block per server):
 #
 #   1. start: config lists S1 only            -> S1 tunnel up
 #   2. rewrite to add S2, SIGHUP              -> S2 comes up, S1 NEVER bounces
@@ -111,17 +112,22 @@ start_server() {
         >>"$5" 2>&1 &
 }
 
-# write_config <remotes...>  (each "HOST")
+# write_config <servers...>  (each s1 or s2): one named <pull> block per
+# server (several bare remotes would be failover addresses of ONE server)
 write_config() {
     {
-        echo "dev tun0"; echo "port $VPN_PORT"; echo "pull"
+        echo "dev tun0"; echo "port $VPN_PORT"
         echo "keepalive 2 10"; echo "reneg-sec 0"
         echo "tls-crypt $CERTS_DIR/tc.key"
         echo "cert $CERTS_DIR/nodeA.crt"; echo "key $CERTS_DIR/nodeA.key"
-        # both server certs are trusted globally; each remote matches one
+        # both server certs are trusted globally; each server matches one
         echo "peer-fingerprint $(cat "$CERTS_DIR/nodeB.fp")"
         echo "peer-fingerprint $(cat "$CERTS_DIR/nodeC.fp")"
-        for h in "$@"; do echo "remote $h $VPN_PORT"; done
+        local s h
+        for s in "$@"; do
+            case $s in s1) h=$S1_TRANSPORT ;; s2) h=$S2_TRANSPORT ;; esac
+            printf '<pull>\nname %s\nremote %s %s\n</pull>\n' "$s" "$h" "$VPN_PORT"
+        done
     } > "$CONF"
 }
 
@@ -149,7 +155,7 @@ start_server "$OPENVPN_BIN2" "$S2_NS" 10.94.0.0 C "$S2_LOG"; S2_PID=$!
 
 # --- 1. start with S1 only ---
 echo "[dyn] --- phase 1: start with S1 only ---"
-write_config "$S1_TRANSPORT"
+write_config s1
 ip netns exec "$CLI_NS" "$UVPN" --config "$CONF" >>"$CLI_LOG" 2>&1 &
 CLI_PID=$!
 wait_ping "$CLI_NS" "$S1_VPN" || { echo "[dyn] ERROR: S1 never came up"; exit 1; }
@@ -158,7 +164,7 @@ echo "[dyn] S1 up; data-channel activations so far: $(active_count)"
 
 # --- 2. add S2 at runtime; S1 must not bounce ---
 echo "[dyn] --- phase 2: add S2 via SIGHUP ---"
-write_config "$S1_TRANSPORT" "$S2_TRANSPORT"
+write_config s1 s2
 kill -HUP "$CLI_PID"
 wait_ping "$CLI_NS" "$S2_VPN" || { echo "[dyn] ERROR: S2 did not come up after reload"; exit 1; }
 ping_t "$CLI_NS" "$S1_VPN" 3 || { echo "[dyn] ERROR: S1 broke when S2 was added"; exit 1; }
@@ -170,7 +176,7 @@ echo "[dyn] S2 added; S1 still up and never re-activated (activations=$n)."
 
 # --- 3. remove S1 at runtime; S2 must keep running ---
 echo "[dyn] --- phase 3: remove S1 via SIGHUP ---"
-write_config "$S2_TRANSPORT"
+write_config s2
 kill -HUP "$CLI_PID"
 t=$SECONDS
 while ping_t "$CLI_NS" "$S1_VPN"; do

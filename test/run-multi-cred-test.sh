@@ -12,7 +12,7 @@
 #                                             user1/pass1
 #   [uvpn-mc2] openvpn --server 10.94.0.0/24  cert S2, pins CL2, tls-crypt TC2,
 #                                             user2/pass2
-#   [uvpn-mcc] uvpn (no global pull), two <pull> blocks:
+#   [uvpn-mcc] uvpn (no bare remote), two <pull> blocks:
 #                  remote S1: cert CL1, pin S1, tls-crypt TC1, auth file
 #                  remote S2: cert CL2, pin S2, tls-crypt TC2, inline auth
 #
@@ -26,9 +26,11 @@
 #   3. each server was offered only its own username (per-<pull>
 #      auth-user-pass: no server sees another server's credentials)
 #   4. negative control: the SAME uvpn run with a SINGLE global credential
-#      set (CL1 + TC1) and two bare remotes reaches only S1 — S2 rejects the
-#      wrong client fingerprint and tls-crypt key.  This proves the
-#      per-<pull> credentials in (1) are what made both tunnels work.
+#      set (CL1 + TC1), S1 as the bare remote and S2 as a <pull> block with
+#      no credentials of its own (so it inherits the globals), reaches only
+#      S1 — S2 rejects the wrong client fingerprint and tls-crypt key.  This
+#      proves the per-<pull> credentials in (1) are what made both tunnels
+#      work.
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
 #
@@ -381,8 +383,10 @@ data_plane_check() {
 
 # Negative control: prove the per-<pull> creds are what made both work.
 # Restart uvpn with a SINGLE global credential set (cl1 + tc1, pinning BOTH
-# servers) and two bare remotes.  S1 accepts cl1/tc1; S2 must reject it (it
-# pins cl2 and uses tc2), so only S1 comes up.
+# servers): S1 is the bare remote, S2 a credential-less <pull> block that
+# inherits the globals (two bare remotes would be failover addresses of one
+# server, so S2 would never even be tried).  S1 accepts cl1/tc1; S2 must
+# reject it (it pins cl2 and uses tc2), so only S1 comes up.
 negative_control() {
     echo
     echo "[multi-cred] --- Negative control: one global credential set ---"
@@ -391,18 +395,22 @@ negative_control() {
     CLI_PID=""
     : > "$CLI_LOG"
 
+    local neg_conf="$CRED_DIR/uvpn-neg.conf"
+    printf '<pull>\nname s2\nremote %s %s\n</pull>\n' \
+        "$S2_TRANSPORT" "$VPN_PORT" > "$neg_conf"
+    chmod 600 "$neg_conf"
+
     ip netns exec "$CLI_NS" "$UVPN" \
+            --config    "$neg_conf" \
             --dev       tun0 \
             --port      "$VPN_PORT" \
             --remote    "$S1_TRANSPORT" "$VPN_PORT" \
-            --remote    "$S2_TRANSPORT" "$VPN_PORT" \
             --cert      "$CRED_DIR/cl1.crt" \
             --key       "$CRED_DIR/cl1.key" \
             --peer-fingerprint "SHA256:$(fp s1)" \
             --peer-fingerprint "SHA256:$(fp s2)" \
             --tls-crypt "$CRED_DIR/tc1.key" \
             --auth-user-pass "$CRED_DIR/auth1.txt" \
-            --pull \
             --keepalive 2 10 \
             --reneg-sec 0 \
         >>"$CLI_LOG" 2>&1 &

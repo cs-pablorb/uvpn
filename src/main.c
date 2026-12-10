@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <openssl/rand.h>
 #include <openssl/ssl.h> /* OPENSSL_cleanse (OpenSSL and wolfSSL compat) */
 
 #include "libdco.h"
@@ -87,9 +88,9 @@ static volatile sig_atomic_t g_reload;
 static int g_crresp_pipe[2] = { -1, -1 };
 
 /* Global auth-user-pass credentials, loaded once at startup
- * (auth_creds_load): the default for every pulled remote without its own
- * <connection> credentials, kept for the process lifetime because every
- * (re)connect of such a remote needs them, wiped when uvpn_main returns.
+ * the server's, and the default for every <pull> block without its own,
+ * kept for the process lifetime because every (re)connect of such a
+ * remote needs them, wiped on exit.
  */
 static char g_auth_user[AUTH_USER_MAX];
 static char g_auth_pass[AUTH_PASS_MAX];
@@ -232,14 +233,16 @@ struct remote_slot {
 	 * (a copy: a reload rewrites the config's table); unset = any */
 	struct peer_id peer;
 	bool has_peer;
-	/* failover alternatives (port and proto resolved), tried in order:
-	 * a failed or lost session moves on to the next one
+	/* failover alternatives (port and proto resolved), in config order,
+	 * tried in the order of order[]: a failed or lost session moves on
+	 * to the next one
 	 */
 	struct remote_addr alts[MAX_ALTS];
 	int alt_count;
-	int cur; /* the alternative in use */
-	char label[80]; /* stable name, for logs: <pull> name, else the first
-			 * alternative */
+	int order[MAX_ALTS]; /* the order to try them in: indices into alts */
+	int cur; /* the position in order[] in use */
+	char label[80]; /* stable name, for logs: the block's name, else the
+			 * first alternative */
 	char addr[80]; /* the alternative in use, "host:port" */
 	int slot; /* index into slots[], -1 when down */
 	int backoff; /* current reconnect backoff, seconds */
@@ -254,9 +257,9 @@ struct remote_slot {
 	ldco_socket_t *udp_sock; /* NULL when not in pull mode */
 
 	/* Credentials this remote's sessions present, resolved once at
-	 * startup: a <connection> or <pull> block's own field where set,
-	 * otherwise the global default.  Bare remotes resolve entirely to the
-	 * globals.
+	 * startup: a <pull> block's own field where set, otherwise the global
+	 * default.  The server of the bare remotes and the <peer> links
+	 * resolve entirely to the globals.
 	 */
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
@@ -416,22 +419,45 @@ static bool peer_link(const struct peer_id *pe, struct conn_creds *cc)
 	return pe->remote_count > 0;
 }
 
-/* Make alternative @i the one the next connect uses */
+/* The alternative in use */
+static const struct remote_addr *remote_cur(const struct remote_slot *rs)
+{
+	return &rs->alts[rs->order[rs->cur]];
+}
+
+/* Make the alternative at position @i of the failover order the one the
+ * next connect uses */
 static void remote_select(struct remote_slot *rs, int i)
 {
 	rs->cur = i;
-	remote_label(rs->addr, sizeof(rs->addr), rs->alts[i].host,
-		     rs->alts[i].port);
+	remote_label(rs->addr, sizeof(rs->addr), remote_cur(rs)->host,
+		     remote_cur(rs)->port);
+}
+
+/* Shuffle the @n indices of @v uniformly; left as is if no randomness */
+static void shuffle(int *v, int n)
+{
+	for (int i = n - 1; i > 0; i--) {
+		uint32_t r;
+		int j, t;
+
+		if (RAND_bytes((unsigned char *)&r, sizeof(r)) != 1)
+			return;
+		j = (int)(r % (uint32_t)(i + 1));
+		t = v[i];
+		v[i] = v[j];
+		v[j] = t;
+	}
 }
 
 /*
- * Fill @rs from a <connection> or <pull> descriptor @cc (a server we pull
- * from when @server): each cert/key/ca field is inline > file > global
- * default (ctx->args), the tls-crypt key is the block's own (file or base64)
- * or the global one, and the result is validated.  A bare `remote` is just a
- * @cc with only its address set, so this one helper serves bare remotes,
- * blocks, and runtime adds alike.  Returns 0, or -1 on a missing/incomplete
- * credential set (logged).
+ * Fill @rs from the link descriptor @cc (a server we pull from when
+ * @server, else a <peer> link): each cert/key/ca field is inline > file >
+ * global default (ctx->args), the tls-crypt key is the block's own (file or
+ * base64) or the global one, and the result is validated.  The server of
+ * the bare remotes and a <peer> link are a @cc with only addresses set, so
+ * this one helper serves every link, at startup and on reload.  Returns 0,
+ * or -1 on a missing/incomplete credential set (logged).
  */
 static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 			const struct conn_creds *cc, bool server)
@@ -441,11 +467,18 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 
 	rs->server = server;
 	rs->alt_count = cc->remote_count;
-	for (int i = 0; i < cc->remote_count; i++)
+	for (int i = 0; i < cc->remote_count; i++) {
 		resolve_alt(&rs->alts[i], &cc->remotes[i], cc->proto, a);
+		rs->order[i] = i;
+	}
+	if (cc->remote_random)
+		shuffle(rs->order, rs->alt_count);
 	remote_select(rs, 0);
-	snprintf(rs->label, sizeof(rs->label), "%s",
-		 cc->name ? cc->name : rs->addr);
+	if (cc->name)
+		snprintf(rs->label, sizeof(rs->label), "%s", cc->name);
+	else
+		remote_label(rs->label, sizeof(rs->label), rs->alts[0].host,
+			     rs->alts[0].port);
 	rs->slot = -1;
 	rs->backoff = BACKOFF_INITIAL;
 	rs->udp_sock = NULL;
@@ -605,9 +638,9 @@ static int on_pre_activate(struct session *sess, void *arg);
  * (-1: an inbound responder).  An initiated remote carries its own resolved
  * credentials and tls-crypt keys (block overrides merged over the globals
  * at startup); a responder uses the global defaults.  A mesh peer is trusted
- * by the <peer> it was dialed as, else by any <peer>; only without <peer>s
- * by the peer-fingerprints or CA.  A server never sees the mesh identity,
- * trust or VPN addresses.
+ * by the <peer> it was dialed as, else by any <peer>, never by the
+ * peer-fingerprints or CA, which are the servers'.  A server never sees the
+ * mesh identity, trust or VPN addresses.
  */
 static void session_cfg_trust(const struct app_ctx *ctx, int remote,
 			      struct session_cfg *cfg)
@@ -629,27 +662,26 @@ static void session_cfg_trust(const struct app_ctx *ctx, int remote,
 	cfg->wrap_key_initiator = cr ? cr->initiator_key : ctx->initiator_key;
 	cfg->wrap_key_responder = cr ? cr->responder_key : ctx->responder_key;
 
-	/* a raw-key node trusts mesh peers by <peer> only, even with none
-	 * left: the fingerprints and CA are the servers' */
-	cfg->peers = NULL;
-	cfg->peer_count = NULL; /* live: a reload rewrites the table */
-	if (!rs && cr && cr->has_peer) {
-		cfg->peers = &cr->peer;
-		cfg->peer_count = &one;
-	} else if (!rs && (a->peer_count || a->privkey_b64)) {
-		cfg->peers = a->peers;
-		cfg->peer_count = &a->peer_count;
-	}
-	if (cfg->peer_count) {
+	/* A server by its own fingerprints or CA; a mesh peer by <peer> only:
+	 * the one it was dialed as, else any (counted live, as a reload
+	 * rewrites the table) */
+	if (rs) {
+		cfg->peers = NULL;
+		cfg->peer_count = NULL;
+		cfg->peer_fingerprints = rs->fps;
+		cfg->peer_fingerprint_count = rs->fp_count;
+	} else {
+		if (cr && cr->has_peer) {
+			cfg->peers = &cr->peer;
+			cfg->peer_count = &one;
+		} else {
+			cfg->peers = a->peers;
+			cfg->peer_count = &a->peer_count;
+		}
 		cfg->peer_fingerprints = NULL;
 		cfg->peer_fingerprint_count = 0;
 		cfg->ca_file = NULL;
 		cfg->ca_inline = NULL;
-	} else {
-		cfg->peer_fingerprints = cr		? cr->fps :
-					 a->fp_count ? a->fps :
-						       NULL;
-		cfg->peer_fingerprint_count = cr ? cr->fp_count : a->fp_count;
 	}
 
 	/* only a server we pull from must prove it is a server */
@@ -806,7 +838,7 @@ static void schedule_reconnect(struct app_ctx *ctx, int slot)
 static int remote_connect(struct app_ctx *ctx, int r)
 {
 	struct remote_slot *rs = &ctx->remotes[r];
-	const struct remote_addr *ra = &rs->alts[rs->cur];
+	const struct remote_addr *ra = remote_cur(rs);
 	struct sockaddr_storage addr;
 	socklen_t addrlen;
 	bool tcp = ra->proto == UVPN_PROTO_TCP;
@@ -956,10 +988,10 @@ static void revoke_session(struct app_ctx *ctx, int slot, const char *why)
 }
 
 /*
- * Reconcile the inbound mesh trust set (peer-fingerprints and raw-key <peer>s)
+ * Reconcile the trust set (the servers' peer-fingerprints and the <peer>s)
  * with the new config: a credential dropped from the config revokes any live
  * session that authenticated against it, then the new trust set is adopted so
- * future inbound handshakes use it.  The trust strings live in the (leaked,
+ * future handshakes use it.  The trust strings live in the (leaked,
  * process-lifetime) config buffer, like the startup ones.
  */
 static void reload_trust(struct app_ctx *ctx, const struct args *na)
@@ -1005,9 +1037,9 @@ static void reload_trust(struct app_ctx *ctx, const struct args *na)
  * keeps the current topology intact.  Inbound trust is reconciled separately.
  * Runs in the poll-loop thread (the only safe mutation point), so no locking.
  */
-/* The links a reloaded config wants: bare remotes, <connection> blocks,
- * <pull> blocks, then the <peer>s to dial (their total is capped at
- * MAX_REMOTES by the parser). */
+/* The links a config wants: the server of the bare remotes or
+ * <connection> blocks, the <pull> blocks, then the <peer>s to dial (their
+ * total is capped at MAX_REMOTES by the parser). */
 struct reload_plan {
 	struct conn_creds desired[MAX_REMOTES];
 	bool server[MAX_REMOTES];
@@ -1029,17 +1061,27 @@ static void reload_plan(struct app_ctx *ctx, const struct args *na,
 			struct reload_plan *p, bool *keep)
 {
 	memset(p, 0, sizeof(*p));
-	for (int i = 0; i < na->remote_count; i++) {
-		p->desired[p->n] = (struct conn_creds){
-			.remotes = { na->remotes[i] },
-			.remote_count = 1,
-		};
-		p->server[p->n++] = na->pull;
-	}
-	for (int i = 0; i < na->connection_count; i++) {
-		p->desired[p->n] = na->connections[i];
-		p->src[p->n] = &na->connections[i];
-		p->server[p->n++] = na->pull;
+	if (na->remote_count || na->connection_count) {
+		/* the server: every remote, bare or in a <connection>, is one
+		 * of its failover alternatives; it uses the global
+		 * credentials */
+		struct conn_creds *cc = &p->desired[p->n];
+
+		cc->remote_random = na->remote_random;
+		for (int i = 0; i < na->remote_count; i++)
+			cc->remotes[cc->remote_count++] = na->remotes[i];
+		for (int i = 0; i < na->connection_count; i++) {
+			const struct conn_creds *co = &na->connections[i];
+
+			for (int j = 0; j < co->remote_count; j++) {
+				struct remote_addr ra = co->remotes[j];
+
+				if (ra.proto == UVPN_PROTO_UNSET)
+					ra.proto = co->proto;
+				cc->remotes[cc->remote_count++] = ra;
+			}
+		}
+		p->server[p->n++] = true;
 	}
 	for (int i = 0; i < na->pull_count; i++) {
 		p->desired[p->n] = na->pulls[i];
@@ -1136,7 +1178,7 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 			reload_add_remote(ctx, &plan.desired[d],
 					  plan.server[d], plan.peer[d], keep);
 
-	/* Reconcile the inbound mesh trust set (add/revoke peers). */
+	/* Reconcile the trust set (add/revoke peers). */
 	reload_trust(ctx, &na);
 
 	/* added remotes copied their credentials; the rest never will */
@@ -1240,7 +1282,7 @@ static void report_peer_status(struct app_ctx *ctx, time_t now)
 		*p = (struct platform_peer){
 			.name = rs->label,
 			.remote = rs->addr,
-			.proto = rs->alts[rs->cur].proto == UVPN_PROTO_TCP ?
+			.proto = remote_cur(rs)->proto == UVPN_PROTO_TCP ?
 					 "tcp" : "udp",
 			.state = PLATFORM_PEER_DOWN,
 			.server = rs->server,
@@ -1427,18 +1469,14 @@ static bool session_preauth(const struct session *s)
  *   authentication at once (a TCP connection flood from one host, or a
  *   tls-crypt key holder spraying resets).
  */
-/* Can an inbound peer be authenticated at all?  It needs the global tls-crypt
- * key, and a <peer> list, CA or peer-fingerprint to verify it against (the
- * live trust set: a reload may change it).  Otherwise the config only ever
- * dials out. */
+/* Can an inbound peer be authenticated at all?  Only a <peer> may dial us,
+ * under the global tls-crypt key (the live trust set: a reload may change
+ * it).  Otherwise the config only ever dials out. */
 static bool inbound_enabled(const struct app_ctx *ctx)
 {
 	const struct args *a = ctx->args;
 
-	return ctx->have_global_tc &&
-	       (a->peer_count > 0 ||
-		(!a->privkey_b64 &&
-		 (a->fp_count > 0 || a->ca_file || a->ca_inline)));
+	return ctx->have_global_tc && a->peer_count > 0;
 }
 
 static bool admit_responder(const struct app_ctx *ctx,
@@ -1809,6 +1847,7 @@ static int uvpn_run(int argc, char **argv)
 	       " starting up — mesh OpenVPN control channel over DCO\n");
 
 	if (parse_args(argc, argv, &a) < 0) {
+		config_wipe_inline_creds(&a);
 		usage(argv[0]);
 		return 1;
 	}
@@ -1870,9 +1909,9 @@ static int uvpn_run(int argc, char **argv)
 	/* This instance's listener transport (the global --proto, default UDP) */
 	ctx.proto = a.proto != UVPN_PROTO_UNSET ? a.proto : UVPN_PROTO_UDP;
 	/* Load the global tls-crypt key (both directional variants).  It is
-	 * the default for bare remotes and inbound responders; <connection>
-	 * blocks may override it per remote.  Loaded here (before the remote
-	 * table) so each remote can copy or fall back to it.
+	 * the server's, the <peer>s' and the default for <pull> blocks,
+	 * which may carry their own.  Loaded here (before the remote table)
+	 * so each remote can copy or fall back to it.
 	 */
 	bool have_global_tc = a.tls_crypt_file || a.tls_crypt_inline;
 
@@ -1891,11 +1930,12 @@ static int uvpn_run(int argc, char **argv)
 	}
 	ctx.have_global_tc = have_global_tc;
 	if (!inbound_enabled(&ctx))
-		logmsg("uvpn: no global tls-crypt and trust anchor: inbound peers are refused\n");
+		logmsg("uvpn: no <peer> blocks: inbound peers are refused\n");
 
-	/* Build the initiated-remote table.  Bare `remote`s use the global
-	 * credentials and tls-crypt key; <connection> and <pull> blocks use
-	 * their own, inheriting the globals for any field they omit.
+	/* Build the initiated-remote table.  The server of the bare
+	 * `remote`s and the <peer> links use the global credentials and
+	 * tls-crypt key; <pull> blocks use their own, inheriting the globals
+	 * for any field they omit.
 	 */
 	if (start_links(&ctx) < 0)
 		return 1;

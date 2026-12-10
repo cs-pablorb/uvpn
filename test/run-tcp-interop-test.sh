@@ -4,7 +4,7 @@
 #
 # Same shape as run-interop-test.sh but the transport is TCP: stock
 # OpenVPN is a p2p TLS listener with --proto tcp-server, and uvpn
-# connects with --proto tcp.  Every packet (control + data) rides one
+# dials it over tcp as a mesh <peer>.  Every packet (control + data) rides one
 # TCP stream with OpenVPN's 2-byte length prefix; this validates that
 # uvpn's TCP framing is wire-compatible with stock's.
 #
@@ -60,6 +60,7 @@ CLI_RENEG=12
 
 SRV_LOG="/tmp/uvpn-tcpi-srv-$$.log"
 CLI_LOG="/tmp/uvpn-tcpi-cli-$$.log"
+CLI_CONF="/tmp/uvpn-tcpi-cli-$$.conf"
 SRV_PID=""
 CLI_PID=""
 
@@ -77,7 +78,7 @@ cleanup() {
         echo; echo "=== stock openvpn log ==="; cat "$SRV_LOG" 2>/dev/null || echo "  (empty)"
         echo; echo "=== uvpn log ==="; cat "$CLI_LOG" 2>/dev/null || echo "  (empty)"
     fi
-    rm -f "$SRV_LOG" "$CLI_LOG"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$CLI_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -140,16 +141,19 @@ start_server() {
 
 start_client() {
     local reneg=$1
+    # the stock node is a mesh <peer> that uvpn dials over TCP
+    printf '<peer>\nname stock\npeer-fingerprint %s\nremote %s %s tcp\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeB.fp")" "$SRV_TRANSPORT" "$VPN_PORT" >"$CLI_CONF"
+    chmod 600 "$CLI_CONF"
     echo "[tcp-interop] Starting uvpn (initiator over TCP, reneg-sec $reneg)..."
     ip netns exec "$CLI_NS" "$UVPN" \
         --proto     tcp \
         --port      "$VPN_PORT" \
         --dev       tun0 \
-        --remote    "$SRV_TRANSPORT" "$VPN_PORT" tcp \
+        --config    "$CLI_CONF" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert      "$CERTS_DIR/nodeA.crt" \
         --key       "$CERTS_DIR/nodeA.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
         --ifconfig  "$CLI_VPN" "$SRV_VPN" \
         --keepalive 2 10 \
         --reneg-sec "$reneg" \

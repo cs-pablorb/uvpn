@@ -62,6 +62,8 @@ A_LOG="/tmp/uvpn-tcp-a-$$.log"
 B_LOG="/tmp/uvpn-tcp-b-$$.log"
 A_PID=""
 B_PID=""
+A_CONF="/tmp/uvpn-tcp-a-$$.conf"
+B_CONF="/tmp/uvpn-tcp-b-$$.conf"
 
 cleanup() {
     local rc=$?
@@ -77,7 +79,7 @@ cleanup() {
         echo; echo "=== node A log ==="; cat "$A_LOG" 2>/dev/null || echo "  (empty)"
         echo; echo "=== node B log ==="; cat "$B_LOG" 2>/dev/null || echo "  (empty)"
     fi
-    rm -f "$A_LOG" "$B_LOG"
+    rm -f "$A_LOG" "$B_LOG" "$A_CONF" "$B_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -118,27 +120,33 @@ setup_namespaces() {
     echo "[tcp] Transport link OK."
 }
 
-# start_node <ns> <vpn4> <remote-xport|-> <cert-node> <peer-fp-node> <reneg> <log>
+# start_node <ns> <vpn4> <remote-xport|-> <cert-node> <peer-fp-node> <reneg> <log> <conf>
+# The other node is a <peer> (config file only); the rest stays on the CLI.
 start_node() {
-    local ns=$1 v4=$2 raddr=$3 node=$4 fp=$5 reneg=$6 log=$7
-    local remote=()
-    [ "$raddr" != "-" ] && remote=(--remote "$raddr" "$VPN_PORT" tcp)
+    local ns=$1 v4=$2 raddr=$3 node=$4 fp=$5 reneg=$6 log=$7 conf=$8
+    {
+        echo "<peer>"
+        echo "name node-$fp"
+        echo "peer-fingerprint $(cat "$CERTS_DIR/node$fp.fp")"
+        [ "$raddr" != "-" ] && echo "remote $raddr $VPN_PORT tcp"
+        echo "</peer>"
+    } > "$conf"
+    chmod 600 "$conf"
     ip netns exec "$ns" "$UVPN" \
+        --config "$conf" \
         --proto tcp \
         --port "$VPN_PORT" --dev tun0 \
         --ifconfig "$v4" \
-        "${remote[@]}" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/node$node.crt" \
         --key  "$CERTS_DIR/node$node.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/node$fp.fp")" \
         --reneg-sec "$reneg" \
         --keepalive 2 10 \
         >>"$log" 2>&1 &
 }
 
-start_A() { start_node "$A_NS" "$A_VPN" "$B_XPORT" A B "${1:-0}" "$A_LOG"; A_PID=$!; }
-start_B() { start_node "$B_NS" "$B_VPN" "-"        B A "${1:-0}" "$B_LOG"; B_PID=$!; }
+start_A() { start_node "$A_NS" "$A_VPN" "$B_XPORT" A B "${1:-0}" "$A_LOG" "$A_CONF"; A_PID=$!; }
+start_B() { start_node "$B_NS" "$B_VPN" "-"        B A "${1:-0}" "$B_LOG" "$B_CONF"; B_PID=$!; }
 
 a_alive() { kill -0 "$A_PID" 2>/dev/null || { echo "[tcp] ERROR: node A died"; return 1; }; }
 b_alive() { kill -0 "$B_PID" 2>/dev/null || { echo "[tcp] ERROR: node B died"; return 1; }; }
