@@ -108,6 +108,8 @@ CLI_VPN6=2001:db8:96::1000
 
 SRV_RENEG=15                    # server drives the soft resets
 
+PUSH_ROUTES=80
+
 SRV_LOG="/tmp/uvpn-srvinterop-srv-$$.log"
 CLI_LOG_BASE="/tmp/uvpn-srvinterop-cli-$$"
 CLI_LOG="$CLI_LOG_BASE.log"     # the current phase's uvpn log
@@ -219,6 +221,12 @@ setup_namespaces() {
 start_server() {
     local v6=()
     [ "$SERVER_IPV6" = 1 ] && v6=(--server-ipv6 "$VPN6_NET")
+    # Enough routes that the server splits its PUSH_REPLY into several
+    # parts (push-continuation), as large real deployments do.
+    local push=() i
+    for i in $(seq 0 $((PUSH_ROUTES - 1))); do
+        push+=(--push "route 10.200.$i.0 255.255.255.0")
+    done
     echo "[srv-interop] Starting openvpn --server (reneg-sec $SRV_RENEG${SERVER_IPV6:+, server-ipv6=$SERVER_IPV6})..."
     ip netns exec "$SRV_NS" "$OPENVPN_BIN" \
         --dev tun0 --dev-type tun \
@@ -231,6 +239,7 @@ start_server() {
         --key  "$CERTS_DIR/nodeB.key" \
         --peer-fingerprint "$(sed 's/^SHA256://' "$CERTS_DIR/nodeA.fp")" \
         --tls-crypt "$CERTS_DIR/tc.key" \
+        "${push[@]}" \
         --data-ciphers AES-256-GCM \
         --keepalive 2 10 \
         --reneg-sec "$SRV_RENEG" \
@@ -362,6 +371,15 @@ push_checks() {
     fi
     if ! grep -q "Peer Connection Initiated" "$SRV_LOG"; then
         echo "[srv-interop] ERROR: server never reported the connection"
+        return 1
+    fi
+    if ! grep -q "push-continuation 2" "$SRV_LOG"; then
+        echo "[srv-interop] ERROR: server did not split its PUSH_REPLY"
+        return 1
+    fi
+    local last="10.200.$((PUSH_ROUTES - 1)).0"
+    if ! ip netns exec "$CLI_NS" ip route show | grep -q "^$last/24"; then
+        echo "[srv-interop] ERROR: route $last/24 from the last PUSH_REPLY part not installed"
         return 1
     fi
     if [ "$SERVER_IPV6" = 1 ]; then

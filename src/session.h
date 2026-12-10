@@ -330,10 +330,17 @@ struct session {
 	char auth_token_user[128];
 	bool auth_token_user_set;
 
+	/* A PUSH_REPLY split by the server into parts ("push-continuation 2"
+	 * on every part but the last): the options gathered so far, applied
+	 * as one reply once the last part arrives.  Heap; NULL when idle.
+	 */
+	char *push_acc;
+	size_t push_acc_len;
+
 	/* Server-pushed routes ("route"/"route-ipv6"), installed with the
 	 * data channel and removed at teardown
 	 */
-#define MAX_PUSHED_ROUTES 16
+#define MAX_PUSHED_ROUTES 256
 	struct pushed_route {
 		char dst[INET6_ADDRSTRLEN];
 		int prefix;

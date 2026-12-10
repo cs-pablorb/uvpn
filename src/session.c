@@ -2061,6 +2061,8 @@ err:
 	return -1;
 }
 
+static void push_acc_free(struct session *sess);
+
 void session_free(struct session *sess)
 {
 	session_teardown(sess, false);
@@ -2079,6 +2081,7 @@ void session_free(struct session *sess)
 	OPENSSL_cleanse(sess->auth_token, sizeof(sess->auth_token));
 	OPENSSL_cleanse(sess->auth_token_user, sizeof(sess->auth_token_user));
 	sess->auth_token_set = sess->auth_token_user_set = false;
+	push_acc_free(sess);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2146,72 +2149,140 @@ static int pending_auth_secs(const char *rec)
  *   INFO_PRE,<EXTRA> / INFO,<EXTRA>   surface a URL/challenge once
  * Shared by the SESS_PULL and SESS_AUTH_PENDING states.
  */
+#define PUSH_ACC_MAX 65536
+
+static void push_acc_free(struct session *sess)
+{
+	if (sess->push_acc) {
+		OPENSSL_cleanse(sess->push_acc, sess->push_acc_len);
+		free(sess->push_acc);
+	}
+	sess->push_acc = NULL;
+	sess->push_acc_len = 0;
+}
+
+/*
+ * Add one PUSH_REPLY part (@opts, the text after "PUSH_REPLY,") to
+ * sess->push_acc.  A server splits a long reply into parts that end in
+ * "push-continuation 2", except the last, which ends in
+ * "push-continuation 1" (an unsplit reply has neither).  Returns 1 when
+ * more parts follow, 0 when sess->push_acc holds the whole reply, -1 on
+ * error.
+ */
+static int push_collect(struct session *sess, char *opts)
+{
+	char *last = strrchr(opts, ',');
+	const char *lo = last ? last + 1 : opts;
+	bool more = false;
+
+	if (!strncmp(lo, "push-continuation ", 18)) {
+		more = !strcmp(lo + 18, "2");
+		if (last)
+			*last = '\0';
+		else
+			*opts = '\0';
+	}
+
+	size_t len = strlen(opts);
+
+	if (sess->push_acc_len + len + 2 > PUSH_ACC_MAX) {
+		plogmsg(sess->peer_name, "pull: PUSH_REPLY too long\n");
+		return -1;
+	}
+	/* not realloc(): the old buffer, which may hold an auth-token, is
+	 * wiped before it is freed
+	 */
+	char *p = malloc(sess->push_acc_len + len + 2);
+
+	if (!p)
+		return -1;
+	if (sess->push_acc) {
+		memcpy(p, sess->push_acc, sess->push_acc_len);
+		OPENSSL_cleanse(sess->push_acc, sess->push_acc_len + 1);
+		free(sess->push_acc);
+	}
+	sess->push_acc = p;
+	if (sess->push_acc_len && len)
+		p[sess->push_acc_len++] = ',';
+	memcpy(p + sess->push_acc_len, opts, len);
+	sess->push_acc_len += len;
+	p[sess->push_acc_len] = '\0';
+	return more ? 1 : 0;
+}
+
 static void handle_pull_messages(struct session *sess)
 {
-	char buf[2048];
-	int n = SSL_read(sess->ssl, buf, sizeof(buf) - 1);
+	char buf[4096];
+	int n;
 
-	if (n <= 0)
-		return;
-	buf[n] = '\0';
+	/* drain every complete record: one packet can complete several */
+	while ((n = SSL_read(sess->ssl, buf, sizeof(buf) - 1)) > 0) {
+		buf[n] = '\0';
 
-	for (int off = 0; off < n; off += (int)strlen(buf + off) + 1) {
-		char *rec = buf + off;
+		for (int off = 0; off < n; off += (int)strlen(buf + off) + 1) {
+			char *rec = buf + off;
 
-		if (*rec == '\0')
-			continue;
+			if (*rec == '\0')
+				continue;
 
-		if (strncmp(rec, "PUSH_REPLY,", 11) == 0) {
-			trace("RX PUSH_REPLY");
-			if (apply_push_reply(sess, rec + 11) < 0 ||
-			    session_activate(sess) < 0)
+			if (strncmp(rec, "PUSH_REPLY,", 11) == 0) {
+				trace("RX PUSH_REPLY");
+				int more = push_collect(sess, rec + 11);
+
+				if (more > 0)
+					continue; /* wait for the next part */
+				if (more < 0 ||
+				    apply_push_reply(sess, sess->push_acc) < 0 ||
+				    session_activate(sess) < 0)
+					sess->state = SESS_ERROR;
+				push_acc_free(sess);
+				return; /* keys installed (or failed): done */
+			} else if (strncmp(rec, "AUTH_FAILED", 11) == 0) {
+				plogmsg(sess->peer_name,
+					"server rejected authentication\n");
 				sess->state = SESS_ERROR;
-			return; /* keys installed (or failed): done */
-		} else if (strncmp(rec, "AUTH_FAILED", 11) == 0) {
-			plogmsg(sess->peer_name,
-				"server rejected authentication\n");
-			sess->state = SESS_ERROR;
-			return;
-		} else if (strncmp(rec, "AUTH_PENDING", 12) == 0 &&
-			   (rec[12] == '\0' || rec[12] == ',')) {
-			int secs = pending_auth_secs(rec);
+				return;
+			} else if (strncmp(rec, "AUTH_PENDING", 12) == 0 &&
+				   (rec[12] == '\0' || rec[12] == ',')) {
+				int secs = pending_auth_secs(rec);
 
-			sess->pending_auth_until = now_secs() + secs;
-			if (sess->state != SESS_AUTH_PENDING) {
-				trace("STATE: PULL -> AUTH_PENDING (%ds)", secs);
-				sess->state = SESS_AUTH_PENDING;
-			}
-		} else if (strncmp(rec, "INFO_PRE,", 9) == 0 ||
-			   strncmp(rec, "INFO,", 5) == 0) {
-			const char *extra = rec + (rec[4] == '_' ? 9 : 5);
-			bool cr = strncmp(extra, "CR_TEXT:", 8) == 0;
-
-			/* Surface only methods we can complete: a URL (browser)
-			 * or an inline text challenge (answered via CR_RESPONSE).
-			 */
-			if (cr || strncmp(extra, "WEB_AUTH:", 9) == 0 ||
-			    strncmp(extra, "OPEN_URL:", 9) == 0) {
-				if (cr)
-					sess->cr_pending = true;
-				if (!sess->auth_pending_reported &&
-				    platform->auth_pending) {
-					/* Stock sends AUTH_PENDING before
-					 * INFO_PRE, so pending_auth_until is
-					 * already set; fall back to the default
-					 * window if it somehow is not. */
-					time_t nowt = now_secs();
-					unsigned tsecs =
-					    sess->pending_auth_until > nowt
-					    ? (unsigned)(sess->pending_auth_until
-							 - nowt)
-					    : UVPN_AUTH_PENDING_DEFAULT;
-
-					platform->auth_pending(sess->peer_name,
-							       extra, tsecs);
-					sess->auth_pending_reported = true;
+				sess->pending_auth_until = now_secs() + secs;
+				if (sess->state != SESS_AUTH_PENDING) {
+					trace("STATE: PULL -> AUTH_PENDING (%ds)", secs);
+					sess->state = SESS_AUTH_PENDING;
 				}
-			} else {
-				trace("RX INFO ignored");
+			} else if (strncmp(rec, "INFO_PRE,", 9) == 0 ||
+				   strncmp(rec, "INFO,", 5) == 0) {
+				const char *extra = rec + (rec[4] == '_' ? 9 : 5);
+				bool cr = strncmp(extra, "CR_TEXT:", 8) == 0;
+
+				/* Surface only methods we can complete: a URL (browser)
+				 * or an inline text challenge (answered via CR_RESPONSE).
+				 */
+				if (cr || strncmp(extra, "WEB_AUTH:", 9) == 0 ||
+				    strncmp(extra, "OPEN_URL:", 9) == 0) {
+					if (cr)
+						sess->cr_pending = true;
+					if (!sess->auth_pending_reported &&
+					    platform->auth_pending) {
+						/* Stock sends AUTH_PENDING before
+						 * INFO_PRE, so pending_auth_until is
+						 * already set; fall back to the default
+						 * window if it somehow is not. */
+						time_t nowt = now_secs();
+						unsigned tsecs =
+						    sess->pending_auth_until > nowt
+						    ? (unsigned)(sess->pending_auth_until
+								 - nowt)
+						    : UVPN_AUTH_PENDING_DEFAULT;
+
+						platform->auth_pending(sess->peer_name,
+								       extra, tsecs);
+						sess->auth_pending_reported = true;
+					}
+				} else {
+					trace("RX INFO ignored");
+				}
 			}
 		}
 	}
@@ -2909,7 +2980,8 @@ void session_tick(struct session *sess)
 	 * auth is deferred (SESS_AUTH_PENDING): the server withholds the reply
 	 * on purpose and pushes it unsolicited (REQUEST_PUSH) when ready.
 	 */
-	if (sess->state == SESS_PULL && now - sess->last_push_req >= 2)
+	if (sess->state == SESS_PULL && !sess->push_acc &&
+	    now - sess->last_push_req >= 2)
 		send_push_request(sess);
 
 	/* Periodic renegotiation: replace the data-channel keys in-band
