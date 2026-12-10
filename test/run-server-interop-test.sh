@@ -100,6 +100,7 @@ CLI_VPN6=2001:db8:96::1000
 SRV_RENEG=15                    # server drives the soft resets
 
 TLS_CRYPT_V2="${UVPN_TLS_CRYPT_V2:-0}"
+PUSH_ROUTES=80
 V2_SRV_KEY="/tmp/uvpn-srvinterop-v2srv-$$.key"
 V2_CLI_KEY="/tmp/uvpn-srvinterop-v2cli-$$.key"
 V2_AS_TC="/tmp/uvpn-srvinterop-v2tc-$$.key"
@@ -221,6 +222,12 @@ start_server() {
         tc=(--tls-crypt-v2 "$V2_SRV_KEY")
         echo "[srv-interop] Using tls-crypt-v2 (fresh server and client keys)."
     fi
+    # Enough routes that the server splits its PUSH_REPLY into several
+    # parts (push-continuation), as large real deployments do.
+    local push=() i
+    for i in $(seq 0 $((PUSH_ROUTES - 1))); do
+        push+=(--push "route 10.200.$i.0 255.255.255.0")
+    done
     echo "[srv-interop] Starting openvpn --server (reneg-sec $SRV_RENEG${SERVER_IPV6:+, server-ipv6=$SERVER_IPV6})..."
     ip netns exec "$SRV_NS" "$OPENVPN_BIN" \
         --dev tun0 --dev-type tun \
@@ -233,6 +240,7 @@ start_server() {
         --key  "$CERTS_DIR/nodeB.key" \
         --peer-fingerprint "$(sed 's/^SHA256://' "$CERTS_DIR/nodeA.fp")" \
         "${tc[@]}" \
+        "${push[@]}" \
         --data-ciphers AES-256-GCM \
         --keepalive 2 10 \
         --reneg-sec "$SRV_RENEG" \
@@ -319,6 +327,15 @@ push_checks() {
     fi
     if ! grep -q "Peer Connection Initiated" "$SRV_LOG"; then
         echo "[srv-interop] ERROR: server never reported the connection"
+        return 1
+    fi
+    if ! grep -q "push-continuation 2" "$SRV_LOG"; then
+        echo "[srv-interop] ERROR: server did not split its PUSH_REPLY"
+        return 1
+    fi
+    local last="10.200.$((PUSH_ROUTES - 1)).0"
+    if ! ip netns exec "$CLI_NS" ip route show | grep -q "^$last/24"; then
+        echo "[srv-interop] ERROR: route $last/24 from the last PUSH_REPLY part not installed"
         return 1
     fi
     # In tls-crypt-v2 mode the server holds only the v2 server key, so the
