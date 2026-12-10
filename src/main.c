@@ -1563,8 +1563,9 @@ static int uvpn_run(int argc, char **argv)
 {
 	struct args a;
 
-	/* re-entry (embedded engine restart): clear a previous stop request */
+	/* re-entry (engine restart): clear stale stop/reload requests */
 	g_stop = 0;
+	g_reload = 0;
 
 	/* One-shot: generate a raw Ed25519 keypair and exit.  Handled before
 	 * parse_args (which is strict and would reject the bare option) and
@@ -1629,6 +1630,8 @@ static int uvpn_run(int argc, char **argv)
 
 	static struct app_ctx ctx;
 
+	/* an embedder may run uvpn again in the same process: start clean */
+	memset(&ctx, 0, sizeof(ctx));
 	ctx.args = &a;
 	ctx.next_peer_id = 1;
 	ctx.udp_sock = NULL;
