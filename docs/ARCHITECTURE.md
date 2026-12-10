@@ -505,11 +505,12 @@ key (its mesh identity) and a certificate (for servers, and for X.509 `<peer>`s)
   `<pull>` block that sets either uses only its own (and, setting both, its
   fingerprints). A mesh peer by the
   `peer-fingerprint` of its `<peer>`. With
-  `remote-cert-tls server` a pulled server must also present a TLS *server*
-  certificate (keyUsage present, EKU serverAuth — stock's semantics), checked on
-  the leaf in the verify callback, so a fellow client of the same CA cannot pose
-  as the server. uvpn never connects to clients, so only the `server` variant
-  exists, and it does not apply to mesh peers.
+  `remote-cert-tls server` (global, for every server, or in a `<pull>` block,
+  for that one) a pulled server must also present a TLS *server* certificate
+  (keyUsage present, EKU serverAuth — stock's semantics), checked on the leaf
+  in the verify callback, so a fellow client of the same CA cannot pose as the
+  server. uvpn never connects to clients, so only the `server` variant exists,
+  and it does not apply to mesh peers.
 - **Raw key (WireGuard-style)** a node authenticates with a raw **Ed25519**
   keypair given as base64 (`rawkey.c`). It sets its own `privkey`/`pubkey` and
   lists each trusted peer as a `<peer>` block (`name` + `pubkey`, optional

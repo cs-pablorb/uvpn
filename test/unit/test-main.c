@@ -1007,6 +1007,25 @@ static void test_keys_valid(void)
 	CHECK_LOG("<peer> 'k': invalid base64 pubkey");
 }
 
+static void test_pull_remote_cert_tls_link(void)
+{
+	struct session_cfg cfg;
+
+	/* a <pull> may ask for it alone; the global one covers all servers */
+	start(TC X509_ID "ca c\nremote 192.0.2.1\n"
+			 "<pull>\nname p\nremote 192.0.2.2\n"
+			 "remote-cert-tls server\n</pull>\n");
+	CHECK(!C.remotes[0].remote_cert_tls);
+	CHECK(C.remotes[find_link("p")].remote_cert_tls);
+	memset(&cfg, 0, sizeof(cfg));
+	session_cfg_trust(&C, find_link("p"), &cfg);
+	CHECK(cfg.remote_cert_tls_server);
+	start(TC X509_ID "ca c\nremote 192.0.2.1\nremote-cert-tls server\n"
+			 "<pull>\nname p\nremote 192.0.2.2\n</pull>\n");
+	CHECK(C.remotes[0].remote_cert_tls);
+	CHECK(C.remotes[find_link("p")].remote_cert_tls);
+}
+
 static void test_links_wipe(void)
 {
 	start(MIXED);
@@ -1055,5 +1074,6 @@ int main(void)
 	RUN(test_keys_valid);
 	RUN(test_links_wipe);
 	RUN(test_keep_config);
+	RUN(test_pull_remote_cert_tls_link);
 	return unit_done();
 }

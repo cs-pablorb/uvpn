@@ -413,6 +413,22 @@ static void test_old_mesh_config_hint(void)
 	CHECK(!unit_log_has("declare mesh peers"));
 }
 
+static void test_pull_remote_cert_tls(void)
+{
+	CHECK(parse(TC X509_ID "ca c\n<pull>\nremote h\n"
+			       "remote-cert-tls server\n</pull>\n"
+			       "<pull>\nremote h2\n</pull>\n") == 0);
+	CHECK(A.pulls[0].remote_cert_tls && !A.pulls[1].remote_cert_tls);
+	CHECK(!A.remote_cert_tls_server);
+	REJECT(TC X509_ID "ca c\n<pull>\nremote h\nremote-cert-tls client\n"
+			  "</pull>\n",
+	       "<pull>: remote-cert-tls client: only 'server' is supported");
+	/* a mesh peer has no such thing */
+	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\nremote-cert-tls server\n"
+			 "</peer>\n",
+	       "<peer>: unknown directive 'remote-cert-tls'");
+}
+
 static void test_ifconfig_addresses(void)
 {
 	/* a stock /bits suffix goes: each peer is routed */
@@ -658,6 +674,7 @@ int main(void)
 	RUN(test_connection_no_credentials);
 	RUN(test_refused_block_wiped);
 	RUN(test_old_mesh_config_hint);
+	RUN(test_pull_remote_cert_tls);
 	RUN(test_ifconfig_addresses);
 	RUN(test_config_release);
 	RUN(test_log_capture);

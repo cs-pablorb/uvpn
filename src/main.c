@@ -595,7 +595,8 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 			       rs->label);
 			return -1;
 		}
-		rs->remote_cert_tls = a->remote_cert_tls_server;
+		rs->remote_cert_tls = cc->remote_cert_tls ||
+				      a->remote_cert_tls_server;
 	} else {
 		/* a mesh peer is verified by its <peer>, never by these */
 		rs->ca_file = rs->ca_inline = NULL;

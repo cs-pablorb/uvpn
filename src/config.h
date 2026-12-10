@@ -80,6 +80,7 @@ struct conn_creds {
 	struct remote_addr remotes[MAX_ALTS];
 	int remote_count;
 	bool remote_random; /* try them in a random order instead */
+	bool remote_cert_tls; /* <pull>: the server must present a server cert */
 	int proto; /* the block's 'proto': default for its remotes */
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;

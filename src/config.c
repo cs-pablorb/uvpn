@@ -91,8 +91,8 @@ void usage(const char *prog)
 		"one server, which uses the global credentials.  Each <pull>\n"
 		"block is one more server: its 'remote' lines, 'remote-random',\n"
 		"an optional 'name' and its own cert/key/ca/peer-fingerprint/\n"
-		"tls-crypt/auth-user-pass; omitted fields inherit the globals\n"
-		"(ca and peer-fingerprint together, as its trust).\n"
+		"tls-crypt/auth-user-pass/remote-cert-tls; omitted fields inherit\n"
+		"the globals (ca and peer-fingerprint together, as its trust).\n"
 		"\n"
 		"Mesh peers: one <peer> block each, holding a 'name', its 'pubkey'\n"
 		"(raw key) or 'peer-fingerprint' (certificate), optional 'remote'\n"
@@ -717,6 +717,13 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				cc->name = val;
 			} else if (is_pull && !strcmp(l, "remote-random")) {
 				cc->remote_random = true;
+			} else if (is_pull && !strcmp(l, "remote-cert-tls")) {
+				if (strcmp(val, "server")) {
+					logmsg("config: <pull>: remote-cert-tls %s: only 'server' is supported\n",
+					       val);
+					return -1;
+				}
+				cc->remote_cert_tls = true;
 			} else if (!strcmp(l, "proto")) {
 				if (parse_proto(val, &cc->proto) < 0) {
 					logmsg("config: <%s>: unknown proto '%s'\n",
