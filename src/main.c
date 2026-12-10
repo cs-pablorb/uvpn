@@ -227,13 +227,15 @@ static int configure_local_tun(const struct args *a)
 struct remote_slot {
 	bool used; /* slot occupied (runtime add/remove reuses free slots) */
 	bool owned; /* creds were heap-allocated by a runtime add (free them) */
+	bool server; /* a server we pull from, else a mesh peer */
 	/* failover alternatives (port and proto resolved), tried in order:
 	 * a failed or lost session moves on to the next one
 	 */
 	struct remote_addr alts[MAX_ALTS];
 	int alt_count;
 	int cur; /* the alternative in use */
-	char label[80]; /* stable name, for logs: the first alternative */
+	char label[80]; /* stable name, for logs: <pull> name, else the first
+			 * alternative */
 	char addr[80]; /* the alternative in use, "host:port" */
 	int slot; /* index into slots[], -1 when down */
 	int backoff; /* current reconnect backoff, seconds */
@@ -248,8 +250,9 @@ struct remote_slot {
 	ldco_socket_t *udp_sock; /* NULL when not in pull mode */
 
 	/* Credentials this remote's sessions present, resolved once at
-	 * startup: a <connection> block's own field where set, otherwise the
-	 * global default.  Bare remotes resolve entirely to the globals.
+	 * startup: a <connection> or <pull> block's own field where set,
+	 * otherwise the global default.  Bare remotes resolve entirely to the
+	 * globals.
 	 */
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
@@ -257,8 +260,8 @@ struct remote_slot {
 	const uint8_t (*fps)[32];
 	int fp_count;
 	struct tls_wrap_key initiator_key, responder_key;
-	/* auth-user-pass sent to this (pulled) server: its <connection>'s own
-	 * or the global one; empty = none.  Wiped by remote_free_creds.
+	/* auth-user-pass sent to this (pulled) server: its block's own or
+	 * the global one; empty = none.  Wiped by remote_free_creds.
 	 */
 	char auth_user[AUTH_USER_MAX];
 	char auth_pass[AUTH_PASS_MAX];
@@ -405,24 +408,27 @@ static void remote_select(struct remote_slot *rs, int i)
 }
 
 /*
- * Fill @rs from a <connection> descriptor @cc: each cert/key/ca field is
- * inline > file > global default (ctx->args), the tls-crypt key is the
- * connection's own (file or base64) or the global one, and the result is
- * validated.  A bare `remote` is just a @cc with only its address set, so
- * this one helper serves bare remotes, <connection> blocks, and runtime adds
- * alike.  Returns 0, or -1 on a missing/incomplete credential set (logged).
+ * Fill @rs from a <connection> or <pull> descriptor @cc (a server we pull
+ * from when @server): each cert/key/ca field is inline > file > global
+ * default (ctx->args), the tls-crypt key is the block's own (file or base64)
+ * or the global one, and the result is validated.  A bare `remote` is just a
+ * @cc with only its address set, so this one helper serves bare remotes,
+ * blocks, and runtime adds alike.  Returns 0, or -1 on a missing/incomplete
+ * credential set (logged).
  */
 static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
-			const struct conn_creds *cc)
+			const struct conn_creds *cc, bool server)
 {
 	const struct args *a = ctx->args;
 	bool have_global_tc = a->tls_crypt_file || a->tls_crypt_inline;
 
+	rs->server = server;
 	rs->alt_count = cc->remote_count;
 	for (int i = 0; i < cc->remote_count; i++)
 		resolve_alt(&rs->alts[i], &cc->remotes[i], cc->proto, a);
 	remote_select(rs, 0);
-	snprintf(rs->label, sizeof(rs->label), "%s", rs->addr);
+	snprintf(rs->label, sizeof(rs->label), "%s",
+		 cc->name ? cc->name : rs->addr);
 	rs->slot = -1;
 	rs->backoff = BACKOFF_INITIAL;
 	rs->udp_sock = NULL;
@@ -473,8 +479,11 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 		return -1;
 	}
 
-	/* auth-user-pass: the connection's own, else the global default */
-	if (cc->auth_user_pass_inline || cc->auth_user_pass_file) {
+	/* auth-user-pass, for a server only: the block's own, else the
+	 * global default */
+	if (!server) {
+		/* a mesh peer never receives credentials */
+	} else if (cc->auth_user_pass_inline || cc->auth_user_pass_file) {
 		if (auth_creds_load(cc->auth_user_pass_file,
 				    cc->auth_user_pass_inline, rs->auth_user,
 				    rs->auth_pass) < 0) {
@@ -601,7 +610,8 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 	 */
 	const struct remote_slot *cr = remote >= 0 ? &ctx->remotes[remote] : NULL;
 	const struct remote_slot *rs =
-		(remote >= 0 && ctx->args->pull) ? &ctx->remotes[remote] : NULL;
+		(remote >= 0 && ctx->remotes[remote].server) ?
+			&ctx->remotes[remote] : NULL;
 
 	struct session_cfg cfg = {
 		.is_initiator = is_initiator,
@@ -758,7 +768,7 @@ static int remote_connect(struct app_ctx *ctx, int r)
 		return -1;
 
 	/* a pulled server's own UDP socket (see struct remote_slot) */
-	if (!tcp && ctx->args->pull && !rs->udp_sock) {
+	if (!tcp && rs->server && !rs->udp_sock) {
 		int fam;
 
 		rs->udp_sock = create_udp_socket(ctx->dco, 0, &fam);
@@ -791,12 +801,13 @@ static int remote_connect(struct app_ctx *ctx, int r)
 	return 0;
 }
 
-/* Does remote @rs dial exactly the alternatives of @cc, in order?  The key by
- * which a reload matches a desired remote against a running one. */
+/* Is remote @rs the same kind, name and alternatives (in order) as @cc?  The
+ * key by which a reload matches a desired remote against a running one. */
 static bool remote_matches(const struct remote_slot *rs,
-			   const struct conn_creds *cc, const struct args *a)
+			   const struct conn_creds *cc, bool server,
+			   const struct args *a)
 {
-	if (rs->alt_count != cc->remote_count)
+	if (rs->server != server || rs->alt_count != cc->remote_count)
 		return false;
 	for (int i = 0; i < cc->remote_count; i++) {
 		struct remote_addr ra;
@@ -807,14 +818,22 @@ static bool remote_matches(const struct remote_slot *rs,
 		    ra.proto != rs->alts[i].proto)
 			return false;
 	}
-	return true;
+
+	char label[80];
+
+	if (cc->name)
+		snprintf(label, sizeof(label), "%s", cc->name);
+	else
+		remote_label(label, sizeof(label), rs->alts[0].host,
+			     rs->alts[0].port);
+	return !strcmp(label, rs->label);
 }
 
 /* Add one initiated remote described by @cc at runtime: take a free slot,
  * resolve its (owned) credentials and connect.  No effect on existing
  * links. */
 static void reload_add_remote(struct app_ctx *ctx, const struct conn_creds *cc,
-			      bool *keep)
+			      bool server, bool *keep)
 {
 	int idx = find_free_remote(ctx);
 
@@ -827,7 +846,7 @@ static void reload_add_remote(struct app_ctx *ctx, const struct conn_creds *cc,
 	struct remote_slot *rs = &ctx->remotes[idx];
 
 	memset(rs, 0, sizeof(*rs));
-	if (setup_remote(ctx, rs, cc) < 0) {
+	if (setup_remote(ctx, rs, cc, server) < 0) {
 		memset(rs, 0, sizeof(*rs));
 		return;
 	}
@@ -932,15 +951,20 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 	struct args na;
 
 	if (parse_args(argc, argv, &na) < 0) {
+		config_wipe_inline_creds(&na);
 		logmsg("uvpn: reload: config parse failed, keeping current topology\n");
 		return;
 	}
 	logmsg("uvpn: reload: reconciling topology\n");
 
 	bool keep[MAX_REMOTES] = { false };
-	int ndesired = na.remote_count + na.connection_count;
-	struct conn_creds desired[2 * MAX_REMOTES];
-	bool add[2 * MAX_REMOTES] = { false };
+	/* bare remotes, then <connection> blocks, then <pull> blocks (their
+	 * total is capped at MAX_REMOTES by parse_args) */
+	int nplain = na.remote_count + na.connection_count;
+	int ndesired = nplain + na.pull_count;
+	struct conn_creds desired[MAX_REMOTES];
+	bool server[MAX_REMOTES];
+	bool add[MAX_REMOTES] = { false };
 
 	for (int d = 0; d < ndesired; d++) {
 		if (d < na.remote_count)
@@ -948,14 +972,17 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 				.remotes = { na.remotes[d] },
 				.remote_count = 1,
 			};
-		else
+		else if (d < nplain)
 			desired[d] = na.connections[d - na.remote_count];
+		else
+			desired[d] = na.pulls[d - nplain];
+		server[d] = d >= nplain || na.pull;
 
 		add[d] = true;
 		for (int i = 0; i < MAX_REMOTES; i++)
 			if (ctx->remotes[i].used && !keep[i] &&
 			    remote_matches(&ctx->remotes[i], &desired[d],
-					   ctx->args)) {
+					   server[d], ctx->args)) {
 				keep[i] = true; /* unchanged: leave it alone */
 				add[d] = false;
 				break;
@@ -982,7 +1009,7 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 
 	for (int d = 0; d < ndesired; d++)
 		if (add[d])
-			reload_add_remote(ctx, &desired[d], keep);
+			reload_add_remote(ctx, &desired[d], server[d], keep);
 
 	/* Reconcile the inbound mesh trust set (add/revoke peers). */
 	reload_trust(ctx, &na);
@@ -1091,7 +1118,7 @@ static void report_peer_status(struct app_ctx *ctx, time_t now)
 			.proto = rs->alts[rs->cur].proto == UVPN_PROTO_TCP ?
 					 "tcp" : "udp",
 			.state = PLATFORM_PEER_DOWN,
-			.server = ctx->args->pull,
+			.server = rs->server,
 		};
 		if (rs->slot >= 0)
 			peer_from_session(p, ctx->slots[rs->slot], now);
@@ -1713,14 +1740,12 @@ static int uvpn_run(int argc, char **argv)
 	}
 
 	/* Build the initiated-remote table.  Bare `remote`s use the global
-	 * credentials and tls-crypt key; <connection> blocks use their own,
-	 * inheriting the globals for any field they omit.  The two forms are
-	 * mutually exclusive (checked in parse_args), so exactly one of these
-	 * loops contributes; the combined count never exceeds MAX_REMOTES.
-	 * Label is "[host]:port" for an IPv6 literal, "host:port" otherwise.
-	 */
-	/* Bare `remote`s and <connection> blocks both resolve through
-	 * setup_remote() (a bare remote is a conn_creds with only host/port).
+	 * credentials and tls-crypt key; <connection> and <pull> blocks use
+	 * their own, inheriting the globals for any field they omit.  Bare
+	 * remotes and <connection> blocks are mutually exclusive, and the
+	 * combined count never exceeds MAX_REMOTES (both checked in
+	 * parse_args).  All resolve through setup_remote() (a bare remote is
+	 * a conn_creds with only its address set).
 	 */
 	ctx.remote_count = 0;
 	for (int i = 0; i < a.remote_count; i++) {
@@ -1730,7 +1755,7 @@ static int uvpn_run(int argc, char **argv)
 		};
 		struct remote_slot *rs = &ctx.remotes[ctx.remote_count];
 
-		if (setup_remote(&ctx, rs, &bare) < 0)
+		if (setup_remote(&ctx, rs, &bare, a.pull) < 0)
 			return 1;
 		rs->used = true;
 		ctx.remote_count++;
@@ -1738,7 +1763,15 @@ static int uvpn_run(int argc, char **argv)
 	for (int j = 0; j < a.connection_count; j++) {
 		struct remote_slot *rs = &ctx.remotes[ctx.remote_count];
 
-		if (setup_remote(&ctx, rs, &a.connections[j]) < 0)
+		if (setup_remote(&ctx, rs, &a.connections[j], a.pull) < 0)
+			return 1;
+		rs->used = true;
+		ctx.remote_count++;
+	}
+	for (int j = 0; j < a.pull_count; j++) {
+		struct remote_slot *rs = &ctx.remotes[ctx.remote_count];
+
+		if (setup_remote(&ctx, rs, &a.pulls[j], true) < 0)
 			return 1;
 		rs->used = true;
 		ctx.remote_count++;

@@ -94,6 +94,9 @@ void usage(const char *prog)
 		"<connection> block holding a 'remote' plus its cert/key/ca (or\n"
 		"peer-fingerprint) and tls-crypt; omitted fields inherit the\n"
 		"globals.  <connection> blocks and bare 'remote' lines do not mix.\n"
+		"A <pull> block is a server to pull from (no 'pull' needed): its\n"
+		"'remote' lines are failover alternatives, an optional 'name'\n"
+		"labels it, and it takes the same credentials as <connection>.\n"
 		"\n"
 		"One-shot:\n"
 		"  --genkey                    print a fresh Ed25519 keypair as\n"
@@ -542,20 +545,25 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			return -1;
 		}
 		a->peer_count++;
-	} else if (!strcmp(tag, "connection")) {
-		/* Per-remote credentials (a uvpn extension): failover
-		 * 'remote's plus the cert/key/ca/peer-fingerprint/tls-crypt
-		 * they should use.  Omitted fields inherit the global defaults.
-		 * An unknown sub-directive or a missing 'remote' is a hard
-		 * error.
+	} else if (!strcmp(tag, "connection") || !strcmp(tag, "pull")) {
+		/* <pull>: a server to pull from, with an optional 'name'.
+		 * <connection>: per-remote credentials (a uvpn extension).
+		 * Both hold failover 'remote's plus the cert/key/ca/
+		 * peer-fingerprint/tls-crypt/auth-user-pass to use; omitted
+		 * fields inherit the global defaults.  An unknown sub-directive
+		 * or a missing 'remote' is a hard error.
 		 */
-		if (a->connection_count >= MAX_REMOTES) {
-			logmsg("config: too many <connection> blocks (max %d)\n",
+		bool is_pull = !strcmp(tag, "pull");
+		int *count = is_pull ? &a->pull_count : &a->connection_count;
+
+		if (*count >= MAX_REMOTES) {
+			logmsg("config: too many <%s> blocks (max %d)\n", tag,
 			       MAX_REMOTES);
 			return -1;
 		}
 
-		struct conn_creds *cc = &a->connections[a->connection_count];
+		struct conn_creds *cc =
+			is_pull ? &a->pulls[*count] : &a->connections[*count];
 		char *p = content;
 
 		/* Walk the body line by line (not strtok, because nested inline
@@ -657,6 +665,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 					    tag) < 0)
 					return -1;
 				cc->remote_count++;
+			} else if (is_pull && !strcmp(l, "name")) {
+				cc->name = val;
 			} else if (!strcmp(l, "proto")) {
 				if (parse_proto(val, &cc->proto) < 0) {
 					logmsg("config: <%s>: unknown proto '%s'\n",
@@ -699,7 +709,7 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			logmsg("config: <%s> requires a 'remote'\n", tag);
 			return -1;
 		}
-		a->connection_count++;
+		(*count)++;
 	} else {
 		return OPT_UNKNOWN;
 	}
@@ -891,6 +901,8 @@ void config_wipe_inline_creds(struct args *a)
 	wipe_str(&a->auth_user_pass_inline);
 	for (int i = 0; i < a->connection_count; i++)
 		wipe_str(&a->connections[i].auth_user_pass_inline);
+	for (int i = 0; i < a->pull_count; i++)
+		wipe_str(&a->pulls[i].auth_user_pass_inline);
 }
 
 int parse_args(int argc, char **argv, struct args *a)
@@ -936,20 +948,45 @@ int parse_args(int argc, char **argv, struct args *a)
 		logmsg("uvpn: bare 'remote' and <connection> blocks cannot be combined\n");
 		return -1;
 	}
+	if (a->remote_count + a->connection_count + a->pull_count >
+	    MAX_REMOTES) {
+		logmsg("uvpn: too many remotes and <pull> blocks (max %d)\n",
+		       MAX_REMOTES);
+		return -1;
+	}
+	/* a <pull> name labels the server in logs and in the embedder's
+	 * whitespace-separated status lines */
+	for (int i = 0; i < a->pull_count; i++) {
+		const char *n = a->pulls[i].name;
+
+		if (!n)
+			continue;
+		if (!*n || strlen(n) >= 64 || strpbrk(n, " \t")) {
+			logmsg("uvpn: <pull> name '%s': must be 1-63 characters without spaces\n",
+			       n);
+			return -1;
+		}
+		for (int j = 0; j < i; j++)
+			if (a->pulls[j].name && !strcmp(a->pulls[j].name, n)) {
+				logmsg("uvpn: duplicate <pull> name '%s'\n", n);
+				return -1;
+			}
+	}
 
 	/* Credential validation.  dev is optional (a free uvpnX name is
-	 * auto-assigned when omitted).  When <connection> blocks are used,
-	 * each remote's full credential set (its own fields merged over the
-	 * global defaults) is validated per-remote at startup (main.c), so
-	 * the global cert/key/ca/tls-crypt may be partial or absent here.
+	 * auto-assigned when omitted).  The remotes of <connection> and <pull>
+	 * blocks have their full credential set (their own fields merged over
+	 * the global defaults) validated per-remote at startup (main.c), so
+	 * with no bare remote the global cert/key/ca/tls-crypt may be partial
+	 * or absent here.
 	 */
 	if (a->privkey_b64) {
 		/* Raw-key (WireGuard-style) mesh mode: mutually exclusive with
-		 * the X.509 credentials and with per-remote <connection> blocks;
+		 * the X.509 credentials and with <connection>/<pull> blocks;
 		 * needs our pubkey plus at least one trusted <peer>.
 		 */
-		if (a->connection_count) {
-			logmsg("uvpn: <connection> blocks cannot be combined with raw-key mode\n");
+		if (a->connection_count || a->pull_count) {
+			logmsg("uvpn: <connection> and <pull> blocks cannot be combined with raw-key mode\n");
 			return -1;
 		}
 		if (a->cert_file || a->cert_inline || a->key_file ||
@@ -970,9 +1007,10 @@ int parse_args(int argc, char **argv, struct args *a)
 			logmsg("uvpn: tls-crypt is required\n");
 			return -1;
 		}
-	} else if (a->connection_count == 0) {
-		/* X.509 mode without <connection> blocks: the single global
-		 * credential set must be complete.
+	} else if (a->remote_count ||
+		   (a->connection_count == 0 && a->pull_count == 0)) {
+		/* X.509 mode with bare remotes, or only listening: the single
+		 * global credential set must be complete.
 		 */
 		if (!a->tls_crypt_file && !a->tls_crypt_inline) {
 			logmsg("uvpn: tls-crypt is required\n");
@@ -993,28 +1031,30 @@ int parse_args(int argc, char **argv, struct args *a)
 	 * is fatal; in a (possibly third-party) config file it is ignored.
 	 */
 	bool any_conn_auth = false;
+	bool servers = a->pull || a->pull_count;
 
 	for (int i = 0; i < a->connection_count; i++)
 		if (a->connections[i].auth_user_pass_file ||
 		    a->connections[i].auth_user_pass_inline)
 			any_conn_auth = true;
-	if (!a->pull && (a->auth_user_pass_cli || a->auth_user_pass_file ||
+	if (!servers && (a->auth_user_pass_cli || a->auth_user_pass_file ||
 			 a->auth_user_pass_inline || any_conn_auth)) {
 		if (a->auth_user_pass_cli) {
-			logmsg("uvpn: --auth-user-pass requires --pull\n");
+			logmsg("uvpn: --auth-user-pass requires a server (--pull or a <pull> block)\n");
 			return -1;
 		}
-		logmsg("uvpn: warning: auth-user-pass without pull ignored (credentials are only sent to a server we pull from)\n");
+		logmsg("uvpn: warning: auth-user-pass without a server ignored (credentials are only sent to a server we pull from)\n");
 		config_wipe_inline_creds(a);
 		a->auth_user_pass_file = NULL;
 		for (int i = 0; i < a->connection_count; i++)
 			a->connections[i].auth_user_pass_file = NULL;
 	}
 
-	if (a->remote_cert_tls_server && !a->pull)
+	if (a->remote_cert_tls_server && !servers)
 		logmsg("uvpn: warning: remote-cert-tls server only applies to servers we pull from; ignored for mesh peers\n");
 
-	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull)
+	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull &&
+	    (a->remote_count || a->connection_count || !a->pull_count))
 		logmsg(
 			"uvpn: warning: no ifconfig — peers will have no route to this node\n");
 	return 0;

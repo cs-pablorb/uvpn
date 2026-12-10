@@ -55,15 +55,17 @@ struct peer_id {
 };
 
 /*
- * Per-remote credentials, from a <connection> block: a remote plus the
- * client cert/key, CA or peer-fingerprint, and tls-crypt key it should use,
- * letting one uvpn talk to several stock servers each with its own identity.
+ * A server to pull from (<pull> block), or a remote with its own credentials
+ * (<connection> block): failover remotes plus the client cert/key, CA or
+ * peer-fingerprint, and tls-crypt key to use, letting one uvpn talk to
+ * several stock servers each with its own identity.
  * cert/key/ca may be given as a file path or as a nested inline PEM block
  * (<cert>...</cert> etc.; inline wins, as globally); either form overrides the
  * global default, and a field left unset inherits it.  All pointers reference
  * the config-file buffer (process lifetime).
  */
 struct conn_creds {
+	const char *name; /* <pull> 'name': its label in logs; NULL = none */
 	/* failover alternatives, tried in order (at least one) */
 	struct remote_addr remotes[MAX_ALTS];
 	int remote_count;
@@ -101,6 +103,9 @@ struct args {
 	 */
 	struct conn_creds connections[MAX_REMOTES];
 	int connection_count;
+	/* <pull> blocks: each one a server to pull from */
+	struct conn_creds pulls[MAX_REMOTES];
+	int pull_count;
 	int port;
 	int proto; /* enum uvpn_proto; global default, UNSET = UDP */
 	const char *dev;

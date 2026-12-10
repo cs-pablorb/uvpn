@@ -5,14 +5,14 @@
 # Like run-multi-server-test.sh, but each server demands a DIFFERENT client
 # identity, a DIFFERENT tls-crypt key and DIFFERENT auth-user-pass
 # credentials, so a single global credential set cannot satisfy both.  uvpn
-# reaches both via two <connection> blocks, each carrying its own cert/key,
+# reaches both via two <pull> blocks, each carrying its own cert/key,
 # peer-fingerprint, tls-crypt and auth-user-pass:
 #
 #   [uvpn-mc1] openvpn --server 10.95.0.0/24  cert S1, pins CL1, tls-crypt TC1,
 #                                             user1/pass1
 #   [uvpn-mc2] openvpn --server 10.94.0.0/24  cert S2, pins CL2, tls-crypt TC2,
 #                                             user2/pass2
-#   [uvpn-mcc] uvpn --pull, two <connection> blocks:
+#   [uvpn-mcc] uvpn (no global pull), two <pull> blocks:
 #                  remote S1: cert CL1, pin S1, tls-crypt TC1, auth file
 #                  remote S2: cert CL2, pin S2, tls-crypt TC2, inline auth
 #
@@ -23,12 +23,12 @@
 # Checks performed:
 #   1. both tunnels up simultaneously, each on its own identity + tls-crypt
 #   2. bidirectional data plane on both tunnels
-#   3. each server was offered only its own username (per-<connection>
+#   3. each server was offered only its own username (per-<pull>
 #      auth-user-pass: no server sees another server's credentials)
 #   4. negative control: the SAME uvpn run with a SINGLE global credential
 #      set (CL1 + TC1) and two bare remotes reaches only S1 — S2 rejects the
 #      wrong client fingerprint and tls-crypt key.  This proves the
-#      per-<connection> credentials in (1) are what made both tunnels work.
+#      per-<pull> credentials in (1) are what made both tunnels work.
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
 #
@@ -276,10 +276,10 @@ start_servers() {
     echo "[multi-cred] Server PIDs: S1=$S1_PID S2=$S2_PID"
 }
 
-# Build the uvpn config: two <connection> blocks, each with its own identity.
+# Build the uvpn config: two <pull> blocks, each with its own identity.
 write_conn_config() {
     CONF="$CRED_DIR/uvpn-conn.conf"
-    # Two <connection> blocks covering BOTH credential forms: S1 references
+    # Two <pull> blocks covering BOTH credential forms: S1 references
     # its cert/key by file path, S2 carries them as nested inline <cert>/<key>
     # blocks (no files) — the Android/inline case.  Likewise for
     # auth-user-pass: a file for S1, a nested inline block for S2.
@@ -287,20 +287,20 @@ write_conn_config() {
     cat > "$CONF" <<EOF
 dev tun0
 port $VPN_PORT
-pull
 keepalive 2 10
 reneg-sec 0
 
-<connection>
+<pull>
+name s1
 remote $S1_TRANSPORT $VPN_PORT
 cert $CRED_DIR/cl1.crt
 key $CRED_DIR/cl1.key
 peer-fingerprint SHA256:$(fp s1)
 tls-crypt $CRED_DIR/tc1.key
 auth-user-pass $CRED_DIR/auth1.txt
-</connection>
+</pull>
 
-<connection>
+<pull>
 remote $S2_TRANSPORT $VPN_PORT
 peer-fingerprint SHA256:$(fp s2)
 tls-crypt $CRED_DIR/tc2.key
@@ -315,13 +315,13 @@ auth-user-pass
 user2
 pass2
 </auth-user-pass>
-</connection>
+</pull>
 EOF
 }
 
 start_client_conn() {
     write_conn_config
-    echo "[multi-cred] Starting uvpn (--config with two <connection> blocks)..."
+    echo "[multi-cred] Starting uvpn (--config with two <pull> blocks)..."
     ip netns exec "$CLI_NS" "$UVPN" --config "$CONF" >>"$CLI_LOG" 2>&1 &
     CLI_PID=$!
     echo "[multi-cred] uvpn PID: $CLI_PID"
@@ -379,7 +379,7 @@ data_plane_check() {
     echo "[multi-cred] Each server got only its own credentials."
 }
 
-# Negative control: prove the per-<connection> creds are what made both work.
+# Negative control: prove the per-<pull> creds are what made both work.
 # Restart uvpn with a SINGLE global credential set (cl1 + tc1, pinning BOTH
 # servers) and two bare remotes.  S1 accepts cl1/tc1; S2 must reject it (it
 # pins cl2 and uses tc2), so only S1 comes up.
@@ -432,7 +432,7 @@ negative_control() {
 # ------------------------------------------------------------------ #
 
 echo "========================================================"
-echo " uvpn multi-credential test (per-<connection> identity)"
+echo " uvpn multi-credential test (per-<pull> identity)"
 echo "========================================================"
 echo
 
