@@ -40,6 +40,7 @@ TESTS=(
     run-tlscrypt-b64-test
     run-auto-dev-test
     run-pq-test
+    run-many-peers-test
 )
 
 fail=0
