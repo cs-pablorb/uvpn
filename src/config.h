@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #define MAX_REMOTES 16
+#define MAX_ALTS 8 /* failover remotes of one server or peer */
 #define MAX_FPS 16
 #define MAX_PEERS 16
 
@@ -25,6 +26,16 @@ enum uvpn_proto {
 	UVPN_PROTO_UNSET = 0,
 	UVPN_PROTO_UDP,
 	UVPN_PROTO_TCP,
+};
+
+/*
+ * One transport address to dial: "remote HOST [PORT] [PROTO]".  A 0 port
+ * means the global --port; UNSET proto inherits the global --proto.
+ */
+struct remote_addr {
+	const char *host;
+	int port;
+	int proto; /* enum uvpn_proto */
 };
 
 /*
@@ -53,9 +64,10 @@ struct peer_id {
  * the config-file buffer (process lifetime).
  */
 struct conn_creds {
-	const char *host; /* required */
-	int port; /* 0 = use the global --port */
-	int proto; /* enum uvpn_proto; UNSET = inherit the global --proto */
+	/* failover alternatives, tried in order (at least one) */
+	struct remote_addr remotes[MAX_ALTS];
+	int remote_count;
+	int proto; /* the block's 'proto': default for its remotes */
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
 	const char *ca_file, *ca_inline;
@@ -81,9 +93,7 @@ struct args {
 	 * as in OpenVPN's space-separated "remote HOST [PORT]".  A 0 port
 	 * means "use --port" (@port below).
 	 */
-	const char *remotes[MAX_REMOTES];
-	int remote_ports[MAX_REMOTES];
-	int remote_protos[MAX_REMOTES]; /* enum uvpn_proto; UNSET = inherit */
+	struct remote_addr remotes[MAX_REMOTES];
 	int remote_count;
 	/* Per-remote credentials from <connection> blocks (a uvpn extension).
 	 * Each becomes an initiated remote using its own cert/key/CA/tls-crypt,

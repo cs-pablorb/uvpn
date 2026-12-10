@@ -148,10 +148,8 @@ static int add_remote(struct args *a, const char *host, int port, int proto)
 			MAX_REMOTES);
 		return -1;
 	}
-	a->remotes[a->remote_count] = host;
-	a->remote_ports[a->remote_count] = port;
-	a->remote_protos[a->remote_count] = proto;
-	a->remote_count++;
+	a->remotes[a->remote_count++] =
+		(struct remote_addr){ .host = host, .port = port, .proto = proto };
 	return 0;
 }
 
@@ -185,6 +183,46 @@ static bool is_number(const char *s)
 		if (!isdigit((unsigned char)*s))
 			return false;
 	return true;
+}
+
+/*
+ * Parse the value of a 'remote' line inside a block, "HOST [PORT] [PROTO]",
+ * into @ra, splitting the line in place.  @blk names the block for errors.
+ * Returns 0, or -1 (logged).
+ */
+static int parse_block_remote(char *val, struct remote_addr *ra,
+			      const char *blk)
+{
+	char *tok[3] = { NULL, NULL, NULL };
+	int n = 0;
+
+	for (char *t = val; *t && n < 3;) {
+		tok[n++] = t;
+		while (*t && !isspace((unsigned char)*t))
+			t++;
+		if (*t) {
+			*t++ = '\0';
+			while (isspace((unsigned char)*t))
+				t++;
+		}
+	}
+	*ra = (struct remote_addr){ .host = tok[0] };
+	if (!ra->host) {
+		logmsg("config: <%s>: 'remote' needs a host\n", blk);
+		return -1;
+	}
+
+	const char *pr = tok[1];
+
+	if (pr && is_number(pr)) {
+		ra->port = atoi(pr);
+		pr = tok[2];
+	}
+	if (pr && parse_proto(pr, &ra->proto) < 0) {
+		logmsg("config: <%s>: unknown proto '%s'\n", blk, pr);
+		return -1;
+	}
+	return 0;
 }
 
 /* A no-argument flag token of --redirect-gateway (besides "ipv6"/"!ipv4",
@@ -505,14 +543,15 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		}
 		a->peer_count++;
 	} else if (!strcmp(tag, "connection")) {
-		/* Per-remote credentials (a uvpn extension): a 'remote' plus
-		 * the cert/key/ca/peer-fingerprint/tls-crypt it should use.
-		 * Omitted fields inherit the global defaults.  An unknown
-		 * sub-directive or a missing 'remote' is a hard error.
+		/* Per-remote credentials (a uvpn extension): failover
+		 * 'remote's plus the cert/key/ca/peer-fingerprint/tls-crypt
+		 * they should use.  Omitted fields inherit the global defaults.
+		 * An unknown sub-directive or a missing 'remote' is a hard
+		 * error.
 		 */
 		if (a->connection_count >= MAX_REMOTES) {
 			logmsg("config: too many <connection> blocks (max %d)\n",
-				MAX_REMOTES);
+			       MAX_REMOTES);
 			return -1;
 		}
 
@@ -555,13 +594,14 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				char *bend = NULL;
 
 				if (tl >= sizeof(btag)) {
-					logmsg("config: <connection>: bad tag\n");
+					logmsg("config: <%s>: bad tag\n", tag);
 					return -1;
 				}
 				memcpy(btag, l + 1, tl);
 				btag[tl] = '\0';
 
-				snprintf(closing, sizeof(closing), "</%s>", btag);
+				snprintf(closing, sizeof(closing), "</%s>",
+					 btag);
 				for (char *q = bcontent;
 				     (q = strstr(q, closing)) != NULL; q++) {
 					if (q == bcontent || q[-1] == '\n') {
@@ -570,8 +610,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 					}
 				}
 				if (!bend) {
-					logmsg("config: <connection>: unterminated <%s> block\n",
-						btag);
+					logmsg("config: <%s>: unterminated <%s> block\n",
+					       tag, btag);
 					return -1;
 				}
 				*bend = '\0';
@@ -588,8 +628,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				else if (!strcmp(btag, "auth-user-pass"))
 					cc->auth_user_pass_inline = bcontent;
 				else {
-					logmsg("config: <connection>: unsupported inline <%s> block\n",
-						btag);
+					logmsg("config: <%s>: unsupported inline <%s> block\n",
+					       tag, btag);
 					return -1;
 				}
 				continue;
@@ -607,48 +647,20 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			}
 
 			if (!strcmp(l, "remote")) {
-				/* "HOST [PORT] [PROTO]": split off an optional
-				 * numeric port and an optional proto token.
-				 */
-				char *sp = val;
-
-				while (*sp && !isspace((unsigned char)*sp))
-					sp++;
-				if (*sp) {
-					*sp++ = '\0';
-					while (isspace((unsigned char)*sp))
-						sp++;
-					/* sp -> first extra token; split a
-					 * possible second (proto) token off it
-					 */
-					char *tok2 = sp;
-
-					while (*tok2 && !isspace((unsigned char)*tok2))
-						tok2++;
-					if (*tok2) {
-						*tok2++ = '\0';
-						while (isspace((unsigned char)*tok2))
-							tok2++;
-					}
-					if (is_number(sp)) {
-						cc->port = atoi(sp);
-						if (*tok2 &&
-						    parse_proto(tok2, &cc->proto) < 0) {
-							logmsg("config: <connection>: unknown proto '%s'\n",
-								tok2);
-							return -1;
-						}
-					} else if (parse_proto(sp, &cc->proto) < 0) {
-						logmsg("config: <connection>: unknown proto '%s'\n",
-							sp);
-						return -1;
-					}
+				if (cc->remote_count >= MAX_ALTS) {
+					logmsg("config: <%s>: too many remotes (max %d)\n",
+					       tag, MAX_ALTS);
+					return -1;
 				}
-				cc->host = val;
+				if (parse_block_remote(
+					    val, &cc->remotes[cc->remote_count],
+					    tag) < 0)
+					return -1;
+				cc->remote_count++;
 			} else if (!strcmp(l, "proto")) {
 				if (parse_proto(val, &cc->proto) < 0) {
-					logmsg("config: <connection>: unknown proto '%s'\n",
-						val);
+					logmsg("config: <%s>: unknown proto '%s'\n",
+					       tag, val);
 					return -1;
 				}
 			} else if (!strcmp(l, "cert")) {
@@ -666,25 +678,25 @@ static int store_inline(struct args *a, const char *tag, char *content)
 					cc->auth_user_pass_file = val;
 			} else if (!strcmp(l, "peer-fingerprint")) {
 				if (cc->fp_count >= MAX_FPS) {
-					logmsg("config: <connection>: too many peer-fingerprints (max %d)\n",
-						MAX_FPS);
+					logmsg("config: <%s>: too many peer-fingerprints (max %d)\n",
+					       tag, MAX_FPS);
 					return -1;
 				}
-				if (parse_fingerprint(val, cc->fps[cc->fp_count]) <
-				    0) {
-					logmsg("config: <connection>: invalid fingerprint: %s\n",
-						val);
+				if (parse_fingerprint(
+					    val, cc->fps[cc->fp_count]) < 0) {
+					logmsg("config: <%s>: invalid fingerprint: %s\n",
+					       tag, val);
 					return -1;
 				}
 				cc->fp_count++;
 			} else {
-				logmsg("config: <connection>: unknown directive '%s'\n",
-					l);
+				logmsg("config: <%s>: unknown directive '%s'\n",
+				       tag, l);
 				return -1;
 			}
 		}
-		if (!cc->host || !*cc->host) {
-			logmsg("config: <connection> requires a 'remote'\n");
+		if (cc->remote_count == 0) {
+			logmsg("config: <%s> requires a 'remote'\n", tag);
 			return -1;
 		}
 		a->connection_count++;
