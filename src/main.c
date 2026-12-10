@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h> /* OPENSSL_cleanse (OpenSSL and wolfSSL compat) */
 
@@ -2491,6 +2492,119 @@ void uvpn_request_stop(void)
 void uvpn_request_reload(void)
 {
 	g_reload = 1;
+}
+
+enum pem_kind { PEM_CERT, PEM_KEY };
+
+/* never prompt for an encrypted key's passphrase */
+static int no_passphrase(char *buf, int size, int rw, void *u)
+{
+	(void)buf, (void)size, (void)rw, (void)u;
+	return 0;
+}
+
+/* Does @pem, else the file @file, hold a @kind?  Logs if not. */
+static bool pem_ok(const char *label, const char *what, const char *file,
+		   const char *pem, enum pem_kind kind)
+{
+	BIO *b;
+	bool ok = false;
+
+	if (!file && !pem)
+		return true;
+	b = pem ? BIO_new_mem_buf(pem, -1) : BIO_new_file(file, "r");
+	if (b && kind == PEM_KEY) {
+		EVP_PKEY *k = PEM_read_bio_PrivateKey(b, NULL, no_passphrase,
+						      NULL);
+
+		ok = k != NULL;
+		EVP_PKEY_free(k);
+	} else if (b) {
+		X509 *x = PEM_read_bio_X509(b, NULL, NULL, NULL);
+
+		ok = x != NULL;
+		X509_free(x);
+	}
+	BIO_free(b);
+	ERR_clear_error();
+	if (!ok)
+		logmsg("uvpn: %s: unreadable %s%s%s\n", label, what,
+		       pem ? "" : " ", pem ? "" : file);
+	return ok;
+}
+
+/*
+ * Can every link of @p, and the inbound side of @a, load the PEM files it
+ * would?  Fingerprints replace a link's ca; a raw key, the inbound cert.
+ */
+static bool pems_ok(const struct args *a, const struct reload_plan *p)
+{
+	bool ok = true;
+
+	if (a->peer_count && !a->privkey_b64)
+		ok = pem_ok("inbound", "cert", a->cert_file, a->cert_inline,
+			    PEM_CERT) &&
+		     pem_ok("inbound", "key", a->key_file, a->key_inline,
+			    PEM_KEY);
+	for (int i = 0; ok && i < p->n; i++) {
+		const struct remote_slot *rs = &p->link[i];
+
+		ok = pem_ok(rs->label, "cert", rs->cert_file, rs->cert_inline,
+			    PEM_CERT) &&
+		     pem_ok(rs->label, "key", rs->key_file, rs->key_inline,
+			    PEM_KEY) &&
+		     (rs->fp_count ||
+		      pem_ok(rs->label, "ca", rs->ca_file, rs->ca_inline,
+			     PEM_CERT));
+	}
+	return ok;
+}
+
+/*
+ * Embedding API: check the config file @path as a start would, without
+ * starting anything: parse it, validate its raw keys, load its tls-crypt
+ * keys and auth-user-pass, set up every link and read every cert, key and
+ * ca it would present or verify with.  The messages the check logs (errors
+ * and warnings, one per line, no timestamps) go to @out (@outlen bytes,
+ * NUL-terminated, truncated when full), never to the log.  Nothing of the
+ * config is kept.  Callable from any thread, also while uvpn runs.  Returns
+ * 0 if the config is valid, else -1.
+ */
+int uvpn_check_config(const char *path, char *out, size_t outlen)
+{
+	char *argv[] = { "uvpn", "--config", (char *)path, NULL };
+	struct args *a = calloc(1, sizeof(*a));
+	struct link_globals *g = calloc(1, sizeof(*g));
+	struct reload_plan *p = calloc(1, sizeof(*p));
+	char discard[256];
+	int ret = -1;
+
+	if (out && outlen)
+		log_capture(out, outlen);
+	else
+		log_capture(discard, sizeof(discard));
+	if (!path)
+		logmsg("uvpn: no config file\n");
+	else if (!a || !g || !p)
+		logmsg("uvpn: out of memory\n");
+	else if (parse_args(3, argv, a) == 0 && keys_valid(a) &&
+		 link_globals_load(g, a) == 0 && plan_links(g, p) == 0 &&
+		 pems_ok(a, p))
+		ret = 0;
+	log_capture(NULL, 0);
+	if (p) {
+		plan_wipe(p);
+		free(p);
+	}
+	if (g) {
+		OPENSSL_cleanse(g, sizeof(*g));
+		free(g);
+	}
+	if (a) {
+		config_release(a);
+		free(a);
+	}
+	return ret;
 }
 
 /* Embedding API (JNI bridge): hand a crtext challenge response (the plaintext

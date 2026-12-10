@@ -1044,6 +1044,149 @@ static void test_pull_remote_cert_tls_link(void)
 	CHECK(C.remotes[find_link("p")].remote_cert_tls);
 }
 
+/* A tls-crypt key in the stock static-key text format */
+static const char *tc_key_text(void)
+{
+	static char key[1024];
+	size_t n = 0;
+
+	n += snprintf(key + n, sizeof(key) - n,
+		      "-----BEGIN OpenVPN Static key V1-----\n");
+	for (int l = 0; l < 16; l++) {
+		for (int i = 0; i < 16; i++)
+			n += snprintf(key + n, sizeof(key) - n, "%02x",
+				      (l * 16 + i) & 0xff);
+		n += snprintf(key + n, sizeof(key) - n, "\n");
+	}
+	snprintf(key + n, sizeof(key) - n,
+		 "-----END OpenVPN Static key V1-----\n");
+	return key;
+}
+
+/* A fresh self-signed P-256 cert and its key, as PEM files */
+static void pem_pair(char *crt, size_t crtlen, char *key, size_t keylen)
+{
+	EVP_PKEY *k = EVP_EC_gen("P-256");
+	X509 *x = X509_new();
+	BIO *b = BIO_new(BIO_s_mem());
+	char *p, *s;
+	long n;
+
+	X509_set_version(x, 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(x), 1);
+	X509_gmtime_adj(X509_getm_notBefore(x), 0);
+	X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+	X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC,
+				   (const unsigned char *)"unit", -1, -1, 0);
+	X509_set_issuer_name(x, X509_get_subject_name(x));
+	X509_set_pubkey(x, k);
+	X509_sign(x, k, EVP_sha256());
+
+	PEM_write_bio_X509(b, x);
+	n = BIO_get_mem_data(b, &p);
+	s = strndup(p, (size_t)n);
+	snprintf(crt, crtlen, "%s", unit_write_file(s));
+	free(s);
+	BIO_reset(b);
+	PEM_write_bio_PrivateKey(b, k, NULL, NULL, 0, NULL, NULL);
+	n = BIO_get_mem_data(b, &p);
+	s = strndup(p, (size_t)n);
+	snprintf(key, keylen, "%s", unit_write_file(s));
+	free(s);
+	BIO_free(b);
+	X509_free(x);
+	EVP_PKEY_free(k);
+}
+
+static void test_check_config(void)
+{
+	char conf[2048], tc[96], out[512], crt[96], key[96];
+
+	snprintf(tc, sizeof(tc), "%s", unit_write_file(tc_key_text()));
+	pem_pair(crt, sizeof(crt), key, sizeof(key));
+
+	/* valid: 0, its warnings captured, nothing logged */
+	snprintf(conf, sizeof(conf),
+		 "client\ntls-crypt %s\ncert %s\nkey %s\nca %s\nremote h\n",
+		 tc, crt, key, crt);
+	unit_log_reset();
+	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) == 0);
+	CHECK(strstr(out, "ignoring unsupported option 'client'"));
+	CHECK(!unit_log[0]);
+	/* no buffer: the messages are dropped, not logged */
+	CHECK(uvpn_check_config(unit_write_file(conf), NULL, 0) == 0);
+	CHECK(!unit_log[0]);
+
+	/* each PEM file is read: the global ones, and a <pull>'s */
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\ncert %s\nkey %s\nca %s\nremote h\n",
+		 tc, crt, crt, crt);
+	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) < 0);
+	CHECK(strstr(out, "unreadable key"));
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\ncert %s\nkey %s\nca %s\nremote h\n",
+		 tc, key, key, crt);
+	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) < 0);
+	CHECK(strstr(out, "unreadable cert"));
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\ncert %s\nkey %s\nca %s\nremote h\n"
+		 "<pull>\nname p\nremote h2\nca /nonexistent.crt\n</pull>\n",
+		 tc, crt, key, crt);
+	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) < 0);
+	CHECK(strstr(out, "p: unreadable ca /nonexistent.crt"));
+	/* fingerprints replace the ca, which is then never read */
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\ncert %s\nkey %s\nca /nonexistent.crt\n"
+		 "peer-fingerprint " FP_A "\nremote h\n", tc, crt, key);
+	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) == 0);
+	/* an unused global identity is not read; the inbound one is */
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\ncert /nonexistent.crt\nkey %s\nca %s\n"
+		 "<pull>\nremote h\ncert %s\nkey %s\n</pull>\n",
+		 tc, key, crt, crt, key);
+	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) == 0);
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\ncert /nonexistent.crt\nkey %s\n"
+		 "ifconfig 10.0.0.1\n<peer>\nname n\n"
+		 "peer-fingerprint " FP_A "\n</peer>\n", tc, key);
+	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) < 0);
+	CHECK(strstr(out, "inbound: unreadable cert /nonexistent.crt"));
+	CHECK(uvpn_check_config(NULL, out, sizeof(out)) < 0);
+	CHECK(strstr(out, "no config file"));
+	CHECK(!unit_log[0]);
+
+	/* a link that cannot be set up */
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\n" X509_ID "ca c\nremote h\n"
+		 "<pull>\nremote h2\ntls-crypt /nonexistent.key\n</pull>\n",
+		 tc);
+	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) < 0);
+	CHECK(strstr(out, "failed to load tls-crypt key"));
+
+	/* the global tls-crypt key, a raw key, the parser */
+	CHECK(uvpn_check_config(unit_write_file(TC X509_ID "ca c\nremote h\n"),
+				out, sizeof(out)) < 0);
+	CHECK(strstr(out, "failed to load tls-crypt key"));
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\n" RAWKEY "ifconfig 10.0.0.1\n"
+		 "<peer>\nname n\npubkey P\n</peer>\n", tc);
+	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) < 0);
+	CHECK(strstr(out, "privkey is not a valid base64 key"));
+	CHECK(uvpn_check_config(unit_write_file("bogus-line\n<pull>\n"), out,
+				sizeof(out)) < 0);
+	CHECK(strstr(out, "unterminated <pull> block"));
+	CHECK(uvpn_check_config("/nonexistent.conf", out, sizeof(out)) < 0);
+	CHECK(out[0]);
+	CHECK(!unit_log[0]);
+	/* the capture ends with the check */
+	logmsg("after the check\n");
+	CHECK_LOG("after the check");
+	CHECK(!strstr(out, "after the check"));
+	unlink(tc);
+	unlink(crt);
+	unlink(key);
+}
+
 static void test_links_wipe(void)
 {
 	start(MIXED);
@@ -1094,5 +1237,6 @@ int main(void)
 	RUN(test_tun_addrs);
 	RUN(test_keep_config);
 	RUN(test_pull_remote_cert_tls_link);
+	RUN(test_check_config);
 	return unit_done();
 }

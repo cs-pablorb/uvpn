@@ -601,6 +601,13 @@ counters across active peers (`dco_get_peer_stats`) and reports them through
 `stats`. The standalone daemon ignores both; the Android JNI bridge forwards
 stats to the app UI.
 
+Besides `uvpn_main` and the stop, reload and challenge-response calls, an
+embedder can validate a config without running it: `uvpn_check_config` parses
+the file, validates its raw keys, loads its tls-crypt keys and credential
+files, sets up every link and reads every cert, key and ca, returning the
+messages it logged (captured per thread, so it is safe while uvpn runs) and
+keeping nothing of the config. It does not check that a key matches its cert.
+
 ## Wire compatibility and interop
 
 The control channel is byte-compatible with the stock OpenVPN-compatible
