@@ -1,12 +1,12 @@
 # uvpn architecture
 
-uvpn is a minimal, mesh-capable OpenVPN daemon (MPL-2.0) and the
-primary consumer of **libdco**. It implements only the OpenVPN **control
-channel** in userspace; the data channel runs behind libdco's API. This
+uvpn is a minimal, mesh-capable OpenVPN-compatible daemon (MPL-2.0) and the
+primary consumer of **libdco**. It implements only the OpenVPN-compatible
+**control channel** in userspace; the data channel runs behind libdco's API. This
 document describes how the pieces fit together, with particular attention to
 the two deployment shapes that drive most of the design: **mesh mode** (peers
 connecting to each other) and **multi-server mode** (one instance pulling from
-several `--server` instances at once).
+several `--server` instances at once). One instance can be both at once.
 
 Source lives in `src/`. Symbols below are cited as `file` (`function`/`struct`)
 rather than line numbers, which drift.
@@ -30,14 +30,14 @@ rather than line numbers, which drift.
 
 ## Design in one paragraph
 
-uvpn speaks the OpenVPN control channel (TLS over an authenticated datagram
+uvpn speaks the OpenVPN-compatible control channel (TLS over an authenticated datagram
 framing) and, once a session's data-channel keys are derived, installs them
 into libdco and steps out of the data path. With the kernel DCO backend, data
 packets never touch this process at all; with libdco's userspace backend
 ("udco", `LIBDCO_BACKEND=userspace`, e.g. Android), they surface on the UDP
 socket and uvpn hands them straight to `dco_rx()`. Everything uvpn does is
 control plane: bind a port, accept inbound sessions and initiate one per
-`--remote`, run TLS + key_method_2 per peer, register the peer and its keys
+link (a server, or a `<peer>` it has an address for), run TLS + key_method_2 per peer, register the peer and its keys
 with libdco, and keep the session alive (rekey, keepalive-driven reconnect,
 exit notify). libdco always runs in `DCO_MODE_MP` (multi-peer), so a single
 device carries every session, mesh peer and pulled server alike.
@@ -63,7 +63,7 @@ device carries every session, mesh peer and pulled server alike.
 | --- | --- |
 | `src/main.c` | UDP sockets, crypto-free demux, the session table, reconnect/backoff, the poll loop, libdco callbacks, stats |
 | `src/session.c/.h` | per-peer state machine, TLS over memory BIOs, km2 build/parse, peer + key install, host routes, teardown, rekey, pull mode, simultaneous open |
-| `src/config.c/.h` | option parsing (CLI + OpenVPN-style config file with inline blocks); owns `struct args` |
+| `src/config.c/.h` | option parsing (CLI + OpenVPN-compatible config file with inline blocks); owns `struct args` |
 | `src/reliable.c/.h` | ARQ windows + exponential retransmission for control packets; piggybacked ACKs |
 | `src/tls_wrap.c/.h` | tls-crypt (AES-256-CTR + HMAC-SHA256 SIV) wrapping of every control packet; directional keys |
 | `src/crypto.c/.h` | data-key split of the exported key material (AES-256-GCM keys + nonce tails) |
@@ -75,14 +75,14 @@ device carries every session, mesh peer and pulled server alike.
 ## Roles, not client/server
 
 uvpn has no client/server split. `session_cfg.is_initiator` (`session.h`) is
-the single bit that decides everything: the **HARD_RESET sender** is OpenVPN's
-"client" for every protocol and crypto purpose. That means the initiator sends
+the single bit that decides everything: the **HARD_RESET sender** is the
+protocol's "client" for every protocol and crypto purpose. That means the initiator sends
 the `pre_master` wire field, takes the client side of `key_material_split`,
 uses the client-direction tls-crypt key, and drives TLS in connect state. The
 responder is the mirror.
 
-One process runs both roles at once: it is initiator toward each `--remote` and
-responder toward anyone who connects in. So the SSL context is built with the
+One process runs both roles at once: it is initiator toward each link it dials
+and responder toward any `<peer>` that connects in. So the SSL context is built with the
 role-agnostic `TLS_method()` (`session.c`, `session_ssl_new`), with
 `SSL_set_connect_state`/`SSL_set_accept_state` chosen per session. This matters
 because a session's role can **flip** mid-handshake (see
@@ -159,8 +159,8 @@ handshake runs a full key exchange, and the negotiated group is checked again
 once the handshake completes. Each handshake logs its TLS version and group.
 
 **key_method_2** (`session.c`, `km2_write`/`km2_read`; `crypto.c`) is the stock
-OpenVPN framing: `[u32 0][u8 2]`, then `pre_master` (initiator only), two random
-blocks, and length-prefixed options / username / password / peer-info strings.
+OpenVPN-compatible framing: `[u32 0][u8 2]`, then `pre_master` (initiator only), two
+random blocks, and length-prefixed options / username / password / peer-info strings.
 Data keys always come from the TLS keying-material exporter (EKM, label
 `EXPORTER-OpenVPN-datakeys`); the `pre_master` and random blocks are sent only
 because the framing requires them. EKM is mandatory: a p2p peer must set
@@ -188,7 +188,7 @@ callback). It polls them through `ldco_get_fd()`, drains them in
 decrypts them; the kernel backend never lets them surface) and hands only
 control packets back, through the `control_rx` callback (`on_control_rx` in
 `main.c`). uvpn sends its control packets with `ldco_socket_send()`. Over TCP
-libdco adds and removes OpenVPN's 2-byte length prefix and keeps one ordered
+libdco adds and removes the protocol's 2-byte length prefix and keeps one ordered
 send queue per connection, shared by control and data packets; a connection
 that fails is reported through `socket_closed`, and uvpn tears its session
 down after the event pass. Keeping the transport behind libdco's API is what
@@ -291,9 +291,12 @@ on.
 
 ## Mesh mode
 
-In a mesh, every instance both listens on `--port` and initiates one session
-per `--remote`. A peer pair may be configured in one direction (the usual case)
-or in **both** directions, which triggers the simultaneous-open dance below.
+In a mesh, every instance listens on `--port` for its `<peer>`s and initiates
+one session per `<peer>` that has `remote` lines (its failover addresses). Only
+a `<peer>` may connect in, and a mesh session trusts the `<peer>`s only: the
+global `ca` and `peer-fingerprint` verify servers. A peer pair may be dialed in
+one direction (the usual case) or in **both** directions, which triggers the
+simultaneous-open dance below.
 Reachability is negotiated entirely **in band**, so nodes need no shared routing
 configuration.
 
@@ -330,7 +333,7 @@ both. Fully IPv6-only meshes work (no IPv4 anywhere).
 
 ### Simultaneous open
 
-If both ends list each other as `--remote`, both send `HARD_RESET_CLIENT_V2`
+If both ends dial each other, both send `HARD_RESET_CLIENT_V2`
 and start as TLS clients. That is a deadlock: two TLS clients cannot complete a
 handshake, and with tls-crypt they cannot even decrypt one another, because the
 512-byte key is direction-split and two initiators use the same direction.
@@ -376,8 +379,12 @@ directions so the flip needs no help from `main.c`.
 
 ## Multi-server mode (pull)
 
-uvpn can also be a plain client of one or more `--mode server` servers via
-`--pull` (`client` is accepted as an alias and reduced to `pull`). All
+uvpn can also be a client of one or more `--mode server` servers, alongside
+the mesh or alone. The bare `remote` lines (or `<connection>` blocks) are one
+server, whose addresses are failover alternatives tried in order (shuffled by
+`remote-random`), using the global credentials, as in a stock client config
+(whose `client` line is ignored). Each further server is a `<pull>` block with
+its own addresses and credentials, inheriting the globals it omits. All
 sessions, mesh peers and pulled servers alike, live on the one MP device. The
 hard problem multi-server solves is **peer-id collision**: a stock server always
 assigns its first client peer-id 0 and stamps that id on the DATA_V2 packets it
@@ -459,7 +466,7 @@ while the other tunnels are untouched.
 
 ## Rekey and exit notification
 
-**Periodic rekey** (`--reneg-sec`, default 3600, 0 = off) is OpenVPN's soft
+**Periodic rekey** (`--reneg-sec`, default 3600, 0 = off) is the protocol's soft
 reset: a complete fresh TLS handshake + km2 exchange runs *inside* the live
 session under the next 3-bit `key_id` (0 is only ever the initial negotiation;
 the counter wraps 7 to 1). Session-ids, the tls-crypt stream, and the
@@ -489,10 +496,15 @@ recovers via the DCO keepalive path.
 
 ## Authentication
 
-Two mutually exclusive modes:
+A server is always verified by X.509; a mesh peer by its `<peer>` block, which
+names it by raw key or by certificate fingerprint. A node may hold both a raw
+key (its mesh identity) and a certificate (for servers, and for X.509 `<peer>`s).
 
-- **X.509** repeatable `--peer-fingerprint` (the cert is accepted if it matches
-  *any* entry; `verify_peer_fingerprint_cb`) and/or `--ca`. With
+- **X.509** a server by repeatable `--peer-fingerprint` (the cert is accepted if
+  it matches *any* entry; `verify_peer_fingerprint_cb`) or else `--ca`; a
+  `<pull>` block that sets either uses only its own (and, setting both, its
+  fingerprints). A mesh peer by the
+  `peer-fingerprint` of its `<peer>`. With
   `remote-cert-tls server` a pulled server must also present a TLS *server*
   certificate (keyUsage present, EKU serverAuth — stock's semantics), checked on
   the leaf in the verify callback, so a fellow client of the same CA cannot pose
@@ -500,44 +512,60 @@ Two mutually exclusive modes:
   exists, and it does not apply to mesh peers.
 - **Raw key (WireGuard-style)** a node authenticates with a raw **Ed25519**
   keypair given as base64 (`rawkey.c`). It sets its own `privkey`/`pubkey` and
-  lists each trusted peer as a `<peer>` block (`name` + `pubkey`, plus optional
-  `vpn-ip` lines pinning the VPN addresses that peer may claim). The control
-  channel is still OpenVPN TLS, so the keypair is wrapped in an **in-memory
+  lists each trusted peer as a `<peer>` block (`name` + `pubkey`, optional
+  `remote` lines to dial it, and optional `vpn-ip` lines pinning the VPN
+  addresses that peer may claim). The control channel is still the same TLS, so the keypair is wrapped in an **in-memory
   self-signed certificate** (never on disk, never a trust anchor);
   `verify_peer_rawkey_cb` pins the peer's presented public key (its canonical
   SPKI) against the `<peer>` list, the same any-of model as fingerprints but
   keyed on the key, and the session adopts the matched peer's `name` as its
   identity. Ed25519 certificate signatures need TLS 1.3, which every session
   requires anyway. `uvpn --genkey` prints a fresh keypair as
-  ready-to-paste directives. tls-crypt stays mandatory in both modes.
+  ready-to-paste directives. tls-crypt stays mandatory.
 
 ## Configuration
 
-Options come from the command line (`--opt args`) and/or an OpenVPN-style config
+Options come from the command line (`--opt args`) and/or an OpenVPN-compatible config
 file (`--config FILE`, mixable, processed in order). Parsing is in `config.c`
 (`apply_option`, `store_inline`, `config_load_depth`) and the config buffer
 stays alive for the process lifetime, so option values and inline PEM material
 are used in place (no copies). Notable rules:
 
-- **`remote HOST [PORT]`** is OpenVPN style: host and port are *space-separated*
+- **`remote HOST [PORT] [PROTO]`** is in the OpenVPN-compatible style: host and port are *space-separated*
   (not `HOST:PORT`), an IPv6 host is bare (no brackets), and the port defaults
   to `--port`. IPv6 `--remote`s on the command line use the `[addr]:port` form.
 - **Inline blocks** `<ca>`, `<cert>`, `<key>`, `<tls-crypt>`,
-  `<peer-fingerprint>` (one per line), `<peer>` (raw-key), and `<connection>`
-  (per-remote). `<auth-user-pass>` (two lines: user, pass) is a uvpn extension.
+  `<peer-fingerprint>` (one per line), `<connection>` (failover addresses of the
+  server: `remote` and `proto` only), `<pull>` (another server) and `<peer>` (a
+  mesh peer). `<auth-user-pass>` (two lines: user, pass) is a uvpn extension.
   Inline material takes precedence over the corresponding path option.
-- **`auth-user-pass`** requires `pull`, as in stock (an error on the command
-  line; ignored with a warning in a config file), and its credentials only ever
-  go to a server we pull from — never to a mesh peer. A `<connection>` may carry
-  its own (`auth-user-pass FILE` or a nested `<auth-user-pass>` block), so each
-  server gets only its own; each remote resolves and keeps a private copy, the
-  inline text is erased from the config buffer once copied, and the global
-  credentials are wiped whenever `uvpn_main` starts or returns.
+- **`auth-user-pass`** requires a server (an error on the command line; ignored
+  with a warning in a config file), and its credentials only ever go to a
+  server we pull from — never to a mesh peer. A `<pull>` may carry its own
+  (`auth-user-pass FILE` or a nested `<auth-user-pass>` block), so each server
+  gets only its own; each link keeps a private copy, the inline text is erased
+  from the config buffer once copied (or once a block holding it is refused),
+  and every copy is wiped when the run ends.
+- **Links** are at most 16 (the server, the `<pull>` blocks and the dialed
+  `<peer>`s), each with at most 16 failover addresses.
+- **Reload** (`SIGHUP`) sets up every link the new config wants exactly as it
+  would run, with the new globals, and keeps a running link only if it is
+  identical: same addresses, name, `remote-random`, `remote-cert-tls` and
+  credentials presented or verified with (cert, key and ca files by path, so a
+  file replaced in place applies at the next handshake; tls-crypt keys and
+  auth-user-pass by content, re-read on every reload, so they must stay
+  readable). Any other link is torn down and the new one dialed. A kept
+  `<peer>` link adopts its reloaded `<peer>`, a session whose `<peer>` or
+  server fingerprint is gone is revoked, and a new global tls-crypt key drops
+  the inbound sessions. `keepalive`, `reneg-sec`, `redirect-gateway` and the
+  global cert/key apply to new sessions. `dev`, `port`, `proto`, `ifconfig`,
+  `ifconfig-ipv6` and `privkey`/`pubkey` need a restart: a reload changing one
+  is refused, as is one that fails to parse or set up, changing nothing.
 - **Strictness differs by source.** The command line is strict: an unknown
   `--opt` is a typo and aborts. A config file is lenient: any option uvpn does
   not implement is skipped with a warning, as are unknown inline blocks and
   surplus trailing args on a known option (the `OPT_UNKNOWN` sentinel). So a
-  stock OpenVPN config can be fed unmodified.
+  stock OpenVPN-compatible config can be fed unmodified.
 
 ## Platform abstraction and embedding
 
@@ -557,18 +585,19 @@ ignores both; the Android JNI bridge forwards stats to the app UI.
 
 ## Wire compatibility and interop
 
-The control channel is byte-compatible with stock OpenVPN 2.6+, so any of these
+The control channel is byte-compatible with the stock OpenVPN-compatible
+implementation 2.6+, so any of these
 must change only in lockstep with stock's `ssl.c`/`crypto.c`: the key_method_2
 framing, the EKM labels, the `struct key2` data-key layout, and tls-crypt's
 direction mapping (server encrypts with `keys[0]`).
 
 uvpn interoperates with a stock p2p TLS listener (`--tls-server` without
-`--mode server`) and with regular `--mode server` servers via `--pull`. Two
+`--mode server`) and with regular `--mode server` servers it pulls from. Two
 fallbacks cover stock's missing uvpn extensions: a peer that announces no
 `IV_ID` is matched/stamped with the p2p DATA_V2 peer-id an OpenVPN-compatible
 peer uses, derived from the exporter label `EXPORTER-OpenVPN-p2p-peerid`, and
 a peer that announces no `IV_IPV4` gets its VPN IP from the optional second
-`--ifconfig` argument (OpenVPN p2p "local remote" semantics). `IV_PROTO=174`
+`--ifconfig` argument (the stock p2p "local remote" semantics). `IV_PROTO=174`
 (DATA_V2 + REQUEST_PUSH + TLS_KEY_EXPORT + NCP_P2P + CC_EXIT_NOTIFY) makes the
 peer enable DATA_V2 with that peer-id in p2p mode.
 

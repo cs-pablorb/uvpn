@@ -20,18 +20,21 @@ elsewhere.
 
 ## Features
 
-- **Mesh**: every node listens and connects to its configured `remote`s.
-  Peers announce their VPN addresses in-band, so nodes share no routing
-  configuration, and two nodes that dial each other at the same time are
-  handled.
-- **Interoperability**: works with OpenVPN-compatible peers and servers, as a
-  peer-to-peer node or as a `pull` client of an OpenVPN-compatible server;
+- **Mesh**: every node listens for its `<peer>`s and dials those it has an
+  address for. Peers announce their VPN addresses in-band, so nodes share no
+  routing configuration, and two nodes that dial each other at the same time
+  are handled.
+- **Client and mesh at once**: one instance can pull from OpenVPN-compatible
+  servers and be a mesh node over the same interface.
+- **Interoperability**: works with OpenVPN-compatible peers and servers;
   existing OpenVPN-compatible client configs are accepted, with unsupported
   options ignored. Interop is tested against release 2.7.0 and later of the
   reference OpenVPN-compatible implementation.
 - **Multiple servers**: one instance can pull from several servers over a
-  single interface, even when they assign the same peer-id, and servers can be
-  added or removed at runtime with `SIGHUP`.
+  single interface, even when they assign the same peer-id, each with its own
+  failover addresses and credentials.
+- **Live reload**: `SIGHUP` applies the changed servers, peers and
+  credentials, leaving every unchanged connection untouched.
 - UDP and TCP transports; IPv4, IPv6, dual stack and IPv6-only.
 - **Authentication**: X.509 certificates verified against a CA or pinned
   fingerprints, raw Ed25519 keys, tls-crypt, username/password with
@@ -75,39 +78,64 @@ config file (`--config FILE`). A tls-crypt key is always required. Generate
 keys with `uvpn --genkey` (an Ed25519 keypair) and `uvpn --genkey-tls-crypt`
 (a tls-crypt key).
 
-A two-node mesh with raw keys, node A (node B mirrors it):
+A client of an OpenVPN-compatible server is a stock client config. Its
+`remote` lines (or `<connection>` blocks) are the server's failover
+addresses, tried in order:
 
 ```
-dev uvpn0
-port 1194
-ifconfig 10.10.0.1
-remote 192.0.2.2 1194
-keepalive 10 60
-privkey <A's privkey>
-pubkey <A's pubkey>
-<peer>
-name node-B
-pubkey <B's pubkey>
-</peer>
-tls-crypt <tls-crypt key>
-```
-
-A client of an OpenVPN-compatible server:
-
-```
-pull
-remote vpn.example.com 1194
-proto udp
+client
+remote vpn.example.com 1194 udp
+remote vpn2.example.com 443 tcp
 <ca> ... </ca>
 <cert> ... </cert>
 <key> ... </key>
 <tls-crypt> ... </tls-crypt>
 ```
 
+A two-node mesh with raw keys, node A (node B mirrors it, without the
+`remote`, as A dials it). Mesh peers are only ever `<peer>` blocks:
+
+```
+dev uvpn0
+port 1194
+ifconfig 10.10.0.1
+keepalive 10 60
+privkey <A's privkey>
+pubkey <A's pubkey>
+<peer>
+name node-B
+pubkey <B's pubkey>
+remote 192.0.2.2 1194
+</peer>
+tls-crypt <tls-crypt key>
+```
+
+Both at once: add the client's `remote` lines and `<ca>`, `<cert>` and
+`<key>` to the mesh config. The server and the mesh share the tls-crypt
+key; a server with credentials of its own, and any further server, goes in
+a `<pull>` block:
+
+```
+<pull>
+name office
+remote office.example.com 1194
+<ca> ... </ca>
+<cert> ... </cert>
+<key> ... </key>
+<tls-crypt> ... </tls-crypt>
+auth-user-pass /etc/uvpn/office.pass
+</pull>
+```
+
+A `<peer>` names X.509 nodes by `peer-fingerprint` instead of `pubkey`.
+
 Run it with `CAP_NET_ADMIN`, e.g. `sudo uvpn --config node-a.conf`. `SIGHUP`
-re-reads the config and applies added or removed remotes and trusted peers;
-`SIGTERM` shuts down cleanly. Started without a valid configuration, `uvpn`
-prints the full option list.
+re-reads the config: servers and peers that were added, removed or changed
+in any way (addresses, credentials, inherited global options) are
+reconnected, the others are left untouched, and a config that fails to load
+keeps everything running as it was. The interface, listening port and
+protocol, static addresses and raw key need a restart. `SIGTERM` shuts down cleanly. Started
+without a valid configuration, `uvpn` prints the full option list.
 
 Set `LIBDCO_BACKEND=userspace` to run the data plane in userspace instead of
 the kernel module.
