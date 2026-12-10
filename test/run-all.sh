@@ -39,6 +39,7 @@ TESTS=(
     run-remote-cert-tls-test
     run-rawkey-test
     run-peer-test
+    run-mixed-test
     run-tlscrypt-b64-test
     run-auto-dev-test
     run-pq-test
