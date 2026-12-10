@@ -351,7 +351,10 @@ struct session {
 	/* server-pushed DNS resolvers, kept so the per-session summary
 	 * (platform->server_info) can report what this server pushed
 	 */
-	char pushed_dns[MAX_PUSHED_DNS][INET6_ADDRSTRLEN];
+	struct pushed_dns {
+		char addr[INET6_ADDRSTRLEN];
+		char domains[512]; /* the names it is for; "" for all */
+	} pushed_dns[MAX_PUSHED_DNS];
 	int pushed_dns_count;
 	/* server pushed redirect-gateway: which default route(s) to send
 	 * through the tunnel.  Per OpenVPN: redirect-gateway alone means IPv4
