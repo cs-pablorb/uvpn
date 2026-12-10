@@ -26,6 +26,7 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
+#include <openssl/ssl.h> /* OPENSSL_cleanse (OpenSSL and wolfSSL compat) */
 
 #include "log.h"
 #include "proto.h"
@@ -283,6 +284,91 @@ int tls_wrap_key_load_both_auto(const char *param,
 	key_split(raw, false, initiator_key);
 	key_split(raw, true, responder_key);
 	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* tls-crypt-v2 client key                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The key file is PEM: base64 of Kc (256 bytes, laid out like a tls-crypt
+ * key) followed by WKc, the client key wrapped by the server key, which
+ * ends with its own length (16 bits, network order).  Only the server can
+ * unwrap WKc; the client just sends it along (stock's
+ * doc/tls-crypt-v2.txt).
+ */
+#define V2_PEM_BEGIN "-----BEGIN OpenVPN tls-crypt-v2 client key-----"
+#define V2_PEM_END "-----END OpenVPN tls-crypt-v2 client key-----"
+#define V2_KC_LEN 256
+/* WKc: tag (32) || encrypted Kc (256) and metadata || length (2) */
+#define V2_WKC_MIN_LEN (32 + V2_KC_LEN + 2)
+
+static int v2_parse(const char *text, struct tls_wrap_key *initiator_key)
+{
+	const char *b = strstr(text, V2_PEM_BEGIN);
+	const char *e = b ? strstr(b, V2_PEM_END) : NULL;
+	char b64[2048];
+	uint8_t dec[V2_KC_LEN + TLS_CRYPT_V2_MAX_WKC_LEN + 4];
+	uint8_t raw[512] = { 0 };
+	size_t n = 0, declen = 0, wkc_len;
+	int ret = -1;
+
+	if (!e) {
+		logmsg("tls_wrap: no tls-crypt-v2 client key found\n");
+		return -1;
+	}
+	for (const char *p = b + strlen(V2_PEM_BEGIN); p < e; p++) {
+		if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			continue;
+		if (n == sizeof(b64) - 1)
+			goto bad;
+		b64[n++] = *p;
+	}
+	b64[n] = '\0';
+	if (b64_decode(b64, dec, sizeof(dec), &declen) < 0 ||
+	    declen < V2_KC_LEN + V2_WKC_MIN_LEN)
+		goto bad;
+	wkc_len = declen - V2_KC_LEN;
+	if (wkc_len > TLS_CRYPT_V2_MAX_WKC_LEN ||
+	    ((size_t)dec[declen - 2] << 8 | dec[declen - 1]) != wkc_len)
+		goto bad;
+
+	memcpy(raw, dec, V2_KC_LEN);
+	key_split(raw, false, initiator_key);
+	memcpy(initiator_key->wkc, dec + V2_KC_LEN, wkc_len);
+	initiator_key->wkc_len = (uint16_t)wkc_len;
+	ret = 0;
+	goto out;
+bad:
+	logmsg("tls_wrap: malformed tls-crypt-v2 client key\n");
+out:
+	OPENSSL_cleanse(b64, sizeof(b64));
+	OPENSSL_cleanse(raw, sizeof(raw));
+	OPENSSL_cleanse(dec, sizeof(dec));
+	return ret;
+}
+
+int tls_wrap_key_load_v2(const char *param, struct tls_wrap_key *initiator_key)
+{
+	char data[8192];
+	size_t n;
+	FILE *fp;
+	int ret;
+
+	if (strstr(param, V2_PEM_BEGIN))
+		return v2_parse(param, initiator_key);
+	fp = fopen(param, "r");
+	if (!fp) {
+		logmsg("tls_wrap: cannot open tls-crypt-v2 key %s: %s\n", param,
+		       strerror(errno));
+		return -1;
+	}
+	n = fread(data, 1, sizeof(data) - 1, fp);
+	fclose(fp);
+	data[n] = '\0';
+	ret = v2_parse(data, initiator_key);
+	OPENSSL_cleanse(data, sizeof(data));
+	return ret;
 }
 
 /* ------------------------------------------------------------------ */

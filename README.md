@@ -37,7 +37,8 @@ elsewhere.
   credentials, leaving every unchanged connection untouched.
 - UDP and TCP transports; IPv4, IPv6, dual stack and IPv6-only.
 - **Authentication**: X.509 certificates verified against a CA or pinned
-  fingerprints, raw Ed25519 keys, tls-crypt, username/password with
+  fingerprints, raw Ed25519 keys, tls-crypt (tls-crypt-v2 client keys toward
+  a server), username/password with
   auth-token renewal, and deferred (web / challenge-response) authentication.
 - Pushed addresses and routes, per-family `redirect-gateway`.
 - Managed-tun mode (`tun-fd`) for embedders that create the tun device

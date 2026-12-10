@@ -86,6 +86,7 @@ struct conn_creds {
 	const char *key_file, *key_inline;
 	const char *ca_file, *ca_inline;
 	const char *tls_crypt; /* file or base64; NULL = inherit global */
+	const char *tls_crypt_v2; /* client key file; NULL = inherit global */
 	uint8_t fps[MAX_FPS][32];
 	int fp_count; /* 0 and no ca = inherit the global trust */
 	/* this server's own auth-user-pass (file, or a nested inline block;
@@ -132,6 +133,10 @@ struct args {
 	int proto; /* enum uvpn_proto; global default, UNSET = UDP */
 	const char *dev;
 	const char *tls_crypt_file, *tls_crypt_inline;
+	/* tls-crypt-v2 client key: the servers' (in place of tls-crypt,
+	 * which mesh peers keep using)
+	 */
+	const char *tls_crypt_v2_file, *tls_crypt_v2_inline;
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
 	const char *ca_file, *ca_inline;

@@ -12,7 +12,8 @@
  *   -----END CERTIFICATE-----
  *   </cert>
  *
- * Supported blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>
+ * Supported blocks: <ca> <cert> <key> <tls-crypt> <tls-crypt-v2>
+ * <peer-fingerprint>
  * (the latter holding one fingerprint per line, as OpenVPN-compatible 2.6 configs do), plus
  * <connection>, <pull> and <peer>, described in the --help text.
  *
@@ -64,6 +65,8 @@ void usage(const char *prog)
 		"                              random order\n"
 		"  tls-crypt FILE|BASE64       tls-crypt static key: a file, or\n"
 		"                              (if not a file) a base64 key\n"
+		"  tls-crypt-v2 FILE           tls-crypt-v2 client key, for the\n"
+		"                              servers in place of tls-crypt\n"
 		"  cert FILE | key FILE        own certificate / private key\n"
 		"  ca FILE                     CA bundle to verify servers by\n"
 		"  peer-fingerprint SHA256:..  acceptable server cert\n"
@@ -83,7 +86,8 @@ void usage(const char *prog)
 		"  reneg-sec N                 renegotiate data keys every N\n"
 		"                              seconds (default 3600, 0 = off)\n"
 		"\n"
-		"In a config file, ca/cert/key/tls-crypt/peer-fingerprint may be\n"
+		"In a config file, ca/cert/key/tls-crypt/tls-crypt-v2/\n"
+		"peer-fingerprint may be\n"
 		"given inline as OpenVPN-compatible <tag>...</tag> blocks.\n"
 		"\n"
 		"Servers: the bare 'remote' lines, or <connection> blocks (each\n"
@@ -91,9 +95,10 @@ void usage(const char *prog)
 		"one server, which uses the global credentials.  Each <pull>\n"
 		"block is one more server: its 'remote' lines, 'remote-random',\n"
 		"an optional 'name' and its own cert/key/ca/peer-fingerprint/\n"
-		"tls-crypt/auth-user-pass/remote-cert-tls; omitted fields inherit\n"
-		"the globals (ca and peer-fingerprint together, as its trust),\n"
-		"except auth-user-pass: a <pull> sends only its own.\n"
+		"tls-crypt (or tls-crypt-v2)/auth-user-pass/remote-cert-tls;\n"
+		"omitted fields inherit the globals (ca and peer-fingerprint\n"
+		"together, as its trust), except auth-user-pass: a <pull>\n"
+		"sends only its own.\n"
 		"\n"
 		"Mesh peers: one <peer> block each, holding a 'name', its 'pubkey'\n"
 		"(raw key) or 'peer-fingerprint' (certificate), optional 'remote'\n"
@@ -318,6 +323,10 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		NEED(1);
 		a->tls_crypt_file = rest[0];
 		return 1;
+	} else if (!strcmp(opt, "tls-crypt-v2")) {
+		NEED(1);
+		a->tls_crypt_v2_file = rest[0];
+		return 1;
 	} else if (!strcmp(opt, "cert")) {
 		NEED(1);
 		a->cert_file = rest[0];
@@ -477,6 +486,14 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		a->key_inline = content;
 	} else if (!strcmp(tag, "tls-crypt")) {
 		a->tls_crypt_inline = content;
+	} else if (!strcmp(tag, "tls-crypt-v2")) {
+		/* the key itself, never a path to open */
+		if (!strstr(content,
+			    "-----BEGIN OpenVPN tls-crypt-v2 client key-----")) {
+			logmsg("config: <tls-crypt-v2> holds no client key\n");
+			return -1;
+		}
+		a->tls_crypt_v2_inline = content;
 	} else if (!strcmp(tag, "auth-user-pass")) {
 		a->auth_user_pass_inline = content;
 	} else if (!strcmp(tag, "peer-fingerprint")) {
@@ -740,6 +757,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				cc->ca_file = val;
 			} else if (!strcmp(l, "tls-crypt")) {
 				cc->tls_crypt = val;
+			} else if (!strcmp(l, "tls-crypt-v2")) {
+				cc->tls_crypt_v2 = val;
 			} else if (!strcmp(l, "auth-user-pass")) {
 				/* bare form: credentials in a nested
 				 * <auth-user-pass> block */
@@ -768,10 +787,15 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			logmsg("config: <%s> requires a 'remote'\n", tag);
 			return -1;
 		}
+		if (cc->tls_crypt && cc->tls_crypt_v2) {
+			logmsg("config: <%s>: use either tls-crypt or tls-crypt-v2\n",
+			       tag);
+			return -1;
+		}
 		if (!is_pull &&
 		    (cc->cert_file || cc->cert_inline || cc->key_file ||
 		     cc->key_inline || cc->ca_file || cc->ca_inline ||
-		     cc->tls_crypt || cc->fp_count ||
+		     cc->tls_crypt || cc->tls_crypt_v2 || cc->fp_count ||
 		     cc->auth_user_pass_file || cc->auth_user_pass_inline)) {
 			logmsg("config: <connection> holds only 'remote' and 'proto': give another server its own credentials in a <pull> block\n");
 			return -1;
@@ -1103,10 +1127,18 @@ int parse_args(int argc, char **argv, struct args *a)
 	 * (its own fields merged over the globals) validated at startup, so
 	 * without a bare server the globals may be partial or absent here.
 	 */
-	if ((server || a->peer_count) && !a->tls_crypt_file &&
-	    !a->tls_crypt_inline) {
-		/* the server's, and the <peer>s' (dialed or dialing us) */
+	bool tc = a->tls_crypt_file || a->tls_crypt_inline;
+	bool tc_v2 = a->tls_crypt_v2_file || a->tls_crypt_v2_inline;
+
+	if (server && !tc && !tc_v2) {
 		logmsg("uvpn: tls-crypt is required\n");
+		return -1;
+	}
+	if (a->peer_count && !tc) {
+		/* a tls-crypt-v2 client key only works toward a server:
+		 * uvpn cannot unwrap another client's key */
+		logmsg("uvpn: tls-crypt is required%s\n",
+		       tc_v2 ? " for <peer> blocks (tls-crypt-v2 is for servers only)" : "");
 		return -1;
 	}
 	if (server) {

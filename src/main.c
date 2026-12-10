@@ -393,6 +393,10 @@ struct link_globals {
 	const struct args *a;
 	bool have_tc;
 	struct tls_wrap_key initiator_key, responder_key;
+	/* the servers' tls-crypt-v2 client key, in place of the above:
+	 * outbound only, so it has no responder view */
+	bool have_v2;
+	struct tls_wrap_key v2_key;
 	char auth_user[AUTH_USER_MAX];
 	char auth_pass[AUTH_PASS_MAX];
 };
@@ -413,6 +417,15 @@ static int link_globals_load(struct link_globals *g, const struct args *a)
 						 &g->initiator_key,
 						 &g->responder_key)) < 0) {
 		logmsg("uvpn: failed to load tls-crypt key\n");
+		return -1;
+	}
+	g->have_v2 = a->tls_crypt_v2_file || a->tls_crypt_v2_inline;
+	if (g->have_v2 &&
+	    tls_wrap_key_load_v2(a->tls_crypt_v2_inline ?
+					 a->tls_crypt_v2_inline :
+					 a->tls_crypt_v2_file,
+				 &g->v2_key) < 0) {
+		logmsg("uvpn: failed to load tls-crypt-v2 key\n");
 		return -1;
 	}
 	return auth_creds_load(a->auth_user_pass_file, a->auth_user_pass_inline,
@@ -551,7 +564,15 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 		rs->fp_count = a->fp_count;
 	}
 
-	if (cc->tls_crypt) {
+	/* a server: the block's key, else the global tls-crypt-v2 key, else
+	 * the global tls-crypt one; a mesh peer: the global tls-crypt key */
+	if (cc->tls_crypt_v2) {
+		if (tls_wrap_key_load_v2(cc->tls_crypt_v2, &rs->initiator_key) < 0) {
+			logmsg("uvpn: %s: failed to load tls-crypt-v2 key\n",
+			       rs->label);
+			return -1;
+		}
+	} else if (cc->tls_crypt) {
 		if (tls_wrap_key_load_both_auto(cc->tls_crypt,
 						&rs->initiator_key,
 						&rs->responder_key) < 0) {
@@ -559,6 +580,8 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 			       rs->label);
 			return -1;
 		}
+	} else if (server && g->have_v2) {
+		rs->initiator_key = g->v2_key;
 	} else if (g->have_tc) {
 		rs->initiator_key = g->initiator_key;
 		rs->responder_key = g->responder_key;

@@ -122,6 +122,15 @@ direction. This means a mis-delivered packet (wrong peer, wrong direction)
 fails authentication and is dropped, which is what makes the crypto-free demux
 safe.
 
+With a tls-crypt-v2 client key, the first reset is a HARD_RESET_CLIENT_V3
+that carries the wrapped client key, from which the server learns the
+client's tls-crypt key. uvpn does not do early negotiation (stock resends the
+wrapped key in a P_CONTROL_WKC_V1), so a server with `tls-crypt-v2 ...
+force-cookie` drops its resets; the default, `allow-noncookie`, works.
+A client key is only for connecting to a server: it is loaded without a
+responder view, and inbound sessions are only ever unwrapped with the global
+tls-crypt key, which `<peer>` blocks require.
+
 The 8-byte packet-id (32-bit counter + 32-bit timestamp, stock's "long form")
 is authenticated by the tag and **replay-checked** on receive
 (`tls_crypt_replay_check`/`_update`, a per-session window modelled on stock's
@@ -544,7 +553,7 @@ in place (no copies). Notable rules:
 - **`remote HOST [PORT] [PROTO]`** is in the OpenVPN-compatible style: host and port are *space-separated*
   (not `HOST:PORT`), an IPv6 host is bare (no brackets), and the port defaults
   to `--port`. IPv6 `--remote`s on the command line use the `[addr]:port` form.
-- **Inline blocks** `<ca>`, `<cert>`, `<key>`, `<tls-crypt>`,
+- **Inline blocks** `<ca>`, `<cert>`, `<key>`, `<tls-crypt>`, `<tls-crypt-v2>`,
   `<peer-fingerprint>` (one per line), `<connection>` (failover addresses of the
   server: `remote` and `proto` only), `<pull>` (another server) and `<peer>` (a
   mesh peer). `<auth-user-pass>` (two lines: user, pass) is a uvpn extension.

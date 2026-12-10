@@ -244,6 +244,39 @@ static void test_pull_errors(void)
 	       "<connection>: unknown directive 'name'");
 }
 
+#define V2_KEY                                                 \
+	"-----BEGIN OpenVPN tls-crypt-v2 client key-----\nAAAA\n" \
+	"-----END OpenVPN tls-crypt-v2 client key-----\n"
+
+/* tls-crypt-v2: a client key for the servers; mesh peers keep tls-crypt */
+static void test_tls_crypt_v2(void)
+{
+	CHECK(parse("tls-crypt-v2 c.key\n" X509_ID "ca c\nremote h\n") == 0);
+	CHECK(!strcmp(A.tls_crypt_v2_file, "c.key"));
+	CHECK(parse("<tls-crypt-v2>\n" V2_KEY "</tls-crypt-v2>\n" X509_ID
+		    "ca c\nremote h\n") == 0);
+	CHECK(A.tls_crypt_v2_inline != NULL);
+	REJECT("<tls-crypt-v2>\nc.key\n</tls-crypt-v2>\n" X509_ID
+	       "ca c\nremote h\n",
+	       "<tls-crypt-v2> holds no client key");
+	/* with only a v2 key, nothing secures the mesh */
+	REJECT("tls-crypt-v2 c.key\n" X509_ID "ca c\nremote h\n"
+	       "<peer>\nname n\npeer-fingerprint " FP_A "\n</peer>\n",
+	       "tls-crypt-v2 is for servers only");
+	CHECK(parse(TC "tls-crypt-v2 c.key\n" X509_ID "ca c\nremote h\n"
+		    "<peer>\nname n\npeer-fingerprint " FP_A "\n</peer>\n") ==
+	      0);
+	/* a <pull> block's own */
+	CHECK(parse(TC X509_ID "ca c\n<pull>\nremote h\ntls-crypt-v2 s.key\n"
+		    "</pull>\n") == 0);
+	CHECK(!strcmp(A.pulls[0].tls_crypt_v2, "s.key"));
+	REJECT(TC X509_ID "ca c\n<pull>\nremote h\ntls-crypt t.key\n"
+	       "tls-crypt-v2 s.key\n</pull>\n",
+	       "<pull>: use either tls-crypt or tls-crypt-v2");
+	REJECT(X509_ID "ca c\nremote h\n",
+	       "tls-crypt is required");
+}
+
 static void test_nothing_to_do(void)
 {
 	REJECT(TC X509_ID "ca c\n", "nothing to connect to");
@@ -685,6 +718,7 @@ int main(void)
 	RUN(test_mesh_identity_required);
 	RUN(test_pull_blocks);
 	RUN(test_pull_errors);
+	RUN(test_tls_crypt_v2);
 	RUN(test_nothing_to_do);
 	RUN(test_pull_directive_gone);
 	RUN(test_server_remotes);

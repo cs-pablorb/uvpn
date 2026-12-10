@@ -24,6 +24,14 @@
 # and the server's trust as an OpenVPN-compatible 2.6 style inline
 # <peer-fingerprint> block (one fingerprint per line).
 #
+# Set UVPN_TLS_CRYPT_V2=1 to use tls-crypt-v2 instead of tls-crypt: the
+# server gets a fresh server key and uvpn a client key wrapped by it, as an
+# inline <tls-crypt-v2> block of its config file.  The server holds only
+# the v2 server key, so the session can only come up through
+# P_CONTROL_HARD_RESET_CLIENT_V3.
+#
+#         UVPN_TLS_CRYPT_V2=1 bash test/run-server-interop-test.sh
+#
 # Checks performed:
 #   1. stock config: "client" and the surplus remote argument are
 #      ignored with a warning, everything else takes effect
@@ -109,6 +117,9 @@ CLI_VPN6=2001:db8:96::1000
 SRV_RENEG=15                    # server drives the soft resets
 
 PUSH_ROUTES=80
+TLS_CRYPT_V2="${UVPN_TLS_CRYPT_V2:-0}"
+V2_SRV_KEY="/tmp/uvpn-srvinterop-v2srv-$$.key"
+V2_CLI_KEY="/tmp/uvpn-srvinterop-v2cli-$$.key"
 
 SRV_LOG="/tmp/uvpn-srvinterop-srv-$$.log"
 CLI_LOG_BASE="/tmp/uvpn-srvinterop-cli-$$"
@@ -140,13 +151,14 @@ cleanup() {
         cat "$SRV_LOG" 2>/dev/null || echo "  (empty)"
         echo
         echo "=== uvpn config (credential blocks elided) ==="
-        sed '/^<\(cert\|key\|tls-crypt\)>$/,/^<\/\(cert\|key\|tls-crypt\)>$/d' \
+        sed '/^<\(cert\|key\|tls-crypt\|tls-crypt-v2\)>$/,/^<\/\(cert\|key\|tls-crypt\|tls-crypt-v2\)>$/d' \
             "$CLI_CONF" 2>/dev/null || echo "  (none)"
         echo
         echo "=== uvpn log ($CLI_LOG) ==="
         cat "$CLI_LOG" 2>/dev/null || echo "  (empty)"
     fi
-    rm -f "$SRV_LOG" "$CLI_LOG_BASE"*.log "$CLI_CONF"
+    rm -f "$SRV_LOG" "$CLI_LOG_BASE"*.log "$CLI_CONF" "$V2_SRV_KEY" \
+        "$V2_CLI_KEY"
     exit $rc
 }
 trap cleanup EXIT
@@ -223,6 +235,14 @@ start_server() {
     [ "$SERVER_IPV6" = 1 ] && v6=(--server-ipv6 "$VPN6_NET")
     # Enough routes that the server splits its PUSH_REPLY into several
     # parts (push-continuation), as large real deployments do.
+    local tc=(--tls-crypt "$CERTS_DIR/tc.key")
+    if [ "$TLS_CRYPT_V2" = 1 ]; then
+        "$OPENVPN_BIN" --genkey tls-crypt-v2-server "$V2_SRV_KEY" >/dev/null
+        "$OPENVPN_BIN" --tls-crypt-v2 "$V2_SRV_KEY" \
+            --genkey tls-crypt-v2-client "$V2_CLI_KEY" >/dev/null
+        tc=(--tls-crypt-v2 "$V2_SRV_KEY")
+        echo "[srv-interop] Using tls-crypt-v2 (fresh server and client keys)."
+    fi
     local push=() i
     for i in $(seq 0 $((PUSH_ROUTES - 1))); do
         push+=(--push "route 10.200.$i.0 255.255.255.0")
@@ -238,7 +258,7 @@ start_server() {
         --cert "$CERTS_DIR/nodeB.crt" \
         --key  "$CERTS_DIR/nodeB.key" \
         --peer-fingerprint "$(sed 's/^SHA256://' "$CERTS_DIR/nodeA.fp")" \
-        --tls-crypt "$CERTS_DIR/tc.key" \
+        "${tc[@]}" \
         "${push[@]}" \
         --data-ciphers AES-256-GCM \
         --keepalive 2 10 \
@@ -289,9 +309,15 @@ write_client_config() {
         echo "<peer-fingerprint>"       # OpenVPN-compatible 2.6 style: one per line
         sed 's/^SHA256://' "$CERTS_DIR/nodeB.fp"
         echo "</peer-fingerprint>"
-        echo "<tls-crypt>"
-        cat "$CERTS_DIR/tc.key"
-        echo "</tls-crypt>"
+        if [ "$TLS_CRYPT_V2" = 1 ]; then
+            echo "<tls-crypt-v2>"
+            cat "$V2_CLI_KEY"
+            echo "</tls-crypt-v2>"
+        else
+            echo "<tls-crypt>"
+            cat "$CERTS_DIR/tc.key"
+            echo "</tls-crypt>"
+        fi
         echo "<cert>"
         cat "$CERTS_DIR/nodeA.crt"
         echo "</cert>"

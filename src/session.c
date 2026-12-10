@@ -109,6 +109,18 @@ static int send_control_pkt(struct session *sess, uint8_t opcode,
 			    uint8_t key_id, const uint8_t *payload,
 			    size_t payload_len, uint32_t packet_id)
 {
+	/* tls-crypt-v2: the initial reset (and its retransmits) is a
+	 * HARD_RESET_CLIENT_V3, with the wrapped client key appended after
+	 * the wrapped packet, so the server can recover our key.  Without
+	 * early negotiation (our first tls-crypt packet-id is 1), the server
+	 * keeps that key, so later packets need not carry it again.
+	 */
+	const struct tls_wrap_key *wk = &sess->cfg.wrap_key;
+	bool v3 = opcode == P_CONTROL_HARD_RESET_CLIENT_V2 && wk->wkc_len;
+
+	if (v3)
+		opcode = P_CONTROL_HARD_RESET_CLIENT_V3;
+
 	/*
 	 * Control packet structure before tls-crypt wrapping:
 	 *   [opcode/key_id(1)] [session_id(8)] [ack_block] [packet_id(4)] [payload]
@@ -167,12 +179,17 @@ static int send_control_pkt(struct session *sess, uint8_t opcode,
 	}
 
 	/* tls-crypt wrap */
-	uint8_t out[MAX_PKT_SIZE + 64];
+	uint8_t out[MAX_PKT_SIZE + 64 + TLS_CRYPT_V2_MAX_WKC_LEN];
 	int out_len = tls_crypt_wrap(&sess->cfg.wrap_key, &sess->wrap_pid,
-				     plain, pos, out, sizeof(out));
+				     plain, pos, out,
+				     sizeof(out) - TLS_CRYPT_V2_MAX_WKC_LEN);
 	if (out_len < 0) {
 		plogmsg(sess->peer_name, "tls_crypt_wrap failed\n");
 		return -1;
+	}
+	if (v3) {
+		memcpy(out + out_len, wk->wkc, wk->wkc_len);
+		out_len += wk->wkc_len;
 	}
 
 	/* Send over the transport (UDP datagram or framed onto the TCP stream) */
