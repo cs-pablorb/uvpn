@@ -392,14 +392,17 @@ static int km2_write_buf(struct session *sess, uint8_t *buf)
 	 *                waiting for our PUSH_REQUEST; CC_EXIT_NOTIFY
 	 *                announces that we understand control-channel EXIT.
 	 *                When pulling, DROP NCP_P2P and add AUTH_PENDING_KW
-	 *                (16) -> 158: a --mode server that sees NCP_P2P
+	 *                (16) and DNS_OPTION_V2 (2048) -> 2206: a --mode
+	 *                server that sees NCP_P2P
 	 *                treats the peer as a point-to-point node ("will not
 	 *                negotiate ciphers with this server"), which mis-keys
 	 *                the data channel even though the control channel and
 	 *                PUSH succeed (observed against OpenVPN Access
 	 *                Server); without it we present as a normal pull
 	 *                client, and AUTH_PENDING_KW lets the server send
-	 *                "AUTH_PENDING,timeout N" for off-band MFA.
+	 *                "AUTH_PENDING,timeout N" for off-band MFA, and
+	 *                DNS_OPTION_V2 asks for "dns" rather than
+	 *                "dhcp-option" DNS settings.
 	 *   IV_ID        the peer-id the remote must stamp on data packets
 	 *                sent to us (our locally-chosen DCO peer id);
 	 *                uvpn extension, ignored by stock OpenVPN
@@ -413,7 +416,7 @@ static int km2_write_buf(struct session *sess, uint8_t *buf)
 	char peerinfo[320];
 	int pi = snprintf(peerinfo, sizeof(peerinfo),
 			  "IV_VER=2.7.0-micro\nIV_PLAT=linux\nIV_PROTO=%d\nIV_CIPHERS=AES-256-GCM:CHACHA20-POLY1305\nIV_ID=%u\n",
-			  pulling ? 158 : 174, sess->cfg.dco_peer_id);
+			  pulling ? 2206 : 174, sess->cfg.dco_peer_id);
 	if (pi < 0 || (size_t)pi >= sizeof(peerinfo))
 		return -1;
 	if (pulling) {
@@ -908,7 +911,7 @@ static void report_server_info(struct session *sess)
 
 	for (int i = 0; i < sess->pushed_dns_count; i++)
 		snprintf(dns + strlen(dns), sizeof(dns) - strlen(dns), "%s ",
-			 sess->pushed_dns[i]);
+			 sess->pushed_dns[i].addr);
 
 	platform->server_info(sess->peer_name, addr, routes, dns);
 }
@@ -1309,6 +1312,181 @@ static void pull_add_route(struct session *sess, const char *dst, int prefix)
 	r->installed = false;
 }
 
+/*
+ * Use a pushed DNS server, "A", "A:port" or "[A6]:port", for @domains
+ * ("" for all names).  False if it is unusable.
+ */
+static bool pull_add_dns(struct session *sess, const char *spec,
+			 const char *domains)
+{
+	char addr[INET6_ADDRSTRLEN + 8], canon[INET6_ADDRSTRLEN];
+	const char *port = NULL;
+	uint8_t bin[sizeof(struct in6_addr)];
+	int af = AF_INET;
+	char *c;
+
+	if (strlen(spec) >= sizeof(addr))
+		goto bad;
+	snprintf(addr, sizeof(addr), "%s", spec);
+	if (addr[0] == '[' && (c = strchr(addr, ']'))) {
+		*c = '\0';
+		if (c[1] == ':')
+			port = spec + (c - addr) + 2;
+		memmove(addr, addr + 1, strlen(addr + 1) + 1);
+	} else if ((c = strchr(addr, ':')) && !strchr(c + 1, ':')) {
+		*c = '\0';
+		port = spec + (c - addr) + 1;
+	}
+	if (inet_pton(AF_INET, addr, bin) != 1) {
+		af = AF_INET6;
+		if (inet_pton(AF_INET6, addr, bin) != 1)
+			goto bad;
+	}
+	/* in canonical form, so that a server pushed twice is seen */
+	inet_ntop(af, bin, canon, sizeof(canon));
+	for (int i = 0; i < sess->pushed_dns_count; i++)
+		if (!strcmp(sess->pushed_dns[i].addr, canon))
+			return true;
+	if (sess->pushed_dns_count == MAX_PUSHED_DNS) {
+		plogmsg(sess->peer_name,
+			"pull: too many DNS servers, ignoring '%s'\n", spec);
+		return false;
+	}
+	if (port && strcmp(port, "53"))
+		plogmsg(sess->peer_name,
+			"pull: DNS server '%s': port not supported, using 53\n",
+			spec);
+	snprintf(sess->pushed_dns[sess->pushed_dns_count].addr,
+		 sizeof(sess->pushed_dns[0].addr), "%s", canon);
+	snprintf(sess->pushed_dns[sess->pushed_dns_count].domains,
+		 sizeof(sess->pushed_dns[0].domains), "%s", domains);
+	sess->pushed_dns_count++;
+	platform->dns_add(canon, domains);
+	return true;
+
+bad:
+	plogmsg(sess->peer_name, "pull: ignoring unusable DNS server '%s'\n",
+		spec);
+	return false;
+}
+
+/* One "dns server PRIO ..." of stock 2.7's --dns, from its options */
+struct dns_server {
+	long prio;
+	char addrs[512]; /* "address": "A[:port] ..." */
+	char domains[512]; /* "resolve-domains"; "" for all names */
+	bool plain; /* "transport": plain DNS, not DoT or DoH */
+};
+
+#define MAX_DNS_SERVERS 8
+
+/*
+ * Note a "dns server PRIO KEY VALUE" option in @ds (@n in use).  False
+ * when it is not one uvpn uses: dnssec, sni, a value too long, too many
+ * servers.
+ */
+static bool dns_server_opt(struct dns_server *ds, int *n, const char *o)
+{
+	struct dns_server *s = NULL;
+	char key[32];
+	long prio;
+	int off = 0;
+	char *dst;
+
+	if (sscanf(o + 11, "%ld %31s %n", &prio, key, &off) != 2 || !off)
+		return false;
+	o += 11 + off;
+	for (int i = 0; i < *n && !s; i++)
+		if (ds[i].prio == prio)
+			s = &ds[i];
+	if (!s) {
+		if (*n == MAX_DNS_SERVERS)
+			return false;
+		s = &ds[(*n)++];
+		memset(s, 0, sizeof(*s));
+		s->prio = prio;
+		s->plain = true;
+	}
+	if (!strcmp(key, "transport")) {
+		s->plain = !strcmp(o, "plain");
+		return true;
+	}
+	if (!strcmp(key, "address"))
+		dst = s->addrs;
+	else if (!strcmp(key, "resolve-domains"))
+		dst = s->domains;
+	else
+		return false;
+	if (strlen(o) >= sizeof(s->addrs))
+		return false;
+	snprintf(dst, sizeof(s->addrs), "%s", o);
+	return true;
+}
+
+/*
+ * Keep the domain names of space-separated @list that are valid.  False
+ * if it had names and none was: the server is not for all names either.
+ */
+static bool dns_domains(struct session *sess, char *list)
+{
+	char out[sizeof(((struct dns_server *)0)->domains)] = "";
+	bool had = *list;
+	char *save = NULL;
+
+	for (char *d = strtok_r(list, " ", &save); d;
+	     d = strtok_r(NULL, " ", &save)) {
+		if (strspn(d, "abcdefghijklmnopqrstuvwxyz"
+			      "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") !=
+			    strlen(d) ||
+		    strlen(d) > 253) {
+			plogmsg(sess->peer_name,
+				"pull: ignoring DNS domain '%s'\n", d);
+			continue;
+		}
+		snprintf(out + strlen(out), sizeof(out) - strlen(out), "%s%s",
+			 *out ? " " : "", d);
+	}
+	strcpy(list, out);
+	return !had || *out;
+}
+
+/*
+ * Use the "dns server"s in @ds, lowest PRIO first, as stock does.  False
+ * if none had a usable address.
+ */
+static bool pull_use_dns_servers(struct session *sess, struct dns_server *ds,
+				 int n)
+{
+	bool used = false;
+
+	for (int i = 1; i < n; i++) {
+		struct dns_server t = ds[i];
+		int j = i;
+
+		for (; j > 0 && ds[j - 1].prio > t.prio; j--)
+			ds[j] = ds[j - 1];
+		ds[j] = t;
+	}
+	for (int i = 0; i < n; i++) {
+		char *save = NULL;
+
+		if (!ds[i].addrs[0])
+			continue;
+		if (!ds[i].plain) {
+			plogmsg(sess->peer_name,
+				"pull: dns server %ld: only plain DNS is supported, not using it\n",
+				ds[i].prio);
+			continue;
+		}
+		if (!dns_domains(sess, ds[i].domains))
+			continue;
+		for (char *a = strtok_r(ds[i].addrs, " ", &save); a;
+		     a = strtok_r(NULL, " ", &save))
+			used |= pull_add_dns(sess, a, ds[i].domains);
+	}
+	return used;
+}
+
 static int apply_push_reply(struct session *sess, char *opts)
 {
 	char ip[64] = "", mask[64] = ""; /* IPv4 ifconfig */
@@ -1317,6 +1495,11 @@ static int apply_push_reply(struct session *sess, char *opts)
 	bool got_peer_id = false;
 	bool got_ekm = false;
 	char *save = NULL;
+	struct dns_server dns[MAX_DNS_SERVERS];
+	int n_dns = 0;
+	/* dhcp-option DNS/DNS6, used only without a usable "dns server" */
+	const char *dhcp_dns[MAX_PUSHED_DNS];
+	int n_dhcp_dns = 0;
 
 	for (char *o = strtok_r(opts, ",", &save); o;
 	     o = strtok_r(NULL, ",", &save)) {
@@ -1454,12 +1637,11 @@ static int apply_push_reply(struct session *sess, char *opts)
 			}
 		} else if (!strncmp(o, "dhcp-option DNS ", 16) ||
 			   !strncmp(o, "dhcp-option DNS6 ", 17)) {
-			const char *addr = o + (o[15] == ' ' ? 16 : 17);
-
-			if (sess->pushed_dns_count < MAX_PUSHED_DNS)
-				snprintf(sess->pushed_dns[sess->pushed_dns_count++],
-					 INET6_ADDRSTRLEN, "%s", addr);
-			platform->dns_add(addr);
+			if (n_dhcp_dns < MAX_PUSHED_DNS)
+				dhcp_dns[n_dhcp_dns++] =
+					o + (o[15] == ' ' ? 16 : 17);
+		} else if (!strncmp(o, "dns server ", 11)) {
+			handled = dns_server_opt(dns, &n_dns, o);
 		} else if (!strncmp(o, "redirect-gateway", 16)) {
 			/* default redirects IPv4; the "!ipv4" flag disables
 			 * it and the "ipv6" flag additionally redirects IPv6
@@ -1491,6 +1673,17 @@ static int apply_push_reply(struct session *sess, char *opts)
 			!got_ekm     ? "tls-ekm key derivation" :
 				       "ifconfig");
 		return -1;
+	}
+
+	/* A server pushes dhcp-option DNS too, for older clients: as in stock
+	 * 2.6+, it is used only when no "dns server" is
+	 */
+	if (!pull_use_dns_servers(sess, dns, n_dns)) {
+		for (int i = 0; i < n_dhcp_dns; i++)
+			pull_add_dns(sess, dhcp_dns[i], "");
+	} else if (n_dhcp_dns) {
+		plogmsg(sess->peer_name,
+			"pull: dhcp-option DNS ignored: 'dns server' pushed\n");
 	}
 
 	if (ip[0]) {

@@ -445,9 +445,16 @@ implements:
   via the VPN gateway as next-hop and registered with the data plane
   (`dco_route_add`) so a routed subnet resolves to the serving peer;
 - `ping` / `ping-restart`;
-- `dhcp-option DNS`/`DNS6` and `redirect-gateway`, reported through
-  `platform_ops` (an embedder applies them; the standalone daemon logs and
-  ignores them, deliberately never touching the host resolver or default route);
+- DNS servers and `redirect-gateway`, reported through `platform_ops` (an
+  embedder applies them; the standalone daemon logs and ignores them,
+  deliberately never touching the host resolver or default route). uvpn
+  announces `IV_PROTO_DNS_OPTION_V2`, so a stock 2.7 server pushes its
+  `dns server N` settings. Each server's addresses (on port 53) are
+  reported with its `resolve-domains`, the names it is for (none: all
+  names), lowest `N` first. A server whose `transport` is DoT or DoH is
+  not used; `search-domains`, `dnssec` and `sni` are logged and ignored.
+  Older servers' `dhcp-option DNS`/`DNS6` still work, unless a usable
+  `dns server` is pushed too;
 - `auth-token` / `auth-token-user`, which transparently replace the
   password/username on every later renegotiation, so token-validated rekeys
   never re-hit the server's verify script.
