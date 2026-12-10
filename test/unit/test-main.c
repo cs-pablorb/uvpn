@@ -15,6 +15,7 @@
 
 static struct args A, NA;
 static struct app_ctx C;
+static struct link_globals G, NG;
 
 static int parse_into(struct args *a, const char *text)
 {
@@ -24,6 +25,23 @@ static int parse_into(struct args *a, const char *text)
 
 	unlink(argv[2]);
 	return ret;
+}
+
+/* @g as loaded from @a, without reading files: a tls-crypt key file's
+ * "key" is its name, an auth-user-pass only the inline one */
+static void globals(struct link_globals *g, const struct args *a)
+{
+	memset(g, 0, sizeof(*g));
+	g->a = a;
+	g->have_tc = a->tls_crypt_file || a->tls_crypt_inline;
+	if (a->tls_crypt_file) {
+		strncpy((char *)g->initiator_key.ka_enc, a->tls_crypt_file,
+			sizeof(g->initiator_key.ka_enc));
+		strncpy((char *)g->responder_key.ka_dec, a->tls_crypt_file,
+			sizeof(g->responder_key.ka_dec));
+	}
+	auth_creds_load(NULL, a->auth_user_pass_inline, g->auth_user,
+			g->auth_pass);
 }
 
 /* A context running config @text, its links set up (never connected) as
@@ -36,8 +54,9 @@ static void start(const char *text)
 		exit(2);
 	}
 	C.args = &A;
-	C.have_global_tc = A.tls_crypt_file || A.tls_crypt_inline;
-	if (start_links(&C) < 0) {
+	globals(&G, &A);
+	C.have_global_tc = G.have_tc;
+	if (start_links(&C, &G) < 0) {
 		fprintf(stderr, "  setup failed:\n%s", unit_log);
 		exit(2);
 	}
@@ -165,23 +184,24 @@ static void test_setup_remote_requirements(void)
 	start(TC RAWKEY "<peer>\nname n\npubkey P\n</peer>\n");
 	memset(&rs, 0, sizeof(rs));
 	unit_log_reset();
-	CHECK(setup_remote(&C, &rs, &cc, true) < 0);
+	CHECK(setup_remote(&G, &rs, &cc, true) < 0);
 	CHECK_LOG("cert and key are required");
 	/* ...while a mesh link presents the raw key */
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&C, &rs, &cc, false) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, false) == 0);
 
 	/* a server needs a ca or fingerprint, a mesh link its <peer>s */
 	start(TC X509_ID "<peer>\nname n\npubkey P\n</peer>\n");
 	memset(&rs, 0, sizeof(rs));
 	unit_log_reset();
-	CHECK(setup_remote(&C, &rs, &cc, true) < 0);
+	CHECK(setup_remote(&G, &rs, &cc, true) < 0);
 	CHECK_LOG("ca or peer-fingerprint is required");
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&C, &rs, &cc, false) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, false) == 0);
+	CHECK(!rs.ca_file && !rs.ca_inline && !rs.fps && !rs.fp_count);
 	cc.fp_count = 1;
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&C, &rs, &cc, true) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, true) == 0);
 	CHECK(rs.fps == (const uint8_t(*)[32])cc.fps && rs.fp_count == 1);
 
 	/* a block's trust replaces the global one whole */
@@ -189,26 +209,26 @@ static void test_setup_remote_requirements(void)
 	cc = (struct conn_creds){ .remotes = { { .host = "h" } },
 				  .remote_count = 1, .ca_file = "own" };
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&C, &rs, &cc, true) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, true) == 0);
 	CHECK(!strcmp(rs.ca_file, "own") && !rs.fps && !rs.fp_count);
 	cc.ca_file = NULL;
 	cc.fp_count = 1;
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&C, &rs, &cc, true) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, true) == 0);
 	CHECK(!rs.ca_file && !rs.ca_inline && rs.fp_count == 1);
 	CHECK(rs.fps == (const uint8_t(*)[32])cc.fps);
 	cc.fp_count = 0;
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&C, &rs, &cc, true) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, true) == 0);
 	CHECK(!strcmp(rs.ca_file, "c") && rs.fp_count == 1);
 	CHECK(rs.fps == (const uint8_t(*)[32])A.fps);
 
 	/* and tls-crypt, the block's own or the global one */
 	start(TC X509_ID "ca c\nremote h\n");
-	A.tls_crypt_file = NULL;
+	G.have_tc = false;
 	memset(&rs, 0, sizeof(rs));
 	unit_log_reset();
-	CHECK(setup_remote(&C, &rs, &cc, true) < 0);
+	CHECK(setup_remote(&G, &rs, &cc, true) < 0);
 	CHECK_LOG("tls-crypt required (no global default)");
 }
 
@@ -268,7 +288,7 @@ static void test_remote_random(void)
 	for (int t = 0; t < 8; t++) {
 		bool seen[MAX_ALTS] = { false };
 		const struct remote_slot *rs;
-		struct conn_creds cc;
+		struct reload_plan p;
 
 		start(conf);
 		rs = &C.remotes[0];
@@ -285,9 +305,8 @@ static void test_remote_random(void)
 		 * reload still recognises the link */
 		CHECK(!strcmp(rs->alts[0].host, "h0"));
 		CHECK(!strcmp(rs->label, "h0:1194"));
-		cc = (struct conn_creds){ .remote_count = MAX_ALTS };
-		memcpy(cc.remotes, A.remotes, sizeof(cc.remotes));
-		CHECK(remote_matches(rs, &cc, true, &A));
+		CHECK(plan_links(&G, &p) == 0 && p.n == 1);
+		CHECK(link_same(rs, &p.link[0]));
 	}
 	CHECK(shuffled); /* identity 8 times in a row: (1/16!)^8 */
 
@@ -296,32 +315,80 @@ static void test_remote_random(void)
 		CHECK(C.remotes[0].order[i] == i);
 }
 
-static void test_remote_matches(void)
+/* The links config @text wants, set up against globals @g */
+static void plan_text(struct reload_plan *p, const char *text)
 {
+	if (parse_into(&NA, text) < 0) {
+		fprintf(stderr, "  bad test config:\n%s%s", text, unit_log);
+		exit(2);
+	}
+	globals(&NG, &NA);
+	CHECK(plan_links(&NG, p) == 0);
+}
+
+static void test_link_same(void)
+{
+	struct reload_plan p;
+	struct remote_slot x;
+
 	start(MIXED);
+	plan_text(&p, MIXED);
 
 	const struct remote_slot *rb = &C.remotes[find_link("node-b")];
-	struct conn_creds cc;
+	const struct remote_slot *ro = &C.remotes[find_link("office")];
 
-	CHECK(peer_link(&A.peers[0], &cc));
-	CHECK(remote_matches(rb, &cc, false, &A));
-	CHECK(!remote_matches(rb, &cc, true, &A)); /* not a server */
-	cc.name = "node-x";
-	CHECK(!remote_matches(rb, &cc, false, &A)); /* renamed */
-	peer_link(&A.peers[0], &cc);
-	cc.remotes[1].proto = UVPN_PROTO_UDP;
-	CHECK(!remote_matches(rb, &cc, false, &A)); /* proto changed */
-	peer_link(&A.peers[0], &cc);
-	cc.remotes[0] = A.peers[0].remotes[1];
-	cc.remotes[1] = A.peers[0].remotes[0];
-	CHECK(!remote_matches(rb, &cc, false, &A)); /* reordered */
-	peer_link(&A.peers[0], &cc);
-	cc.remote_count = 1;
-	CHECK(!remote_matches(rb, &cc, false, &A)); /* one dropped */
-	/* the block proto applies to the alternatives that set none */
-	peer_link(&A.peers[0], &cc);
-	cc.proto = UVPN_PROTO_TCP;
-	CHECK(!remote_matches(rb, &cc, false, &A));
+	CHECK(link_same(rb, &p.link[1]) && link_same(ro, &p.link[0]));
+	CHECK(!link_same(rb, &p.link[2]) && !link_same(rb, &p.link[0]));
+
+#define DIFFERS(base, change)            \
+	do {                             \
+		x = *(base);             \
+		change;                  \
+		CHECK(!link_same(base, &x)); \
+	} while (0)
+	DIFFERS(rb, x.server = true);
+	DIFFERS(rb, x.has_peer = false);
+	DIFFERS(rb, x.remote_random = true);
+	DIFFERS(rb, strcpy(x.label, "node-x"));
+	DIFFERS(rb, x.alt_count = 1);
+	DIFFERS(rb, x.alts[1].proto = UVPN_PROTO_UDP);
+	DIFFERS(rb, x.alts[0].port = 1196);
+	DIFFERS(rb, x.alts[0].host = "192.0.2.70");
+	DIFFERS(rb, (x.alts[0] = rb->alts[1], x.alts[1] = rb->alts[0]));
+	DIFFERS(rb, x.cert_file = "other.crt");
+	DIFFERS(rb, x.key_inline = "KEY");
+	DIFFERS(rb, x.initiator_key.ke_enc[5] ^= 1);
+	DIFFERS(rb, x.responder_key.ka_dec[31] ^= 1);
+	DIFFERS(ro, x.ca_file = "other-ca.crt");
+	DIFFERS(ro, x.ca_inline = "CA");
+	DIFFERS(ro, x.cert_inline = "CERT");
+	DIFFERS(ro, x.key_file = "other.key");
+	DIFFERS(ro, x.remote_cert_tls = true);
+	DIFFERS(ro, x.auth_pass[0] = 'q');
+	DIFFERS(ro, strcpy(x.auth_user, "v"));
+#undef DIFFERS
+
+	/* fingerprints by value */
+	start(TC X509_ID "peer-fingerprint " FP_A "\nremote h\n");
+	plan_text(&p, TC X509_ID "peer-fingerprint " FP_A "\nremote h\n");
+	CHECK(C.remotes[0].fps != p.link[0].fps);
+	CHECK(link_same(&C.remotes[0], &p.link[0]));
+	plan_text(&p, TC X509_ID "peer-fingerprint " FP_B "\nremote h\n");
+	CHECK(!link_same(&C.remotes[0], &p.link[0]));
+	plan_text(&p, TC X509_ID "peer-fingerprint " FP_A "\npeer-fingerprint "
+				  FP_B "\nremote h\n");
+	CHECK(!link_same(&C.remotes[0], &p.link[0]));
+	/* in any order */
+	start(TC X509_ID "peer-fingerprint " FP_A "\npeer-fingerprint " FP_B
+			 "\nremote h\n");
+	plan_text(&p, TC X509_ID "peer-fingerprint " FP_B "\npeer-fingerprint "
+				  FP_A "\nremote h\n");
+	CHECK(link_same(&C.remotes[0], &p.link[0]));
+
+	/* a raw-key mesh link presents no cert, a server always does */
+	start(MIXED);
+	CHECK(!C.remotes[find_link("node-b")].cert_file);
+	CHECK(!strcmp(C.remotes[find_link("office")].cert_file, "node.crt"));
 }
 
 static void test_session_trust_server(void)
@@ -346,6 +413,17 @@ static void test_session_trust_server(void)
 	CHECK(!cfg.static_peer_vpn4);
 	CHECK(cfg.pull && cfg.remote_cert_tls_server);
 	CHECK(cfg.auth_user && !strcmp(cfg.auth_user, "u"));
+	/* the link's remote-cert-tls, as set up, whatever the options now */
+	A.remote_cert_tls_server = false;
+	memset(&cfg, 0, sizeof(cfg));
+	session_cfg_trust(&C, s, &cfg);
+	CHECK(cfg.remote_cert_tls_server);
+	A.remote_cert_tls_server = true;
+	C.remotes[s].remote_cert_tls = false;
+	memset(&cfg, 0, sizeof(cfg));
+	session_cfg_trust(&C, s, &cfg);
+	CHECK(!cfg.remote_cert_tls_server);
+	C.remotes[s].remote_cert_tls = true;
 
 	/* a block's own credentials win over the globals */
 	memset(&cfg, 0, sizeof(cfg));
@@ -585,22 +663,29 @@ static void test_link_adopts(void)
 	free(s);
 }
 
+/* Plan config @text against the running links */
+static void replan(struct reload_plan *p, bool *keep, const char *text)
+{
+	memset(keep, 0, MAX_REMOTES * sizeof(*keep));
+	plan_text(p, text);
+	plan_match(&C, p, keep);
+}
+
 static void test_reload_plan_unchanged(void)
 {
-	bool keep[MAX_REMOTES] = { false };
+	bool keep[MAX_REMOTES];
 	struct reload_plan p;
 
 	start(MIXED);
-	CHECK(parse_into(&NA, MIXED) == 0);
-	reload_plan(&C, &NA, &p, keep);
+	replan(&p, keep, MIXED);
 	CHECK(p.n == 3);
 	for (int d = 0; d < p.n; d++)
 		CHECK(!p.add[d]);
 	for (int i = 0; i < 3; i++)
 		CHECK(keep[i]);
 	/* desired order: servers, then the dialed <peer>s */
-	CHECK(p.server[0] && !p.peer[0]);
-	CHECK(!p.server[1] && p.peer[1] == &NA.peers[0]);
+	CHECK(p.link[0].server && !p.peer[0]);
+	CHECK(!p.link[1].server && p.peer[1] == &NA.peers[0]);
 	CHECK(p.peer[2] == &NA.peers[1]);
 	/* kept links now trust the reloaded <peer> */
 	CHECK(C.remotes[find_link("node-b")].peer.name == NA.peers[0].name);
@@ -608,27 +693,28 @@ static void test_reload_plan_unchanged(void)
 
 static void test_reload_plan_changes(void)
 {
-	bool keep[MAX_REMOTES] = { false };
+	bool keep[MAX_REMOTES];
 	struct reload_plan p;
 
 	start(MIXED);
 	/* node-b's key changes (kept, refreshed), node-c stops being dialed
-	 * (dropped), node-d starts being dialed (added) */
-	CHECK(parse_into(&NA, TC RAWKEY X509_ID
-			 "ca ca.crt\n"
-			 "<pull>\nname office\nremote 192.0.2.1\n</pull>\n"
-			 "<peer>\nname node-b\npubkey PUB_B2\n"
-			 "remote 192.0.2.7 1195\nremote 2001:db8::7 tcp\n"
-			 "</peer>\n"
-			 "<peer>\nname node-c\npeer-fingerprint " FP_A "\n"
-			 "</peer>\n"
-			 "<peer>\nname node-d\npubkey PUB_D\n"
-			 "remote 192.0.2.9\n</peer>\n") == 0);
-	reload_plan(&C, &NA, &p, keep);
+	 * (dropped), node-d starts being dialed (added); the office drops
+	 * its auth-user-pass (replaced) */
+	replan(&p, keep, TC RAWKEY X509_ID
+	       "ca ca.crt\n"
+	       "<pull>\nname office\nremote 192.0.2.1\n</pull>\n"
+	       "<peer>\nname node-b\npubkey PUB_B2\n"
+	       "remote 192.0.2.7 1195\nremote 2001:db8::7 tcp\n"
+	       "</peer>\n"
+	       "<peer>\nname node-c\npeer-fingerprint " FP_A "\n"
+	       "</peer>\n"
+	       "<peer>\nname node-d\npubkey PUB_D\n"
+	       "remote 192.0.2.9\n</peer>\n");
 	CHECK(p.n == 3);
-	CHECK(!p.add[0] && !p.add[1] && p.add[2]);
-	CHECK(p.peer[2] == &NA.peers[2] && !p.server[2]);
-	CHECK(keep[find_link("office")] && keep[find_link("node-b")]);
+	CHECK(p.add[0] && !p.add[1] && p.add[2]);
+	CHECK(p.peer[2] == &NA.peers[2] && !p.link[2].server);
+	CHECK(p.link[2].has_peer && !strcmp(p.link[2].peer.name, "node-d"));
+	CHECK(!keep[find_link("office")] && keep[find_link("node-b")]);
 	CHECK(!keep[find_link("node-c")]);
 	CHECK(!strcmp(C.remotes[find_link("node-b")].peer.pubkey_b64,
 		      "PUB_B2"));
@@ -636,26 +722,31 @@ static void test_reload_plan_changes(void)
 
 static void test_reload_plan_kinds(void)
 {
-	bool keep[MAX_REMOTES] = { false };
+	bool keep[MAX_REMOTES];
 	struct reload_plan p;
 
 	/* the server never stands in for a <peer> link with the same label
 	 * and address */
 	start(TC RAWKEY X509_ID "ca c\nremote 192.0.2.7\n"
 				"<peer>\nname n\npubkey P\n</peer>\n");
-	CHECK(parse_into(&NA, TC RAWKEY "<peer>\nname 192.0.2.7:1194\n"
-					"pubkey P\nremote 192.0.2.7\n</peer>\n") ==
-	      0);
-	reload_plan(&C, &NA, &p, keep);
+	replan(&p, keep, TC RAWKEY X509_ID "ca c\n<peer>\nname 192.0.2.7:1194\n"
+					   "pubkey P\nremote 192.0.2.7\n</peer>\n");
 	CHECK(p.n == 1 && p.add[0] && p.peer[0]);
 	CHECK(!keep[0]);
 
 	/* nor does a server stand in for a mesh peer */
-	memset(keep, 0, sizeof(keep));
 	start(TC X509_ID "ca c\n<pull>\nname x\nremote 192.0.2.7\n</pull>\n");
-	CHECK(parse_into(&NA, TC X509_ID "<peer>\nname x\npubkey P\n"
-				      "remote 192.0.2.7\n</peer>\n") == 0);
-	reload_plan(&C, &NA, &p, keep);
+	replan(&p, keep, TC X509_ID "<peer>\nname x\npubkey P\n"
+				    "remote 192.0.2.7\n</peer>\n");
+	CHECK(p.n == 1 && p.add[0] && !keep[0]);
+
+	/* the bare server and an unnamed <pull> of the same remote are the
+	 * same link while they present the same credentials, else not */
+	start(TC X509_ID "ca c\nremote 192.0.2.7\n");
+	replan(&p, keep, TC X509_ID "ca c\n<pull>\nremote 192.0.2.7\n</pull>\n");
+	CHECK(p.n == 1 && !p.add[0] && keep[0]);
+	replan(&p, keep, TC X509_ID "ca c\n<pull>\nremote 192.0.2.7\n"
+				    "cert other.crt\n</pull>\n");
 	CHECK(p.n == 1 && p.add[0] && !keep[0]);
 }
 
@@ -679,13 +770,12 @@ static const char *full_table(void)
 
 static void test_reload_plan_full_table(void)
 {
-	bool keep[MAX_REMOTES] = { false };
+	bool keep[MAX_REMOTES];
 	struct reload_plan p;
 
 	start(full_table());
 	CHECK(C.remote_count == MAX_REMOTES);
-	CHECK(parse_into(&NA, full_table()) == 0);
-	reload_plan(&C, &NA, &p, keep);
+	replan(&p, keep, full_table());
 	CHECK(p.n == MAX_REMOTES);
 	for (int d = 0; d < MAX_REMOTES; d++)
 		CHECK(!p.add[d] && keep[d]);
@@ -694,51 +784,222 @@ static void test_reload_plan_full_table(void)
 
 static void test_reload_plan_blocks(void)
 {
-	bool keep[MAX_REMOTES] = { false };
+	bool keep[MAX_REMOTES];
 	struct reload_plan p;
 
 	/* the server's remotes: listed bare or in <connection>s, the same
 	 * link; one more is a new one */
 	start(TC X509_ID "ca c\nremote h1\nremote h2\n");
 	CHECK(C.remotes[0].server);
-	CHECK(parse_into(&NA, TC X509_ID "ca c\n<connection>\nremote h1\n"
-					 "</connection>\n<connection>\n"
-					 "remote h2\n</connection>\n") == 0);
-	reload_plan(&C, &NA, &p, keep);
-	CHECK(p.n == 1 && !p.add[0] && p.server[0] && keep[0]);
-	memset(keep, 0, sizeof(keep));
-	CHECK(parse_into(&NA, TC X509_ID "ca c\nremote h1\nremote h2\n"
-					 "remote h3\n") == 0);
-	reload_plan(&C, &NA, &p, keep);
+	replan(&p, keep, TC X509_ID "ca c\n<connection>\nremote h1\n"
+				    "</connection>\n<connection>\n"
+				    "remote h2\n</connection>\n");
+	CHECK(p.n == 1 && !p.add[0] && p.link[0].server && keep[0]);
+	replan(&p, keep, TC X509_ID "ca c\nremote h1\nremote h2\nremote h3\n");
 	CHECK(p.n == 1 && p.add[0] && !keep[0]);
 
 	/* reordered blocks are still the same links */
-	memset(keep, 0, sizeof(keep));
 	start(TC X509_ID "ca c\n<pull>\nname s1\nremote h1\n</pull>\n"
 			 "<pull>\nname s2\nremote h2\n</pull>\n");
-	CHECK(parse_into(&NA, TC X509_ID "ca c\n"
-					 "<pull>\nname s2\nremote h2\n</pull>\n"
-					 "<pull>\nname s1\nremote h1\n</pull>\n") ==
-	      0);
-	reload_plan(&C, &NA, &p, keep);
+	replan(&p, keep, TC X509_ID "ca c\n"
+				    "<pull>\nname s2\nremote h2\n</pull>\n"
+				    "<pull>\nname s1\nremote h1\n</pull>\n");
 	CHECK(p.n == 2 && !p.add[0] && !p.add[1] && keep[0] && keep[1]);
 
 	/* a running link matches one desired link only */
-	memset(keep, 0, sizeof(keep));
 	start(TC X509_ID "ca c\n<pull>\nremote h1\n</pull>\n");
-	CHECK(parse_into(&NA, TC X509_ID "ca c\n<pull>\nremote h1\n</pull>\n"
-					 "<pull>\nremote h1\n</pull>\n") == 0);
-	reload_plan(&C, &NA, &p, keep);
+	replan(&p, keep, TC X509_ID "ca c\n<pull>\nremote h1\n</pull>\n"
+				    "<pull>\nremote h1\n</pull>\n");
 	CHECK(p.n == 2 && !p.add[0] && p.add[1]);
 
 	/* changed alternatives replace the link */
-	memset(keep, 0, sizeof(keep));
 	start(TC X509_ID "ca c\n<pull>\nname s\nremote h1\nremote h2\n"
 			 "</pull>\n");
-	CHECK(parse_into(&NA, TC X509_ID "ca c\n<pull>\nname s\nremote h1\n"
-					 "remote h3\n</pull>\n") == 0);
-	reload_plan(&C, &NA, &p, keep);
+	replan(&p, keep, TC X509_ID "ca c\n<pull>\nname s\nremote h1\n"
+				    "remote h3\n</pull>\n");
 	CHECK(p.n == 1 && p.add[0] && !keep[0]);
+}
+
+/* What a link inherits from the global options: a change replaces the
+ * links that use it, and only those */
+static void test_reload_plan_globals(void)
+{
+#define SRV X509_ID "ifconfig 10.0.0.1\nremote 192.0.2.1\n"
+#define PULL "<pull>\nname own\nremote 192.0.2.2\ncert o.crt\nkey o.key\n" \
+	     "ca o.ca\n</pull>\n"
+#define PEER "<peer>\nname n\npubkey P\nremote 192.0.2.3\n</peer>\n"
+	static const struct {
+		const char *conf;
+		bool srv, pull, peer; /* kept */
+	} cases[] = {
+		{ TC SRV "ca c\n" PULL PEER, true, true, true },
+		/* the servers' trust */
+		{ TC SRV "ca c2\n" PULL PEER, false, true, true },
+		{ TC SRV "peer-fingerprint " FP_A "\n" PULL PEER, false, true,
+		  true },
+		/* the global port and proto */
+		{ TC SRV "ca c\nport 1195\n" PULL PEER, false, false, false },
+		{ TC SRV "ca c\nproto tcp\n" PULL PEER, false, false, false },
+		/* failover order */
+		{ TC SRV "ca c\nremote-random\n" PULL PEER, false, true, true },
+		/* the global tls-crypt key */
+		{ "tls-crypt tc2.key\n" SRV "ca c\n" PULL PEER, false, false,
+		  false },
+		/* the global auth-user-pass: servers only */
+		{ TC SRV "ca c\n<auth-user-pass>\nu\np\n</auth-user-pass>\n"
+			 PULL PEER, false, false, true },
+		/* the identity presented */
+		{ TC "cert node2.crt\nkey node.key\nifconfig 10.0.0.1\n"
+		     "remote 192.0.2.1\nca c\n" PULL PEER, false, true, false },
+		/* servers only must present a server cert */
+		{ TC SRV "ca c\nremote-cert-tls server\n" PULL PEER, false,
+		  false, true },
+	};
+	bool keep[MAX_REMOTES];
+	struct reload_plan p;
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		start(cases[0].conf);
+		replan(&p, keep, cases[i].conf);
+		CHECK(p.n == 3);
+		CHECK(keep[0] == cases[i].srv && keep[1] == cases[i].pull &&
+		      keep[2] == cases[i].peer);
+		if (keep[0] != cases[i].srv || keep[1] != cases[i].pull ||
+		    keep[2] != cases[i].peer)
+			fprintf(stderr, "  case %zu: %d %d %d\n", i, keep[0],
+				keep[1], keep[2]);
+	}
+#undef SRV
+#undef PULL
+#undef PEER
+}
+
+static void test_reload_plan_rawkey_identity(void)
+{
+	bool keep[MAX_REMOTES];
+	struct reload_plan p;
+
+	/* a raw-key node's <peer> links do not show the cert: a new one
+	 * replaces the server only */
+	start(TC RAWKEY X509_ID "ca c\nifconfig 10.0.0.1\nremote 192.0.2.1\n"
+		"<peer>\nname n\npubkey P\nremote 192.0.2.3\n</peer>\n");
+	replan(&p, keep, TC RAWKEY "cert node2.crt\nkey node.key\nca c\n"
+				   "ifconfig 10.0.0.1\nremote 192.0.2.1\n"
+				   "<peer>\nname n\npubkey P\n"
+				   "remote 192.0.2.3\n</peer>\n");
+	CHECK(p.n == 2 && !keep[0] && keep[1]);
+}
+
+static void test_plan_links_fails(void)
+{
+	struct reload_plan p;
+
+	/* a link that cannot be set up fails the whole plan, whose links
+	 * set up so far are wiped */
+	CHECK(parse_into(&NA, TC X509_ID "ca c\nremote h0\n"
+					 "<auth-user-pass>\nu\nsecret\n"
+					 "</auth-user-pass>\n"
+					 "<pull>\nremote h\n"
+					 "tls-crypt /nonexistent.key\n</pull>\n") ==
+	      0);
+	globals(&NG, &NA);
+	unit_log_reset();
+	CHECK(plan_links(&NG, &p) < 0);
+	CHECK_LOG("failed to load tls-crypt key");
+	CHECK(!strcmp(p.link[0].auth_pass, "secret"));
+	plan_wipe(&p);
+	CHECK(!p.link[0].auth_pass[0] && !p.link[0].alt_count);
+}
+
+static void test_reload_restart_option(void)
+{
+	static const struct {
+		const char *conf, *opt;
+	} cases[] = {
+		{ "", NULL },
+		{ "keepalive 5 30\nreneg-sec 60\nredirect-gateway def1\n"
+		  "remote-cert-tls server\ncert other.crt\n", NULL },
+		{ "dev tun9\n", "dev" },
+		{ "port 1195\n", "port" },
+		{ "proto tcp\n", "proto" },
+		{ "ifconfig 10.0.0.9\n", "ifconfig" },
+		{ "ifconfig 10.0.0.1 10.0.0.2\n", "ifconfig" },
+		{ "ifconfig-ipv6 fd00::1/64\n", "ifconfig-ipv6" },
+		{ "privkey OTHER\n", "privkey" },
+	};
+	char conf[512];
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		start(TC RAWKEY X509_ID "ca c\nifconfig 10.0.0.1\n"
+			"remote h\n<peer>\nname n\npubkey P\n</peer>\n");
+		snprintf(conf, sizeof(conf),
+			 TC RAWKEY X509_ID "ca c\nifconfig 10.0.0.1\nremote h\n"
+			 "<peer>\nname n\npubkey P\n</peer>\n%s",
+			 cases[i].conf);
+		CHECK(parse_into(&NA, conf) == 0);
+
+		const char *opt = reload_restart_option(&A, &NA);
+
+		CHECK(cases[i].opt ? opt && !strcmp(opt, cases[i].opt) : !opt);
+	}
+}
+
+static void test_reload_adopt_options(void)
+{
+	start(TC X509_ID "ca c\nremote h\n");
+	CHECK(parse_into(&NA, TC "cert n2.crt\nkey n2.key\nca c\nremote h\n"
+				 "keepalive 5 30\nreneg-sec 60\n"
+				 "redirect-gateway def1 ipv6\n"
+				 "remote-cert-tls server\n") == 0);
+	reload_adopt_options(&A, &NA);
+	CHECK(A.keepalive_interval == 5 && A.keepalive_timeout == 30);
+	CHECK(A.reneg_sec == 60 && A.redirect_gw4 && A.redirect_gw6);
+	CHECK(A.remote_cert_tls_server);
+	CHECK(!strcmp(A.cert_file, "n2.crt") && !strcmp(A.key_file, "n2.key"));
+	/* trust and links are not its business */
+	CHECK(!strcmp(A.ca_file, "c") && A.remote_count == 1);
+}
+
+static void test_slot_inbound(void)
+{
+	start(MIXED);
+	C.remotes[find_link("node-b")].slot = 3;
+	CHECK(!slot_inbound(&C, 3));
+	CHECK(slot_inbound(&C, 4));
+	/* a removed link owns nothing */
+	C.remotes[find_link("node-b")].used = false;
+	CHECK(slot_inbound(&C, 3));
+}
+
+static void test_keys_valid(void)
+{
+	struct args a = { 0 };
+
+	CHECK(keys_valid(&a));
+	a.privkey_b64 = "not base64!";
+	unit_log_reset();
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("privkey is not a valid base64 key");
+	a.privkey_b64 = NULL;
+	a.peer_count = 2;
+	a.peers[0] = (struct peer_id){ .name = "f", .has_fp = true };
+	a.peers[1] = (struct peer_id){ .name = "k", .pubkey_b64 = "bogus!" };
+	unit_log_reset();
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("<peer> 'k': invalid base64 pubkey");
+}
+
+static void test_links_wipe(void)
+{
+	start(MIXED);
+
+	int o = find_link("office");
+
+	CHECK(!strcmp(C.remotes[o].auth_user, "u"));
+	links_wipe(&C);
+	CHECK(!C.remotes[o].auth_user[0] && !C.remotes[o].auth_pass[0]);
+	/* the links themselves stay */
+	CHECK(C.remotes[o].used && !strcmp(C.remotes[o].label, "office"));
 }
 
 int main(void)
@@ -751,7 +1012,7 @@ int main(void)
 	RUN(test_setup_remote_requirements);
 	RUN(test_remote_retry);
 	RUN(test_remote_random);
-	RUN(test_remote_matches);
+	RUN(test_link_same);
 	RUN(test_session_trust_server);
 	RUN(test_session_trust_peer_link);
 	RUN(test_session_trust_responder);
@@ -767,5 +1028,13 @@ int main(void)
 	RUN(test_reload_plan_kinds);
 	RUN(test_reload_plan_full_table);
 	RUN(test_reload_plan_blocks);
+	RUN(test_reload_plan_globals);
+	RUN(test_reload_plan_rawkey_identity);
+	RUN(test_plan_links_fails);
+	RUN(test_reload_restart_option);
+	RUN(test_reload_adopt_options);
+	RUN(test_slot_inbound);
+	RUN(test_keys_valid);
+	RUN(test_links_wipe);
 	return unit_done();
 }

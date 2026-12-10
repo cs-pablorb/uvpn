@@ -87,14 +87,6 @@ static volatile sig_atomic_t g_reload;
  */
 static int g_crresp_pipe[2] = { -1, -1 };
 
-/* Global auth-user-pass credentials, loaded once at startup
- * the server's, and the default for every <pull> block without its own,
- * kept for the process lifetime because every (re)connect of such a
- * remote needs them, wiped on exit.
- */
-static char g_auth_user[AUTH_USER_MAX];
-static char g_auth_pass[AUTH_PASS_MAX];
-
 static void on_signal(int sig)
 {
 	if (sig == SIGHUP)
@@ -241,6 +233,7 @@ struct remote_slot {
 	int alt_count;
 	int order[MAX_ALTS]; /* the order to try them in: indices into alts */
 	int cur; /* the position in order[] in use */
+	bool remote_random; /* order[] is shuffled */
 	char label[80]; /* stable name, for logs: the block's name, else the
 			 * first alternative */
 	char addr[80]; /* the alternative in use, "host:port" */
@@ -266,6 +259,7 @@ struct remote_slot {
 	const char *ca_file, *ca_inline;
 	const uint8_t (*fps)[32];
 	int fp_count;
+	bool remote_cert_tls; /* the server must present a server cert */
 	struct tls_wrap_key initiator_key, responder_key;
 	/* auth-user-pass sent to this (pulled) server: its block's own or
 	 * the global one; empty = none.  Wiped by remote_free_creds.
@@ -388,6 +382,38 @@ static int auth_creds_load(const char *file, const char *inline_text,
 	return 0;
 }
 
+/* What a link inherits from the config it is set up from: its options,
+ * and its global tls-crypt key and auth-user-pass, loaded */
+struct link_globals {
+	const struct args *a;
+	bool have_tc;
+	struct tls_wrap_key initiator_key, responder_key;
+	char auth_user[AUTH_USER_MAX];
+	char auth_pass[AUTH_PASS_MAX];
+};
+
+/* Load @g from config @a.  Returns 0, or -1 on an unreadable key or
+ * credential (logged). */
+static int link_globals_load(struct link_globals *g, const struct args *a)
+{
+	memset(g, 0, sizeof(*g));
+	g->a = a;
+	g->have_tc = a->tls_crypt_file || a->tls_crypt_inline;
+	if (g->have_tc &&
+	    (a->tls_crypt_inline ?
+		     tls_wrap_key_load_both_mem(a->tls_crypt_inline,
+						&g->initiator_key,
+						&g->responder_key) :
+		     tls_wrap_key_load_both_auto(a->tls_crypt_file,
+						 &g->initiator_key,
+						 &g->responder_key)) < 0) {
+		logmsg("uvpn: failed to load tls-crypt key\n");
+		return -1;
+	}
+	return auth_creds_load(a->auth_user_pass_file, a->auth_user_pass_inline,
+			       g->auth_user, g->auth_pass);
+}
+
 /* Format a remote's "host:port" ("[host]:port" for an IPv6 literal) */
 static void remote_label(char *out, size_t n, const char *host, int port)
 {
@@ -453,17 +479,16 @@ static void shuffle(int *v, int n)
 /*
  * Fill @rs from the link descriptor @cc (a server we pull from when
  * @server, else a <peer> link): each cert/key/ca field is inline > file >
- * global default (ctx->args), the tls-crypt key is the block's own (file or
+ * global default (@g), the tls-crypt key is the block's own (file or
  * base64) or the global one, and the result is validated.  The server of
  * the bare remotes and a <peer> link are a @cc with only addresses set, so
  * this one helper serves every link, at startup and on reload.  Returns 0,
  * or -1 on a missing/incomplete credential set (logged).
  */
-static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
+static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 			const struct conn_creds *cc, bool server)
 {
-	const struct args *a = ctx->args;
-	bool have_global_tc = a->tls_crypt_file || a->tls_crypt_inline;
+	const struct args *a = g->a;
 
 	rs->server = server;
 	rs->alt_count = cc->remote_count;
@@ -471,6 +496,7 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 		resolve_alt(&rs->alts[i], &cc->remotes[i], cc->proto, a);
 		rs->order[i] = i;
 	}
+	rs->remote_random = cc->remote_random;
 	if (cc->remote_random)
 		shuffle(rs->order, rs->alt_count);
 	remote_select(rs, 0);
@@ -520,9 +546,9 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 			       rs->label);
 			return -1;
 		}
-	} else if (have_global_tc) {
-		rs->initiator_key = ctx->initiator_key;
-		rs->responder_key = ctx->responder_key;
+	} else if (g->have_tc) {
+		rs->initiator_key = g->initiator_key;
+		rs->responder_key = g->responder_key;
 	} else {
 		logmsg("uvpn: %s: tls-crypt required (no global default)\n",
 		       rs->label);
@@ -541,8 +567,8 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 			return -1;
 		}
 	} else {
-		memcpy(rs->auth_user, g_auth_user, sizeof(rs->auth_user));
-		memcpy(rs->auth_pass, g_auth_pass, sizeof(rs->auth_pass));
+		memcpy(rs->auth_user, g->auth_user, sizeof(rs->auth_user));
+		memcpy(rs->auth_pass, g->auth_pass, sizeof(rs->auth_pass));
 	}
 
 	/* A server is always X.509 and verified by a CA or fingerprint.  A
@@ -562,6 +588,17 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 			logmsg("uvpn: %s: ca or peer-fingerprint is required\n",
 			       rs->label);
 			return -1;
+		}
+		rs->remote_cert_tls = a->remote_cert_tls_server;
+	} else {
+		/* a mesh peer is verified by its <peer>, never by these */
+		rs->ca_file = rs->ca_inline = NULL;
+		rs->fps = NULL;
+		rs->fp_count = 0;
+		/* and is shown the raw key, when there is one */
+		if (a->privkey_b64) {
+			rs->cert_file = rs->cert_inline = NULL;
+			rs->key_file = rs->key_inline = NULL;
 		}
 	}
 	return 0;
@@ -685,7 +722,7 @@ static void session_cfg_trust(const struct app_ctx *ctx, int remote,
 	}
 
 	/* only a server we pull from must prove it is a server */
-	cfg->remote_cert_tls_server = rs && a->remote_cert_tls_server;
+	cfg->remote_cert_tls_server = rs && rs->remote_cert_tls;
 	/* the raw key is the (global) mesh identity */
 	cfg->privkey_b64 = rs ? NULL : a->privkey_b64;
 	cfg->pubkey_b64 = rs ? NULL : a->pubkey_b64;
@@ -883,69 +920,6 @@ static int remote_connect(struct app_ctx *ctx, int r)
 	return 0;
 }
 
-/* Is remote @rs the same kind, name and alternatives (in order) as @cc?  The
- * key by which a reload matches a desired remote against a running one. */
-static bool remote_matches(const struct remote_slot *rs,
-			   const struct conn_creds *cc, bool server,
-			   const struct args *a)
-{
-	if (rs->server != server || rs->alt_count != cc->remote_count)
-		return false;
-	for (int i = 0; i < cc->remote_count; i++) {
-		struct remote_addr ra;
-
-		resolve_alt(&ra, &cc->remotes[i], cc->proto, a);
-		if (strcmp(ra.host, rs->alts[i].host) ||
-		    ra.port != rs->alts[i].port ||
-		    ra.proto != rs->alts[i].proto)
-			return false;
-	}
-
-	char label[80];
-
-	if (cc->name)
-		snprintf(label, sizeof(label), "%s", cc->name);
-	else
-		remote_label(label, sizeof(label), rs->alts[0].host,
-			     rs->alts[0].port);
-	return !strcmp(label, rs->label);
-}
-
-/* Add one initiated remote described by @cc at runtime: take a free slot,
- * resolve its (owned) credentials and connect.  No effect on existing
- * links. */
-static void reload_add_remote(struct app_ctx *ctx, const struct conn_creds *cc,
-			      bool server, const struct peer_id *pe, bool *keep)
-{
-	int idx = find_free_remote(ctx);
-
-	if (idx < 0) {
-		logmsg("uvpn: reload: remote table full, cannot add %s\n",
-		       cc->remotes[0].host);
-		return;
-	}
-
-	struct remote_slot *rs = &ctx->remotes[idx];
-
-	memset(rs, 0, sizeof(*rs));
-	if (setup_remote(ctx, rs, cc, server) < 0) {
-		memset(rs, 0, sizeof(*rs));
-		return;
-	}
-	remote_own_creds(rs);
-	if (pe) {
-		/* its strings live in the reload's (leaked) config buffer */
-		rs->peer = *pe;
-		rs->has_peer = true;
-	}
-	rs->used = true;
-	keep[idx] = true;
-
-	plogmsg(rs->label, "reload: added\n");
-	if (remote_connect(ctx, idx) < 0)
-		remote_retry(rs);
-}
-
 static bool fp_present(const uint8_t (*fps)[32], int n, const uint8_t *fp)
 {
 	for (int i = 0; i < n; i++)
@@ -957,6 +931,67 @@ static bool fp_present(const uint8_t (*fps)[32], int n, const uint8_t *fp)
 static bool str_eq_null(const char *a, const char *b)
 {
 	return a == b || (a && b && !strcmp(a, b));
+}
+
+/* Are links @x and @y the same: kind, name, alternatives (in order) and
+ * every credential they present or verify with (files by path, tls-crypt
+ * keys and auth-user-pass by content)?  The key by which a reload matches a
+ * desired link against a running one: any difference replaces it.  Its
+ * <peer>'s keys are not part of it: a changed one is revoked instead. */
+static bool link_same(const struct remote_slot *x, const struct remote_slot *y)
+{
+	if (x->server != y->server || x->has_peer != y->has_peer ||
+	    x->remote_random != y->remote_random || strcmp(x->label, y->label) ||
+	    x->alt_count != y->alt_count || x->fp_count != y->fp_count ||
+	    x->remote_cert_tls != y->remote_cert_tls)
+		return false;
+	/* fingerprints as a set (the parser refuses none twice) */
+	for (int i = 0; i < x->fp_count; i++)
+		if (!fp_present(y->fps, y->fp_count, x->fps[i]))
+			return false;
+	for (int i = 0; i < x->alt_count; i++)
+		if (strcmp(x->alts[i].host, y->alts[i].host) ||
+		    x->alts[i].port != y->alts[i].port ||
+		    x->alts[i].proto != y->alts[i].proto)
+			return false;
+	return str_eq_null(x->cert_file, y->cert_file) &&
+	       str_eq_null(x->cert_inline, y->cert_inline) &&
+	       str_eq_null(x->key_file, y->key_file) &&
+	       str_eq_null(x->key_inline, y->key_inline) &&
+	       str_eq_null(x->ca_file, y->ca_file) &&
+	       str_eq_null(x->ca_inline, y->ca_inline) &&
+	       !CRYPTO_memcmp(&x->initiator_key, &y->initiator_key,
+			      sizeof(x->initiator_key)) &&
+	       !CRYPTO_memcmp(&x->responder_key, &y->responder_key,
+			      sizeof(x->responder_key)) &&
+	       !strcmp(x->auth_user, y->auth_user) &&
+	       !strcmp(x->auth_pass, y->auth_pass);
+}
+
+/* Add link @link (set up from the reloaded config) at runtime: take a free
+ * slot, own copies of its credentials (its fingerprints may live in the
+ * parsed config) and connect.  No effect on existing links. */
+static void reload_add_remote(struct app_ctx *ctx,
+			      const struct remote_slot *link, bool *keep)
+{
+	int idx = find_free_remote(ctx);
+
+	if (idx < 0) {
+		logmsg("uvpn: reload: remote table full, cannot add %s\n",
+		       link->label);
+		return;
+	}
+
+	struct remote_slot *rs = &ctx->remotes[idx];
+
+	*rs = *link;
+	remote_own_creds(rs);
+	rs->used = true;
+	keep[idx] = true;
+
+	plogmsg(rs->label, "reload: added\n");
+	if (remote_connect(ctx, idx) < 0)
+		remote_retry(rs);
 }
 
 /* @pe (from the running config) is still trusted, with the same VPN IP
@@ -1029,81 +1064,87 @@ static void reload_trust(struct app_ctx *ctx, const struct args *na)
 	la->peer_count = na->peer_count;
 }
 
-/*
- * Re-read the configuration and apply the difference to the running topology:
- * remotes present only in the new config are added, remotes gone from it are
- * torn down (EXIT notify + per-session route/peer cleanup), and remotes present
- * in both (same alternatives) are left strictly untouched.  A parse failure
- * keeps the current topology intact.  Inbound trust is reconciled separately.
- * Runs in the poll-loop thread (the only safe mutation point), so no locking.
- */
-/* The links a config wants: the server of the bare remotes or
- * <connection> blocks, the <pull> blocks, then the <peer>s to dial (their
- * total is capped at MAX_REMOTES by the parser). */
+/* The links a config wants, each set up as it would run: the server of
+ * the bare remotes or <connection> blocks, the <pull> blocks, then the
+ * <peer>s to dial (their total is capped at MAX_REMOTES by the parser). */
 struct reload_plan {
-	struct conn_creds desired[MAX_REMOTES];
-	bool server[MAX_REMOTES];
+	struct remote_slot link[MAX_REMOTES];
 	const struct peer_id *peer[MAX_REMOTES]; /* a <peer> link's peer */
-	/* the config's own block (else NULL), which a link set up for good
-	 * must point into: desired[] is a copy */
-	const struct conn_creds *src[MAX_REMOTES];
 	bool add[MAX_REMOTES]; /* not running yet */
 	int n;
 };
 
 /*
- * Fill @p from the new config @na and match it against the running links:
- * an unchanged one is marked in @keep and left alone, but trusts its <peer>
- * as now configured (a changed key is revoked afterwards); any other desired
- * link is to be added.
+ * Fill @p with the links config @g wants.  The descriptors the links are
+ * set up from are the config's own or local ones, whose fingerprints no
+ * link keeps.  Returns 0, or -1 on a link that cannot be set up (logged).
  */
-static void reload_plan(struct app_ctx *ctx, const struct args *na,
-			struct reload_plan *p, bool *keep)
+static int plan_links(const struct link_globals *g, struct reload_plan *p)
 {
+	const struct args *a = g->a;
+	struct conn_creds cc;
+
 	memset(p, 0, sizeof(*p));
-	if (na->remote_count || na->connection_count) {
+	if (a->remote_count || a->connection_count) {
 		/* the server: every remote, bare or in a <connection>, is one
 		 * of its failover alternatives; it uses the global
 		 * credentials */
-		struct conn_creds *cc = &p->desired[p->n];
-
-		cc->remote_random = na->remote_random;
-		for (int i = 0; i < na->remote_count; i++)
-			cc->remotes[cc->remote_count++] = na->remotes[i];
-		for (int i = 0; i < na->connection_count; i++) {
-			const struct conn_creds *co = &na->connections[i];
+		memset(&cc, 0, sizeof(cc));
+		cc.remote_random = a->remote_random;
+		for (int i = 0; i < a->remote_count; i++)
+			cc.remotes[cc.remote_count++] = a->remotes[i];
+		for (int i = 0; i < a->connection_count; i++) {
+			const struct conn_creds *co = &a->connections[i];
 
 			for (int j = 0; j < co->remote_count; j++) {
 				struct remote_addr ra = co->remotes[j];
 
 				if (ra.proto == UVPN_PROTO_UNSET)
 					ra.proto = co->proto;
-				cc->remotes[cc->remote_count++] = ra;
+				cc.remotes[cc.remote_count++] = ra;
 			}
 		}
-		p->server[p->n++] = true;
+		if (setup_remote(g, &p->link[p->n++], &cc, true) < 0)
+			return -1;
 	}
-	for (int i = 0; i < na->pull_count; i++) {
-		p->desired[p->n] = na->pulls[i];
-		p->src[p->n] = &na->pulls[i];
-		p->server[p->n++] = true;
-	}
-	for (int i = 0; i < na->peer_count; i++) {
-		if (!na->peers[i].remote_count)
+	for (int i = 0; i < a->pull_count; i++)
+		if (setup_remote(g, &p->link[p->n++], &a->pulls[i], true) < 0)
+			return -1;
+	for (int i = 0; i < a->peer_count; i++) {
+		if (!peer_link(&a->peers[i], &cc))
 			continue; /* it dials us */
-		peer_link(&na->peers[i], &p->desired[p->n]);
-		p->peer[p->n++] = &na->peers[i];
-	}
 
+		struct remote_slot *rs = &p->link[p->n];
+
+		p->peer[p->n++] = &a->peers[i];
+		if (setup_remote(g, rs, &cc, false) < 0)
+			return -1;
+		rs->peer = a->peers[i];
+		rs->has_peer = true;
+	}
+	return 0;
+}
+
+/* Wipe the credentials @p's links hold */
+static void plan_wipe(struct reload_plan *p)
+{
+	OPENSSL_cleanse(p->link, sizeof(p->link));
+}
+
+/*
+ * Match the links @p wants against the running ones: an identical one is
+ * marked in @keep and left alone, but trusts its <peer> as now configured
+ * (a changed key is revoked afterwards); any other wanted link is to be
+ * added.
+ */
+static void plan_match(struct app_ctx *ctx, struct reload_plan *p, bool *keep)
+{
 	for (int d = 0; d < p->n; d++) {
 		p->add[d] = true;
 		for (int i = 0; i < MAX_REMOTES; i++) {
 			struct remote_slot *rs = &ctx->remotes[i];
 
-			if (!rs->used || keep[i] ||
-			    rs->has_peer != (p->peer[d] != NULL) ||
-			    !remote_matches(rs, &p->desired[d], p->server[d],
-					    ctx->args))
+			if (!rs->used || keep[i] || !link_same(rs, &p->link[d]))
 				continue;
 			if (p->peer[d])
 				rs->peer = *p->peer[d];
@@ -1114,49 +1155,165 @@ static void reload_plan(struct app_ctx *ctx, const struct args *na,
 	}
 }
 
-/* Fill the empty link table from the startup config (not connected yet).
- * Returns 0, or -1 on an invalid link (logged). */
-static int start_links(struct app_ctx *ctx)
+/* Fill the empty link table from the startup config @g (not connected
+ * yet).  Returns 0, or -1 on an invalid link (logged). */
+static int start_links(struct app_ctx *ctx, const struct link_globals *g)
 {
-	bool keep[MAX_REMOTES] = { false };
 	struct reload_plan p;
+	int ret = plan_links(g, &p);
 
-	reload_plan(ctx, ctx->args, &p, keep);
-	for (int d = 0; d < p.n; d++) {
-		struct remote_slot *rs = &ctx->remotes[d];
-		const struct conn_creds *cc = p.src[d] ? p.src[d] :
-							 &p.desired[d];
-
-		if (setup_remote(ctx, rs, cc, p.server[d]) < 0)
-			return -1;
-		if (p.peer[d]) {
-			rs->peer = *p.peer[d];
-			rs->has_peer = true;
+	if (ret == 0) {
+		for (int d = 0; d < p.n; d++) {
+			ctx->remotes[d] = p.link[d];
+			ctx->remotes[d].used = true;
 		}
-		rs->used = true;
+		ctx->remote_count = p.n;
 	}
-	ctx->remote_count = p.n;
-	return 0;
+	plan_wipe(&p);
+	return ret;
 }
 
+/* Wipe the secrets every link and the inbound side hold (on any exit) */
+static void links_wipe(struct app_ctx *ctx)
+{
+	for (int i = 0; i < MAX_REMOTES; i++) {
+		struct remote_slot *rs = &ctx->remotes[i];
+
+		OPENSSL_cleanse(rs->auth_user, sizeof(rs->auth_user));
+		OPENSSL_cleanse(rs->auth_pass, sizeof(rs->auth_pass));
+		OPENSSL_cleanse(&rs->initiator_key, sizeof(rs->initiator_key));
+		OPENSSL_cleanse(&rs->responder_key, sizeof(rs->responder_key));
+	}
+	OPENSSL_cleanse(&ctx->initiator_key, sizeof(ctx->initiator_key));
+	OPENSSL_cleanse(&ctx->responder_key, sizeof(ctx->responder_key));
+}
+
+/* Is every raw key of @a valid?  Logs the first that is not. */
+static bool keys_valid(const struct args *a)
+{
+	if (a->privkey_b64) {
+		EVP_PKEY *k = rawkey_privkey_from_b64(a->privkey_b64);
+
+		if (!k) {
+			logmsg("uvpn: privkey is not a valid base64 key\n");
+			return false;
+		}
+		EVP_PKEY_free(k);
+	}
+	for (int i = 0; i < a->peer_count; i++) {
+		EVP_PKEY *p;
+
+		if (a->peers[i].has_fp)
+			continue;
+		p = rawkey_pubkey_from_b64(a->peers[i].pubkey_b64);
+		if (!p) {
+			logmsg("uvpn: <peer> '%s': invalid base64 pubkey\n",
+			       a->peers[i].name);
+			return false;
+		}
+		EVP_PKEY_free(p);
+	}
+	return true;
+}
+
+/* A node-wide option a reload cannot apply (the listener, the tun and the
+ * mesh identity are set up once): its name, or NULL */
+static const char *reload_restart_option(const struct args *o,
+					 const struct args *n)
+{
+	if (!str_eq_null(o->dev, n->dev))
+		return "dev";
+	if (o->port != n->port)
+		return "port";
+	if (o->proto != n->proto)
+		return "proto";
+	if (o->tun_fd != n->tun_fd)
+		return "tun-fd";
+	if (!str_eq_null(o->local_vpn4, n->local_vpn4) ||
+	    !str_eq_null(o->peer_vpn4, n->peer_vpn4))
+		return "ifconfig";
+	if (!str_eq_null(o->local_vpn6, n->local_vpn6) ||
+	    !str_eq_null(o->peer_vpn6, n->peer_vpn6))
+		return "ifconfig-ipv6";
+	if (!str_eq_null(o->privkey_b64, n->privkey_b64) ||
+	    !str_eq_null(o->pubkey_b64, n->pubkey_b64))
+		return "privkey";
+	return NULL;
+}
+
+/* The node-wide options a reload applies to new sessions: timers, the
+ * redirect, and the identity inbound sessions present (links carry their
+ * own, compared like any credential) */
+static void reload_adopt_options(struct args *la, const struct args *na)
+{
+	la->keepalive_interval = na->keepalive_interval;
+	la->keepalive_timeout = na->keepalive_timeout;
+	la->reneg_sec = na->reneg_sec;
+	la->redirect_gw4 = na->redirect_gw4;
+	la->redirect_gw6 = na->redirect_gw6;
+	la->remote_cert_tls_server = na->remote_cert_tls_server;
+	la->cert_file = na->cert_file;
+	la->cert_inline = na->cert_inline;
+	la->key_file = na->key_file;
+	la->key_inline = na->key_inline;
+}
+
+/* Is session slot @s an inbound one, owned by no link? */
+static bool slot_inbound(const struct app_ctx *ctx, int s)
+{
+	for (int i = 0; i < MAX_REMOTES; i++)
+		if (ctx->remotes[i].used && ctx->remotes[i].slot == s)
+			return false;
+	return true;
+}
+
+/*
+ * Re-read the configuration and apply the difference to the running topology:
+ * links only in the new config are added, links gone from it or changed in
+ * any way (alternatives, name, credentials, inherited globals) are torn down
+ * (EXIT notify + per-session route/peer cleanup), and identical links are
+ * left strictly untouched.  A config that fails to parse or to set up, or
+ * changes a node-wide option only a restart applies, keeps the current
+ * topology intact.  Inbound trust is reconciled separately, and the other
+ * node-wide options apply to new sessions.
+ * Runs in the poll-loop thread (the only safe mutation point), so no locking.
+ */
 static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 {
 	struct args na;
+	struct link_globals ng;
+	struct reload_plan plan;
 
 	if (parse_args(argc, argv, &na) < 0) {
 		config_wipe_inline_creds(&na);
 		logmsg("uvpn: reload: config parse failed, keeping current topology\n");
 		return;
 	}
+	const char *opt = reload_restart_option(ctx->args, &na);
+
+	if (opt) {
+		config_wipe_inline_creds(&na);
+		logmsg("uvpn: reload: '%s' changed, which needs a restart: keeping current topology\n",
+		       opt);
+		return;
+	}
+	memset(&plan, 0, sizeof(plan));
+	if (!keys_valid(&na) || link_globals_load(&ng, &na) < 0 ||
+	    plan_links(&ng, &plan) < 0) {
+		OPENSSL_cleanse(&ng, sizeof(ng));
+		plan_wipe(&plan);
+		config_wipe_inline_creds(&na);
+		logmsg("uvpn: reload: invalid config, keeping current topology\n");
+		return;
+	}
 	logmsg("uvpn: reload: reconciling topology\n");
 
 	bool keep[MAX_REMOTES] = { false };
-	struct reload_plan plan;
 
-	reload_plan(ctx, &na, &plan, keep);
+	plan_match(ctx, &plan, keep);
 
-	/* Remotes no longer in the config: tear down without touching others,
-	 * before any addition (which might dial the same address). */
+	/* Links no longer wanted: tear down without touching others, before
+	 * any addition (which might dial the same address). */
 	bool removed_any = false;
 
 	for (int i = 0; i < MAX_REMOTES; i++) {
@@ -1169,17 +1326,32 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 			session_destroy(ctx, rs->slot, false);
 		ldco_socket_close(ctx->dco, rs->udp_sock);
 		remote_free_creds(rs);
-		memset(rs, 0, sizeof(*rs)); /* used = false */
+		OPENSSL_cleanse(rs, sizeof(*rs)); /* used = false */
 		removed_any = true;
 	}
 
 	for (int d = 0; d < plan.n; d++)
 		if (plan.add[d])
-			reload_add_remote(ctx, &plan.desired[d],
-					  plan.server[d], plan.peer[d], keep);
+			reload_add_remote(ctx, &plan.link[d], keep);
+	plan_wipe(&plan);
+
+	/* inbound <peer>s use the new global tls-crypt key: those secured
+	 * by the old one go */
+	if (CRYPTO_memcmp(&ctx->initiator_key, &ng.initiator_key,
+			  sizeof(ng.initiator_key)) ||
+	    CRYPTO_memcmp(&ctx->responder_key, &ng.responder_key,
+			  sizeof(ng.responder_key)))
+		for (int s = 0; s < MAX_SESSIONS; s++)
+			if (ctx->slots[s] && slot_inbound(ctx, s))
+				revoke_session(ctx, s, "tls-crypt key changed");
+	ctx->initiator_key = ng.initiator_key;
+	ctx->responder_key = ng.responder_key;
+	ctx->have_global_tc = ng.have_tc;
+	OPENSSL_cleanse(&ng, sizeof(ng));
 
 	/* Reconcile the trust set (add/revoke peers). */
 	reload_trust(ctx, &na);
+	reload_adopt_options((struct args *)ctx->args, &na);
 
 	/* added remotes copied their credentials; the rest never will */
 	config_wipe_inline_creds(&na);
@@ -1820,14 +1992,17 @@ static void reap_dead_conns(struct app_ctx *ctx)
 }
 
 /* ------------------------------------------------------------------ */
-/* auth-user-pass credentials (two lines: username, password)           */
-/* ------------------------------------------------------------------ */
-
-/* ------------------------------------------------------------------ */
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
 
-static int uvpn_run(int argc, char **argv)
+/*
+ * Engine entry point (the daemon's main(), and the embedders' restartable
+ * engine thread).  Credentials never outlive a run: each one loads its own
+ * into its links and wipes them on every exit path, so a profile without
+ * auth-user-pass can never send the previous profile's credentials to a
+ * different server.
+ */
+int uvpn_main(int argc, char **argv)
 {
 	struct args a;
 
@@ -1844,7 +2019,7 @@ static int uvpn_run(int argc, char **argv)
 		return tls_wrap_genkey_main();
 
 	logmsg("uvpn " UVPN_VERSION "+" UVPN_GIT
-	       " starting up — mesh OpenVPN control channel over DCO\n");
+	       " starting up — mesh OpenVPN-compatible control channel over DCO\n");
 
 	if (parse_args(argc, argv, &a) < 0) {
 		config_wipe_inline_creds(&a);
@@ -1855,36 +2030,14 @@ static int uvpn_run(int argc, char **argv)
 	/* Validate every raw key up front so an unparseable key is a clear
 	 * startup error, not a handshake that silently never authenticates.
 	 */
-	if (a.privkey_b64) {
-		EVP_PKEY *k = rawkey_privkey_from_b64(a.privkey_b64);
-
-		if (!k) {
-			logmsg("uvpn: privkey is not a valid base64 key\n");
-			return 1;
-		}
-		EVP_PKEY_free(k);
-	}
-	for (int i = 0; i < a.peer_count; i++) {
-		EVP_PKEY *p;
-
-		if (a.peers[i].has_fp)
-			continue;
-		p = rawkey_pubkey_from_b64(a.peers[i].pubkey_b64);
-		if (!p) {
-			logmsg("uvpn: <peer> '%s': invalid base64 pubkey\n",
-			       a.peers[i].name);
-			return 1;
-		}
-		EVP_PKEY_free(p);
+	if (!keys_valid(&a)) {
+		config_wipe_inline_creds(&a);
+		return 1;
 	}
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal); /* re-read config + apply topology delta */
-
-	if (auth_creds_load(a.auth_user_pass_file, a.auth_user_pass_inline,
-			    g_auth_user, g_auth_pass) < 0)
-		return 1;
 
 	if (a.tun_fd >= 0) {
 		/* Managed-tun mode: the embedder created (and configures)
@@ -1908,27 +2061,21 @@ static int uvpn_run(int argc, char **argv)
 	ctx.tcp_listen = NULL;
 	/* This instance's listener transport (the global --proto, default UDP) */
 	ctx.proto = a.proto != UVPN_PROTO_UNSET ? a.proto : UVPN_PROTO_UDP;
-	/* Load the global tls-crypt key (both directional variants).  It is
-	 * the server's, the <peer>s' and the default for <pull> blocks,
-	 * which may carry their own.  Loaded here (before the remote table)
-	 * so each remote can copy or fall back to it.
+	/* Load the global tls-crypt key (both directional variants) and
+	 * auth-user-pass.  The key is the server's, the <peer>s' and the
+	 * default for <pull> blocks, which may carry their own, and secures
+	 * inbound handshakes.
 	 */
-	bool have_global_tc = a.tls_crypt_file || a.tls_crypt_inline;
+	static struct link_globals g;
 
-	if (have_global_tc) {
-		int kret = a.tls_crypt_inline ?
-				   tls_wrap_key_load_both_mem(a.tls_crypt_inline,
-							      &ctx.initiator_key,
-							      &ctx.responder_key) :
-				   tls_wrap_key_load_both_auto(a.tls_crypt_file,
-							       &ctx.initiator_key,
-							       &ctx.responder_key);
-		if (kret < 0) {
-			logmsg("uvpn: failed to load tls-crypt key\n");
-			return 1;
-		}
+	if (link_globals_load(&g, &a) < 0) {
+		OPENSSL_cleanse(&g, sizeof(g));
+		config_wipe_inline_creds(&a);
+		return 1;
 	}
-	ctx.have_global_tc = have_global_tc;
+	ctx.initiator_key = g.initiator_key;
+	ctx.responder_key = g.responder_key;
+	ctx.have_global_tc = g.have_tc;
 	if (!inbound_enabled(&ctx))
 		logmsg("uvpn: no <peer> blocks: inbound peers are refused\n");
 
@@ -1937,8 +2084,14 @@ static int uvpn_run(int argc, char **argv)
 	 * tls-crypt key; <pull> blocks use their own, inheriting the globals
 	 * for any field they omit.
 	 */
-	if (start_links(&ctx) < 0)
+	int lret = start_links(&ctx, &g);
+
+	OPENSSL_cleanse(&g, sizeof(g));
+	if (lret < 0) {
+		links_wipe(&ctx);
+		config_wipe_inline_creds(&a);
 		return 1;
+	}
 	/* every remote now holds its own copy of its credentials */
 	config_wipe_inline_creds(&a);
 
@@ -1997,6 +2150,7 @@ static int uvpn_run(int argc, char **argv)
 	if (!ctx.dco) {
 		logmsg("uvpn: ldco_new(%s) failed: %s\n", a.dev,
 			strerror(errno));
+		links_wipe(&ctx);
 		return 1;
 	}
 
@@ -2242,26 +2396,8 @@ err_udp:
 	ctx.tcp_listen = NULL;
 err_dco:
 	ldco_free(ctx.dco);
+	links_wipe(&ctx);
 	return 0;
-}
-
-/*
- * Engine entry point (the daemon's main(), and the embedders' restartable
- * engine thread).  The global credentials never outlive a run: they are
- * wiped on entry (whatever a previous run left behind) and on every exit
- * path, so a profile without auth-user-pass can never send the previous
- * profile's credentials to a different server.
- */
-int uvpn_main(int argc, char **argv)
-{
-	OPENSSL_cleanse(g_auth_user, sizeof(g_auth_user));
-	OPENSSL_cleanse(g_auth_pass, sizeof(g_auth_pass));
-
-	int ret = uvpn_run(argc, argv);
-
-	OPENSSL_cleanse(g_auth_user, sizeof(g_auth_user));
-	OPENSSL_cleanse(g_auth_pass, sizeof(g_auth_pass));
-	return ret;
 }
 
 /* Embedding API (JNI bridge): ask the main loop to exit cleanly — sessions

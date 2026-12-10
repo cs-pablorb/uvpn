@@ -20,7 +20,7 @@
  * Transport protocol.  UNSET (the zero-initialised default) means "inherit":
  * a per-remote UNSET falls back to the global --proto, and a global UNSET
  * falls back to UDP.  TCP carries every packet (control and data) over one
- * byte stream with OpenVPN's 2-byte big-endian length prefix.
+ * byte stream with the protocol's 2-byte big-endian length prefix.
  */
 enum uvpn_proto {
 	UVPN_PROTO_UNSET = 0,
@@ -97,7 +97,7 @@ struct conn_creds {
  * Parsed configuration.
  *
  * Every credential can be given as a file path (cert_file, ...) or as
- * inline PEM/key material (cert_inline, ...) loaded from an OpenVPN-style
+ * inline PEM/key material (cert_inline, ...) loaded from an OpenVPN-compatible
  * <cert>...</cert> block in the config file.  Inline pointers reference
  * the config-file buffer, which stays alive for the process lifetime.
  */
@@ -141,8 +141,8 @@ struct args {
 	int keepalive_timeout;
 	int reneg_sec;
 	/* Locally-configured redirect-gateway: send the default route through
-	 * the tunnel without waiting for the server to push it (like stock
-	 * OpenVPN's client-side --redirect-gateway).  Reported to the embedder
+	 * the tunnel without waiting for the server to push it (like the stock
+	 * OpenVPN-compatible client-side --redirect-gateway).  Reported to the embedder
 	 * via platform_ops.redirect_gateway, same as a pushed one.
 	 */
 	bool redirect_gw4;
@@ -183,7 +183,7 @@ int parse_args(int argc, char **argv, struct args *a);
 void config_wipe_inline_creds(struct args *a);
 
 /*
- * config_load - parse an OpenVPN-style config file into @a.
+ * config_load - parse an OpenVPN-compatible config file into @a.
  *
  * One option per line (no "--" prefix), '#'/';' comments, and inline
  * blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>, <connection>
