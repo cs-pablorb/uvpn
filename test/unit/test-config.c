@@ -8,7 +8,10 @@
  */
 #define _GNU_SOURCE
 
+#include <pthread.h>
+
 #include "src/config.h"
+#include "src/log.h"
 #include "unit.h"
 
 #define FP_A                                                                  \
@@ -426,6 +429,55 @@ static void test_ifconfig_addresses(void)
 	       "ifconfig-ipv6: invalid IPv6 address '10.0.0.1'");
 }
 
+static void *log_other_thread(void *arg)
+{
+	(void)arg;
+	logmsg("from another thread\n");
+	return NULL;
+}
+
+static void test_log_capture(void)
+{
+	char buf[64];
+	pthread_t t;
+
+	unit_log_reset();
+	log_capture(buf, sizeof(buf));
+	logmsg("one %d\n", 1);
+	plogmsg("peer", "two\n");
+	CHECK(pthread_create(&t, NULL, log_other_thread, NULL) == 0);
+	pthread_join(t, NULL);
+	log_capture(NULL, 0);
+	CHECK(!strcmp(buf, "one 1\npeer: two\n"));
+	/* the other thread logged as usual, and so does this one now */
+	CHECK_LOG("from another thread");
+	logmsg("three\n");
+	CHECK_LOG("three");
+	CHECK(!strstr(buf, "three"));
+
+	/* truncated, never overrun */
+	char small[8];
+
+	memset(small, 'x', sizeof(small));
+	log_capture(small, 6);
+	logmsg("0123456789\n");
+	logmsg("more\n");
+	log_capture(NULL, 0);
+	CHECK(!strcmp(small, "01234") && small[6] == 'x');
+
+	/* a peer prefix longer than the buffer */
+	char big[32];
+	bool intact = true;
+
+	memset(big, 'x', sizeof(big));
+	log_capture(big, 6);
+	plogmsg("a-long-peer-name", "msg\n");
+	log_capture(NULL, 0);
+	for (size_t i = 6; i < sizeof(big); i++)
+		intact = intact && big[i] == 'x';
+	CHECK(intact && !strcmp(big, "a-lon"));
+}
+
 static void test_auth_needs_server(void)
 {
 	/* a mesh-only node never sends credentials */
@@ -580,6 +632,7 @@ int main(void)
 	RUN(test_refused_block_wiped);
 	RUN(test_old_mesh_config_hint);
 	RUN(test_ifconfig_addresses);
+	RUN(test_log_capture);
 	RUN(test_auth_needs_server);
 	RUN(test_connection_alternatives);
 	RUN(test_servers_and_mesh_together);
