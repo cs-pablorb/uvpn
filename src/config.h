@@ -55,6 +55,10 @@ struct conn_cfg {
 	 * certificate (keyUsage + EKU serverAuth), as in stock
 	 */
 	bool remote_cert_tls_server;
+	/* tls-groups: the key-exchange groups to offer; NULL = the hybrid
+	 * ML-KEM ones
+	 */
+	const char *tls_groups;
 	/* the wait for a server that does not answer; 0 = the handshake
 	 * window
 	 */

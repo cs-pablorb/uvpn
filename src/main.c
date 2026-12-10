@@ -231,6 +231,7 @@ struct remote_slot {
 	bool random; /* the peer has remote-random */
 	bool pull; /* a server we pull from */
 	bool remote_cert_tls; /* the server must prove it is one */
+	const char *tls_groups; /* NULL = the hybrid ML-KEM groups */
 	int poll_timeout; /* server-poll-timeout, seconds; 0 = none */
 	int slot; /* index into slots[], -1 when down */
 	int backoff; /* current reconnect backoff, seconds */
@@ -552,6 +553,7 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 	rs->udp_sock = NULL;
 	rs->pull = pe->pull;
 	rs->remote_cert_tls = c->remote_cert_tls_server;
+	rs->tls_groups = c->tls_groups;
 	rs->poll_timeout = pe->pull ? c->server_poll_timeout : 0;
 
 	rs->cert_inline = c->cert_inline;
@@ -566,6 +568,11 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 	if ((c->tls_crypt || c->tls_crypt_inline) && c->tls_crypt_v2) {
 		logmsg("uvpn: %s: use either tls-crypt or tls-crypt-v2\n",
 		       rs->label);
+		return -1;
+	}
+	if (c->tls_groups && session_check_groups(c->tls_groups) < 0) {
+		logmsg("uvpn: %s: tls-groups %s: not a list the TLS library takes\n",
+		       rs->label, c->tls_groups);
 		return -1;
 	}
 	if (c->tls_crypt_v2 && !pe->pull) {
@@ -736,6 +743,7 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.peer_fingerprint_count = cr ? cr->fp_count : top->fp_count,
 		/* only a server we pull from must prove it is a server */
 		.remote_cert_tls_server = rs && rs->remote_cert_tls,
+		.tls_groups = cr ? cr->tls_groups : top->tls_groups,
 		/* raw-key (mesh) auth is the instance's own; it cannot be
 		 * combined with <connection> credentials
 		 */
@@ -887,6 +895,7 @@ static bool remote_same(const struct remote_slot *a,
 	return !strcmp(a->label, b->label) && a->proto == b->proto &&
 	       a->pull == b->pull && a->random == b->random &&
 	       a->remote_cert_tls == b->remote_cert_tls &&
+	       str_same(a->tls_groups, b->tls_groups) &&
 	       a->poll_timeout == b->poll_timeout &&
 	       str_same(a->cert_file, b->cert_file) &&
 	       str_same(a->cert_inline, b->cert_inline) &&
@@ -1030,6 +1039,16 @@ static void reload_trust(struct app_ctx *ctx, const struct args *na)
 		}
 	}
 
+	/* the top's tls-groups, which inbound sessions use: they restart
+	 * with the new list (a remote's own was compared with its settings)
+	 */
+	if (!str_same(la->conn.tls_groups, na->conn.tls_groups)) {
+		for (int s = 0; s < MAX_SESSIONS; s++)
+			if (ctx->slots[s] && !ctx->slots[s]->cfg.is_initiator)
+				revoke_session(ctx, s, "tls-groups changed");
+		la->conn.tls_groups = na->conn.tls_groups;
+	}
+
 	memcpy(la->conn.fps, na->conn.fps, sizeof(la->conn.fps));
 	la->conn.fp_count = na->conn.fp_count;
 	memcpy(la->peers, na->peers, sizeof(la->peers));
@@ -1050,6 +1069,12 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 
 	if (parse_args(argc, argv, &na) < 0) {
 		logmsg("uvpn: reload: config parse failed, keeping current topology\n");
+		return;
+	}
+	if (na.conn.tls_groups && session_check_groups(na.conn.tls_groups) < 0) {
+		logmsg("uvpn: reload: tls-groups %s: not a list the TLS library takes, keeping current topology\n",
+		       na.conn.tls_groups);
+		config_wipe_inline_creds(&na);
 		return;
 	}
 	logmsg("uvpn: reload: reconciling topology\n");
@@ -1793,6 +1818,15 @@ static int uvpn_run(int argc, char **argv)
 
 	if (parse_args(argc, argv, &a) < 0) {
 		usage(argv[0]);
+		return 1;
+	}
+	/* the top's, for inbound and mesh sessions; a server's own is
+	 * checked with its other settings
+	 */
+	if (a.conn.tls_groups && session_check_groups(a.conn.tls_groups) < 0) {
+		logmsg("uvpn: tls-groups %s: not a list the TLS library takes\n",
+		       a.conn.tls_groups);
+		config_wipe_inline_creds(&a);
 		return 1;
 	}
 

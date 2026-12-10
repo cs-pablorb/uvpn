@@ -159,12 +159,16 @@ arrive in.
 chunks of `MAX_PKT_SIZE - 128` so that after tls-crypt and framing overhead the
 datagram still fits under a 1500-MTU link.
 
-**Key exchange is post-quantum only**, with no fallback or opt-out: every
-session runs TLS 1.3 restricted to the hybrid ML-KEM groups `X25519MLKEM768`
-and `SecP384r1MLKEM1024` (`TLS_PQ_GROUPS` in `session.c`). Classical groups,
-the P-256 hybrid and TLS 1.2 are refused, session tickets are off so every
-handshake runs a full key exchange, and the negotiated group is checked again
-once the handshake completes. Each handshake logs its TLS version and group.
+**Key exchange is post-quantum by default**: every session runs TLS 1.3 with
+the hybrid ML-KEM groups `X25519MLKEM768` and `SecP384r1MLKEM1024`
+(`TLS_PQ_GROUPS` in `session.c`). `tls-groups` replaces that list, as in
+stock, for instance to add `X25519` for a server without ML-KEM. Like the
+other settings for connecting it may be a server's own (`<peer>`,
+`<connection>`); inbound and mesh sessions use the top's. A session that ends
+on a group outside the hybrid ones logs a warning. TLS 1.2 is refused,
+session tickets are off so every handshake runs a full key exchange, and the
+negotiated group is checked against the offered list once the handshake
+completes. Each handshake logs its TLS version and group.
 
 **key_method_2** (`session.c`, `km2_write`/`km2_read`; `crypto.c`) is the stock
 OpenVPN framing: `[u32 0][u8 2]`, then `pre_master` (initiator only), two random

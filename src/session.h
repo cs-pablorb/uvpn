@@ -139,6 +139,11 @@ struct session_cfg {
 	/* Periodic data-channel key renegotiation (seconds; 0 = disabled) */
 	int reneg_sec;
 
+	/* The key-exchange groups to offer (tls-groups); NULL = the hybrid
+	 * ML-KEM ones.  A session on a group outside those is logged.
+	 */
+	const char *tls_groups;
+
 	/* Pull mode (--pull), for connecting to an OpenVPN server in
 	 * --mode server: after key_method_2 send PUSH_REQUEST and apply the
 	 * server's PUSH_REPLY (ifconfig, peer-id, cipher, route-gateway,
@@ -372,6 +377,11 @@ struct session {
  * Returns 0 on success, -1 on error.
  */
 int session_init(struct session *sess, const struct session_cfg *cfg);
+
+/* Whether @groups is a tls-groups list of plain group names the TLS
+ * library takes: 0, or -1
+ */
+int session_check_groups(const char *groups);
 
 /*
  * session_free - release all resources.

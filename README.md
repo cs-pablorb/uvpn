@@ -5,10 +5,11 @@
 > Its configuration, behaviour and wire features may change without notice.
 
 > [!IMPORTANT]
-> uvpn supports **only post-quantum key exchange**: TLS 1.3 with the hybrid
-> ML-KEM groups `X25519MLKEM768` or `SecP384r1MLKEM1024`. It cannot connect to
-> peers or servers that do not offer one of these groups, and there is no
-> option to fall back to a classical key exchange. Data-channel keys always
+> uvpn uses **post-quantum key exchange**: TLS 1.3 with the hybrid ML-KEM
+> groups `X25519MLKEM768` or `SecP384r1MLKEM1024`. A classical group, such as
+> X25519 for a server without ML-KEM, is offered only when `tls-groups` lists
+> it, which a server's own settings can do for that server alone; uvpn logs a
+> warning when a session uses one. Data-channel keys always
 > come from the TLS keying-material exporter (EKM); peers without EKM are
 > refused as well.
 
@@ -42,8 +43,9 @@ elsewhere.
 - Pushed addresses and routes, per-family `redirect-gateway`.
 - Managed-tun mode (`tun-fd`) for embedders that create the tun device
   themselves, such as Android.
-- **Post-quantum key exchange only**: TLS 1.3 with the hybrid ML-KEM groups
-  `X25519MLKEM768` or `SecP384r1MLKEM1024`; classical key exchange is refused.
+- **Post-quantum key exchange by default**: TLS 1.3 with the hybrid ML-KEM
+  groups `X25519MLKEM768` or `SecP384r1MLKEM1024`; a classical group only when
+  `tls-groups` lists it, per server, with a warning.
   Data keys always come from the TLS keying-material exporter (EKM).
 - OpenSSL 3.5 or later (default) or wolfSSL 5.9.4 or later as the TLS and
   crypto backend.

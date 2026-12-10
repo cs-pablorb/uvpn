@@ -117,6 +117,10 @@ void usage(const char *prog)
 		"  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n"
 		"  reneg-sec N                 renegotiate data keys every N\n"
 		"                              seconds (default 3600, 0 = off)\n"
+		"  tls-groups LIST             key-exchange groups to offer, by\n"
+		"                              name, ':'-separated (default: the hybrid\n"
+		"                              ML-KEM X25519MLKEM768:\n"
+		"                              SecP384r1MLKEM1024); others warn\n"
 		"  pull                        request and apply server-pushed\n"
 		"                              options (connect to OpenVPN\n"
 		"                              servers in --mode server); each\n"
@@ -370,6 +374,7 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		   !strcmp(opt, "cert") || !strcmp(opt, "key") ||
 		   !strcmp(opt, "ca") || !strcmp(opt, "peer-fingerprint") ||
 		   !strcmp(opt, "remote-cert-tls") ||
+		   !strcmp(opt, "tls-groups") ||
 		   !strcmp(opt, "server-poll-timeout") ||
 		   !strcmp(opt, "connect-timeout")) {
 		/* settings for connecting: the top's (see struct args) */
@@ -745,6 +750,8 @@ static int conn_item(struct conn_cfg *c, const char *what, const char *tag,
 		return add_fingerprint(c, what, val);
 	} else if (!strcmp(dir, "no-tls-crypt")) {
 		c->no_tls_crypt = true;
+	} else if (!strcmp(dir, "tls-groups")) {
+		c->tls_groups = val;
 	} else if (!strcmp(dir, "remote-cert-tls")) {
 		/* Only the server variant: uvpn connects to servers (pull)
 		 * and to mesh peers, never to clients it would vet this way.
@@ -801,6 +808,8 @@ static void conn_inherit(struct conn_cfg *c, const struct conn_cfg *base)
 		c->auth_user_pass_inline = base->auth_user_pass_inline;
 	}
 	c->remote_cert_tls_server |= base->remote_cert_tls_server;
+	if (!c->tls_groups)
+		c->tls_groups = base->tls_groups;
 	if (!c->server_poll_timeout)
 		c->server_poll_timeout = base->server_poll_timeout;
 	if (c->proto == UVPN_PROTO_UNSET)
