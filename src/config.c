@@ -76,7 +76,7 @@ void usage(const char *prog)
 		"  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n"
 		"                              optional peer VPN IPv4 for peers\n"
 		"                              that announce none (OpenVPN p2p)\n"
-		"  ifconfig-ipv6 VPN_IPV6 [PEER]  local VPN IPv6 (announced\n"
+		"  ifconfig-ipv6 VPN_IPV6[/BITS] [PEER[/BITS]]  local VPN IPv6 (announced\n"
 		"                              in-band); optional peer VPN IPv6\n"
 		"                              for peers that announce none\n"
 		"  keepalive INTERVAL TIMEOUT  data-channel keepalive (seconds)\n"
@@ -344,7 +344,14 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		a->pubkey_b64 = rest[0];
 		return 1;
 	} else if (!strcmp(opt, "ifconfig")) {
+		struct in_addr v4;
+
 		NEED(1);
+		if (inet_pton(AF_INET, rest[0], &v4) != 1) {
+			logmsg("config: ifconfig: invalid IPv4 address '%s'\n",
+			       rest[0]);
+			return -1;
+		}
 		a->local_vpn4 = rest[0];
 		/* Optional second address: the peer's VPN IPv4, as in OpenVPN's
 		 * p2p "--ifconfig local remote".  Static fallback for peers
@@ -358,7 +365,16 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		}
 		return 1;
 	} else if (!strcmp(opt, "ifconfig-ipv6")) {
+		struct in6_addr v6;
+
 		NEED(1);
+		/* a stock "addr/bits": uvpn routes each peer, the bits go */
+		rest[0][strcspn(rest[0], "/")] = '\0';
+		if (inet_pton(AF_INET6, rest[0], &v6) != 1) {
+			logmsg("config: ifconfig-ipv6: invalid IPv6 address '%s'\n",
+			       rest[0]);
+			return -1;
+		}
 		a->local_vpn6 = rest[0];
 		/* Optional second address: the peer's VPN IPv6 (OpenVPN p2p
 		 * "--ifconfig-ipv6 local remote").  Static fallback for peers
@@ -366,6 +382,8 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		 */
 		struct in6_addr dummy6;
 
+		if (nrest >= 2)
+			rest[1][strcspn(rest[1], "/")] = '\0';
 		if (nrest >= 2 && inet_pton(AF_INET6, rest[1], &dummy6) == 1) {
 			a->peer_vpn6 = rest[1];
 			return 2;

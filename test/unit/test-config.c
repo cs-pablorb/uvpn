@@ -410,6 +410,22 @@ static void test_old_mesh_config_hint(void)
 	CHECK(!unit_log_has("declare mesh peers"));
 }
 
+static void test_ifconfig_addresses(void)
+{
+	/* a stock /bits suffix goes: each peer is routed */
+	CHECK(parse(TC X509_ID "ca c\nifconfig 10.0.0.1\n"
+			       "ifconfig-ipv6 fd00::1/64 fd00::2/64\nremote h\n") == 0);
+	CHECK(!strcmp(A.local_vpn4, "10.0.0.1"));
+	CHECK(!strcmp(A.local_vpn6, "fd00::1"));
+	CHECK(!strcmp(A.peer_vpn6, "fd00::2"));
+	REJECT(TC X509_ID "ca c\nifconfig 10.0.0.256\nremote h\n",
+	       "ifconfig: invalid IPv4 address '10.0.0.256'");
+	REJECT(TC X509_ID "ca c\nifconfig 10.0.0.0/24\nremote h\n",
+	       "ifconfig: invalid IPv4 address '10.0.0.0/24'");
+	REJECT(TC X509_ID "ca c\nifconfig-ipv6 10.0.0.1\nremote h\n",
+	       "ifconfig-ipv6: invalid IPv6 address '10.0.0.1'");
+}
+
 static void test_auth_needs_server(void)
 {
 	/* a mesh-only node never sends credentials */
@@ -563,6 +579,7 @@ int main(void)
 	RUN(test_connection_no_credentials);
 	RUN(test_refused_block_wiped);
 	RUN(test_old_mesh_config_hint);
+	RUN(test_ifconfig_addresses);
 	RUN(test_auth_needs_server);
 	RUN(test_connection_alternatives);
 	RUN(test_servers_and_mesh_together);

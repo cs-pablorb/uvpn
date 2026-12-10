@@ -517,7 +517,7 @@ static void test_session_trust_keys_and_addresses(void)
 		      sizeof(cfg.wrap_key_initiator)));
 	CHECK(!memcmp(&cfg.wrap_key_responder, &C.remotes[b].responder_key,
 		      sizeof(cfg.wrap_key_responder)));
-	CHECK(!strcmp(cfg.local_vpn_ip6, "fd00::1/64"));
+	CHECK(!strcmp(cfg.local_vpn_ip6, "fd00::1"));
 	CHECK(!strcmp(cfg.static_peer_vpn4, "10.0.0.2"));
 	CHECK(!strcmp(cfg.static_peer_vpn6, "fd00::2"));
 
