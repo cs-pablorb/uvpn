@@ -184,6 +184,25 @@ static void test_setup_remote_requirements(void)
 	CHECK(setup_remote(&C, &rs, &cc, true) == 0);
 	CHECK(rs.fps == (const uint8_t(*)[32])cc.fps && rs.fp_count == 1);
 
+	/* a block's trust replaces the global one whole */
+	start(TC X509_ID "ca c\npeer-fingerprint " FP_A "\nremote h\n");
+	cc = (struct conn_creds){ .remotes = { { .host = "h" } },
+				  .remote_count = 1, .ca_file = "own" };
+	memset(&rs, 0, sizeof(rs));
+	CHECK(setup_remote(&C, &rs, &cc, true) == 0);
+	CHECK(!strcmp(rs.ca_file, "own") && !rs.fps && !rs.fp_count);
+	cc.ca_file = NULL;
+	cc.fp_count = 1;
+	memset(&rs, 0, sizeof(rs));
+	CHECK(setup_remote(&C, &rs, &cc, true) == 0);
+	CHECK(!rs.ca_file && !rs.ca_inline && rs.fp_count == 1);
+	CHECK(rs.fps == (const uint8_t(*)[32])cc.fps);
+	cc.fp_count = 0;
+	memset(&rs, 0, sizeof(rs));
+	CHECK(setup_remote(&C, &rs, &cc, true) == 0);
+	CHECK(!strcmp(rs.ca_file, "c") && rs.fp_count == 1);
+	CHECK(rs.fps == (const uint8_t(*)[32])A.fps);
+
 	/* and tls-crypt, the block's own or the global one */
 	start(TC X509_ID "ca c\nremote h\n");
 	A.tls_crypt_file = NULL;

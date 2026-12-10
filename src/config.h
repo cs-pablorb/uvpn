@@ -69,8 +69,10 @@ struct peer_id {
  * proto.
  * cert/key/ca may be given as a file path or as a nested inline PEM block
  * (<cert>...</cert> etc.; inline wins, as globally); either form overrides the
- * global default, and a field left unset inherits it.  All pointers reference
- * the config-file buffer (process lifetime).
+ * global default, and a field left unset inherits it, but for the trust: a
+ * block setting a ca or fingerprints uses only its own, and fingerprints
+ * then take precedence over the ca.  All pointers reference the config-file
+ * buffer (process lifetime).
  */
 struct conn_creds {
 	const char *name; /* <pull> 'name': its label in logs; NULL = none */
@@ -84,7 +86,7 @@ struct conn_creds {
 	const char *ca_file, *ca_inline;
 	const char *tls_crypt; /* file or base64; NULL = inherit global */
 	uint8_t fps[MAX_FPS][32];
-	int fp_count; /* 0 = inherit the global peer-fingerprints */
+	int fp_count; /* 0 and no ca = inherit the global trust */
 	/* this server's own auth-user-pass (file, or a nested inline block;
 	 * inline wins); both NULL = inherit the global credentials
 	 */

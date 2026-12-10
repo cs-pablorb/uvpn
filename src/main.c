@@ -497,17 +497,17 @@ static int setup_remote(struct app_ctx *ctx, struct remote_slot *rs,
 		rs->key_inline = a->key_inline;
 		rs->key_file = a->key_file;
 	}
-	if (cc->ca_inline || cc->ca_file) {
+	/* the server's trust is inherited whole: a block's own ca or
+	 * fingerprints replace both global ones (fingerprints would else
+	 * override its ca) */
+	if (cc->ca_inline || cc->ca_file || cc->fp_count) {
 		rs->ca_inline = cc->ca_inline;
 		rs->ca_file = cc->ca_inline ? NULL : cc->ca_file;
+		rs->fps = cc->fp_count ? cc->fps : NULL;
+		rs->fp_count = cc->fp_count;
 	} else {
 		rs->ca_inline = a->ca_inline;
 		rs->ca_file = a->ca_file;
-	}
-	if (cc->fp_count) {
-		rs->fps = cc->fps;
-		rs->fp_count = cc->fp_count;
-	} else {
 		rs->fps = a->fp_count ? a->fps : NULL;
 		rs->fp_count = a->fp_count;
 	}

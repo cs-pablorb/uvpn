@@ -91,7 +91,8 @@ void usage(const char *prog)
 		"one server, which uses the global credentials.  Each <pull>\n"
 		"block is one more server: its 'remote' lines, 'remote-random',\n"
 		"an optional 'name' and its own cert/key/ca/peer-fingerprint/\n"
-		"tls-crypt/auth-user-pass; omitted fields inherit the globals.\n"
+		"tls-crypt/auth-user-pass; omitted fields inherit the globals\n"
+		"(ca and peer-fingerprint together, as its trust).\n"
 		"\n"
 		"Mesh peers: one <peer> block each, holding a 'name', its 'pubkey'\n"
 		"(raw key) or 'peer-fingerprint' (certificate), optional 'remote'\n"
@@ -567,7 +568,7 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		/* <pull>: one more server, with an optional 'name', failover
 		 * 'remote's, 'remote-random' and the cert/key/ca/
 		 * peer-fingerprint/tls-crypt/auth-user-pass to use; omitted
-		 * fields inherit the global defaults.
+		 * fields inherit the global defaults (the trust as a whole).
 		 * <connection>: one failover alternative of the main server, as
 		 * in OpenVPN-compatible configs: its 'remote's and 'proto' only.
 		 * An unknown sub-directive or a missing 'remote' is a hard
