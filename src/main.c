@@ -290,6 +290,9 @@ struct app_ctx {
 	ldco_context_t *dco;
 	struct tls_wrap_key initiator_key, responder_key;
 	bool have_global_tc; /* the two keys above are loaded */
+	/* managed-tun: the tun's own address of each family (the static one,
+	 * else a placeholder), which servers' traffic is source-NAT'd from */
+	char tun_addr4[INET_ADDRSTRLEN], tun_addr6[INET6_ADDRSTRLEN];
 	/* the config buffers of applied reloads, which live state points
 	 * into: released on exit */
 	struct config_files kept[4];
@@ -789,6 +792,8 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.reneg_sec = ctx->args->reneg_sec,
 		.redirect_gw4 = ctx->args->redirect_gw4,
 		.redirect_gw6 = ctx->args->redirect_gw6,
+		.tun_addr4 = ctx->tun_addr4,
+		.tun_addr6 = ctx->tun_addr6,
 		.pre_activate = on_pre_activate,
 		.hook_arg = ctx,
 	};
@@ -1178,6 +1183,24 @@ static int start_links(struct app_ctx *ctx, const struct link_globals *g)
 	}
 	plan_wipe(&p);
 	return ret;
+}
+
+/*
+ * The managed tun's address of each family, which the embedder sets and
+ * pulled servers' traffic is source-NAT'd from: the static ifconfig /
+ * ifconfig-ipv6 one, which mesh peers see as is, else a fixed placeholder,
+ * never on a server's wire (192.0.0.8 is the RFC 7600 dummy address).
+ */
+#define UVPN_MT_PLACEHOLDER4 "192.0.0.8"
+#define UVPN_MT_PLACEHOLDER6 "fd00:6e:706e::1"
+
+static void tun_addrs(const struct args *a, char *v4, size_t n4, char *v6,
+		      size_t n6)
+{
+	snprintf(v4, n4, "%s", a->local_vpn4 ? a->local_vpn4 :
+					       UVPN_MT_PLACEHOLDER4);
+	snprintf(v6, n6, "%s", a->local_vpn6 ? a->local_vpn6 :
+					       UVPN_MT_PLACEHOLDER6);
 }
 
 /* Wipe the secrets every link and the inbound side hold (on any exit) */
@@ -2113,6 +2136,8 @@ int uvpn_main(int argc, char **argv)
 	ctx.initiator_key = g.initiator_key;
 	ctx.responder_key = g.responder_key;
 	ctx.have_global_tc = g.have_tc;
+	tun_addrs(&a, ctx.tun_addr4, sizeof(ctx.tun_addr4), ctx.tun_addr6,
+		  sizeof(ctx.tun_addr6));
 	if (!inbound_enabled(&ctx))
 		logmsg("uvpn: no <peer> blocks: inbound peers are refused\n");
 
@@ -2191,6 +2216,8 @@ int uvpn_main(int argc, char **argv)
 		config_release(&a);
 		return 1;
 	}
+	if (platform_is_managed_tun() && platform->tun_address)
+		platform->tun_address(a.dev, ctx.tun_addr4, ctx.tun_addr6);
 
 	/* Bind the listener for this instance's transport.  TCP and UDP use
 	 * different socket types, so exactly one of udp_sock / tcp_listen is
@@ -2217,6 +2244,12 @@ int uvpn_main(int argc, char **argv)
 	/* Local VPN address + link up (per-peer routes come later) */
 	if (configure_local_tun(&a) < 0)
 		goto err_udp;
+	/* An embedder's tun is set up on 'configured', which sessions fire:
+	 * with a static address it is complete now, before any peer is up,
+	 * and a node that only accepts peers needs it to. */
+	if (platform_is_managed_tun() && (a.local_vpn4 || a.local_vpn6) &&
+	    platform->configured)
+		platform->configured(a.dev);
 	logmsg("uvpn: tunnel %s is up (%s data plane)\n", a.dev, dco_backend_label());
 
 	/* Initiate a session per configured remote */

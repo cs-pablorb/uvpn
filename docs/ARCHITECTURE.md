@@ -579,11 +579,27 @@ callback, and a `socket_created` hook. The default implementation shells out to
 swaps in an implementation that reports configuration via log lines instead of
 touching the host, and forces the udco backend over the embedder's fd.
 
+An embedder's tun (Android's `VpnService`) carries one address per family and
+cannot source packets per route, so uvpn fixes which: the static `ifconfig` /
+`ifconfig-ipv6` address when there is one (a stock `/BITS` suffix is dropped at
+parse time: uvpn routes each peer), else a placeholder (`192.0.0.8`, the RFC
+7600 dummy address, and `fd00:6e:706e::1`). It reports both at startup, before
+anything else, through the `tun_address` platform op. The embedder installs
+those and turns every other reported address into a route. Mesh peers see the
+static address as is (with a static address of one family only, mesh traffic
+of the other family carries the placeholder); each pulled server's traffic is
+source-NAT'd from the tun's address to the address that server pushed
+(`ldco_peer_set_snat`, in `session.c`'s `session_apply_snat`), so servers stay
+independent of each other and of the mesh.
+
 Once a session's address, routes, and DNS are all reported, the `configured`
-one-shot fires (the signal an embedder establishes its tun on). Every 2s the
-poll loop sums per-peer tunnel-payload counters across active peers
-(`dco_get_peer_stats`) and reports them through `stats`. The standalone daemon
-ignores both; the Android JNI bridge forwards stats to the app UI.
+signal fires (the one an embedder (re-)establishes its tun on); with a static
+address it also fires at startup, with no peer up yet, so the tun exists
+before any peer connects and a node that only accepts peers works; and after a
+reload removed a link. Every 2s the poll loop sums per-peer tunnel-payload
+counters across active peers (`dco_get_peer_stats`) and reports them through
+`stats`. The standalone daemon ignores both; the Android JNI bridge forwards
+stats to the app UI.
 
 ## Wire compatibility and interop
 

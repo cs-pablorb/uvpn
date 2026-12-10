@@ -32,6 +32,7 @@ TESTS=(
     run-stock-config-test
     run-reorder-test
     run-managed-tun-test
+    run-managed-mesh-test
     run-auth-test
     run-authpending-test
     run-routed-subnet-test

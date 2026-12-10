@@ -824,43 +824,39 @@ static int peer_route(struct session *sess, bool add, const char *ip,
 /* ------------------------------------------------------------------ */
 
 /*
- * An embedder's tun (Android's VpnService) carries a single address and
- * cannot express a per-route source (unlike the daemon's `ip route ... src`),
- * so the OS sources every packet from that one address.  For a multi-server
- * pull session that means a server would drop our traffic (wrong inner
- * source).  So the tun uses a FIXED placeholder source address and EVERY
- * server's traffic is source-NAT'd from it to that server's own pushed address
- * (ldco_peer_set_snat): TX rewrites the source placeholder -> pushed, RX the
- * destination back.  A constant placeholder (never on the wire — SNAT rewrites
- * it away) makes all servers symmetric, so removing any one live leaves the
- * others intact.  MUST match the app's placeholder (UvpnVpnService
- * PLACEHOLDER_V4/V6); 192.0.0.8 is the RFC 7600 dummy address.  Only in
- * managed-tun mode — the daemon uses per-route src hints and ldco_peer_set_snat
- * is a no-op on the kernel backend.
+ * An embedder's tun (Android's VpnService) carries a single address per
+ * family and cannot express a per-route source (unlike the daemon's
+ * `ip route ... src`), so the OS sources every packet from that one address.
+ * For a pull session that means a server would drop our traffic (wrong inner
+ * source).  So EVERY server's traffic is source-NAT'd from the tun's address
+ * to that server's own pushed address (ldco_peer_set_snat): TX rewrites the
+ * source, RX the destination back.  The tun's address is the static
+ * (mesh) one when configured, which mesh peers then see as is, else a fixed
+ * placeholder (never on the wire): either way all servers are symmetric, so
+ * removing any one live leaves the others intact.  Only in managed-tun mode:
+ * the daemon uses per-route src hints and ldco_peer_set_snat is a no-op on
+ * the kernel backend.
  */
-#define UVPN_MT_PLACEHOLDER4 "192.0.0.8"
-#define UVPN_MT_PLACEHOLDER6 "fd00:6e:706e::1"
-
 static void session_apply_snat(struct session *sess)
 {
 	if (!platform_is_managed_tun())
 		return;
 
-	if (sess->addr4_pushed) {
-		struct in_addr ph, a;
+	if (sess->addr4_pushed && sess->cfg.tun_addr4) {
+		struct in_addr t, a;
 
-		if (inet_pton(AF_INET, UVPN_MT_PLACEHOLDER4, &ph) == 1 &&
+		if (inet_pton(AF_INET, sess->cfg.tun_addr4, &t) == 1 &&
 		    inet_pton(AF_INET, sess->pushed_addr4, &a) == 1)
 			ldco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
-					  AF_INET, &ph, &a);
+					  AF_INET, &t, &a);
 	}
-	if (sess->addr6_pushed) {
-		struct in6_addr ph, a;
+	if (sess->addr6_pushed && sess->cfg.tun_addr6) {
+		struct in6_addr t, a;
 
-		if (inet_pton(AF_INET6, UVPN_MT_PLACEHOLDER6, &ph) == 1 &&
+		if (inet_pton(AF_INET6, sess->cfg.tun_addr6, &t) == 1 &&
 		    inet_pton(AF_INET6, sess->pushed_addr6, &a) == 1)
 			ldco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
-					  AF_INET6, &ph, &a);
+					  AF_INET6, &t, &a);
 	}
 }
 

@@ -127,6 +127,10 @@ struct session_cfg {
 	const char *local_vpn_ip4;
 	const char *local_vpn_ip6;
 
+	/* managed-tun: the tun's own address of each family, which a
+	 * pulled server's traffic is source-NAT'd from */
+	const char *tun_addr4, *tun_addr6;
+
 	/* Static fallback for the peer's VPN IP (the optional second
 	 * --ifconfig / --ifconfig-ipv6 argument, OpenVPN p2p style): used
 	 * when the peer announces no IV_IPV4 / IV_IPV6, e.g. stock OpenVPN.

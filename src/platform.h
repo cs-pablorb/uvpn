@@ -79,10 +79,22 @@ struct platform_ops {
 	 */
 	void (*redirect_gateway)(const char *ifname, bool ipv4, bool ipv6);
 
-	/* one-shot per session: address/routes/DNS are all reported — the
-	 * signal an embedder establishes its device on
+	/* address/routes/DNS are all reported — the signal an embedder
+	 * (re-)establishes its device on: once per session, at startup when
+	 * there is a static address (no session up yet), and after a reload
+	 * removed a link
 	 */
 	void (*configured)(const char *ifname);
+
+	/* managed-tun, once at startup, before anything else is reported: the
+	 * one address of each family the embedder's device must carry — the
+	 * static ifconfig / ifconfig-ipv6 one, else a placeholder never
+	 * reported otherwise.  Every other address reported is a server's,
+	 * to be routed into the device, not added: uvpn source-NATs the
+	 * servers' traffic from these.  Optional (may be NULL).
+	 */
+	void (*tun_address)(const char *ifname, const char *v4,
+			    const char *v6);
 
 	/* one-shot per session: a summary of what THIS server pushed — its VPN
 	 * address(es), routes and DNS, as space-separated token strings (empty

@@ -1007,6 +1007,24 @@ static void test_keys_valid(void)
 	CHECK_LOG("<peer> 'k': invalid base64 pubkey");
 }
 
+static void test_tun_addrs(void)
+{
+	struct args a = { 0 };
+	char v4[INET_ADDRSTRLEN], v6[INET6_ADDRSTRLEN];
+
+	/* the placeholders, without a static address */
+	tun_addrs(&a, v4, sizeof(v4), v6, sizeof(v6));
+	CHECK(!strcmp(v4, "192.0.0.8") && !strcmp(v6, "fd00:6e:706e::1"));
+	/* the static ones, each family on its own */
+	a.local_vpn4 = "10.89.0.1";
+	tun_addrs(&a, v4, sizeof(v4), v6, sizeof(v6));
+	CHECK(!strcmp(v4, "10.89.0.1") && !strcmp(v6, "fd00:6e:706e::1"));
+	a.local_vpn6 = "fd89::1";
+	a.local_vpn4 = NULL;
+	tun_addrs(&a, v4, sizeof(v4), v6, sizeof(v6));
+	CHECK(!strcmp(v4, "192.0.0.8") && !strcmp(v6, "fd89::1"));
+}
+
 static void test_pull_remote_cert_tls_link(void)
 {
 	struct session_cfg cfg;
@@ -1073,6 +1091,7 @@ int main(void)
 	RUN(test_slot_inbound);
 	RUN(test_keys_valid);
 	RUN(test_links_wipe);
+	RUN(test_tun_addrs);
 	RUN(test_keep_config);
 	RUN(test_pull_remote_cert_tls_link);
 	return unit_done();
