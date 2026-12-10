@@ -447,7 +447,7 @@ static void auth_creds_parse(const char *text, char *user, char *pass)
 
 	if (!nl)
 		return;
-	size_t ulen = (size_t)(nl - text);
+	size_t ulen = strcspn(text, "\r\n"); /* a CRLF file, too */
 
 	if (ulen >= AUTH_USER_MAX)
 		ulen = AUTH_USER_MAX - 1;
