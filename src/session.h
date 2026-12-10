@@ -351,6 +351,11 @@ struct session {
 	 * for handshake-age timeouts
 	 */
 	time_t created_at;
+
+	/* first reached ACTIVE (0 before); rekeys keep it */
+	time_t up_since;
+	/* tunnel payload, refreshed by each stats poll */
+	uint64_t rx_bytes, tx_bytes;
 };
 
 /* ------------------------------------------------------------------ */

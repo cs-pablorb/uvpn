@@ -1146,6 +1146,8 @@ static int session_activate(struct session *sess)
 
 	sess->state = SESS_ACTIVE;
 	sess->keys_installed_at = now_secs();
+	if (!sess->up_since)
+		sess->up_since = sess->keys_installed_at;
 	trace("STATE: -> ACTIVE (keys installed, key_id %u)", sess->key_id);
 	if (sess->rekeying) {
 		sess->rekeying = false;

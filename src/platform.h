@@ -30,6 +30,27 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+enum platform_peer_state {
+	PLATFORM_PEER_DOWN,
+	PLATFORM_PEER_CONNECTING,
+	PLATFORM_PEER_UP,
+};
+
+/* One peer, as the embedder shows it.  The byte counters restart from 0
+ * when the peer reconnects (uptime restarts with them).
+ */
+struct platform_peer {
+	const char *name; /* display name, the same as in the log */
+	const char *remote; /* transport address, "host:port" */
+	const char *proto; /* "udp" or "tcp" */
+	enum platform_peer_state state;
+	bool server; /* a server we pull from, else a mesh peer */
+	bool redirect4, redirect6; /* default route(s) through this peer */
+	unsigned int uptime_secs; /* time UP */
+	unsigned int retry_secs; /* DOWN: time to the next attempt, 0 if none */
+	uint64_t rx_bytes, tx_bytes; /* tunnel payload while UP */
+};
+
 struct platform_ops {
 	/* bring the tunnel device up */
 	int (*link_up)(const char *ifname);
@@ -78,6 +99,12 @@ struct platform_ops {
 	 */
 	void (*stats)(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
 		      uint64_t tx_pkts);
+
+	/* periodic, with stats: every configured remote and every other live
+	 * session, in a stable order.  The array and its strings are valid
+	 * only during the call.  Optional (may be NULL).
+	 */
+	void (*peer_status)(const struct platform_peer *peers, int count);
 
 	/* a transport socket (UDP, TCP listener or connection) was created */
 	void (*socket_created)(int fd);

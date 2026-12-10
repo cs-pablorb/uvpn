@@ -250,6 +250,13 @@ done
     || { echo "[managed-tun] ERROR: no non-zero traffic counters reported"; exit 1; }
 echo "[managed-tun] Counters reported (rx_bytes=$rxb tx_bytes=$txb)."
 
+# the same poll reports the server's own state and counters
+line=$(grep "managed-tun: peer-status " "$CLI_LOG" | tail -1 || true)
+echo "$line" | grep -q "state=up server=1 " \
+    && ! echo "$line" | grep -q "rx_bytes=0 " \
+    || { echo "[managed-tun] ERROR: no peer-status up line: $line"; exit 1; }
+echo "[managed-tun] Peer status reported."
+
 # --- clean shutdown --------------------------------------------------- #
 echo
 echo "[managed-tun] --- Clean shutdown (SIGTERM) ---"

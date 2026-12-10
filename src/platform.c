@@ -216,6 +216,21 @@ static void mt_stats(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
 	       (unsigned long long)rx_pkts, (unsigned long long)tx_pkts);
 }
 
+static void mt_peer_status(const struct platform_peer *peers, int count)
+{
+	static const char *const state[] = { "down", "connecting", "up" };
+
+	for (int i = 0; i < count; i++) {
+		const struct platform_peer *p = &peers[i];
+
+		logmsg("managed-tun: peer-status %s remote=%s proto=%s state=%s server=%d redirect4=%d redirect6=%d uptime=%u retry=%u rx_bytes=%llu tx_bytes=%llu\n",
+		       p->name, p->remote, p->proto, state[p->state], p->server,
+		       p->redirect4, p->redirect6, p->uptime_secs,
+		       p->retry_secs, (unsigned long long)p->rx_bytes,
+		       (unsigned long long)p->tx_bytes);
+	}
+}
+
 static void mt_auth_pending(const char *peer, const char *extra,
 			    unsigned timeout_secs)
 {
@@ -234,6 +249,7 @@ static const struct platform_ops managed_tun_ops = {
 	.configured = mt_configured,
 	.server_info = mt_server_info,
 	.stats = mt_stats,
+	.peer_status = mt_peer_status,
 	.socket_created = mt_socket_created,
 	.auth_pending = mt_auth_pending,
 };

@@ -287,6 +287,7 @@ struct app_ctx {
 	 */
 	uint64_t stats_rx_bytes, stats_tx_bytes;
 	uint64_t stats_rx_pkts, stats_tx_pkts;
+	struct session *stats_sess; /* the session being polled */
 };
 
 static int find_free_slot(const struct app_ctx *ctx)
@@ -989,6 +990,84 @@ static void on_peer_stats(uint32_t peer_id, const struct ldco_peer_stats *st,
 	ctx->stats_tx_bytes += st->vpn_tx_bytes;
 	ctx->stats_rx_pkts += st->vpn_rx_packets;
 	ctx->stats_tx_pkts += st->vpn_tx_packets;
+	if (ctx->stats_sess) {
+		ctx->stats_sess->rx_bytes = st->vpn_rx_bytes;
+		ctx->stats_sess->tx_bytes = st->vpn_tx_bytes;
+	}
+}
+
+/* Fill @p from session @s (NULL when the remote has none) */
+static void peer_from_session(struct platform_peer *p, const struct session *s,
+			      time_t now)
+{
+	if (!s)
+		return;
+	p->name = s->peer_name;
+	p->proto = s->cfg.tcp ? "tcp" : "udp";
+	p->server = s->cfg.pull;
+	p->redirect4 = s->redirect_gw4 && s->addr4_pushed;
+	p->redirect6 = s->redirect_gw6 && s->addr6_pushed;
+	if (session_has_keys(s)) {
+		p->state = PLATFORM_PEER_UP;
+		p->uptime_secs = now > s->up_since ? now - s->up_since : 0;
+		p->rx_bytes = s->rx_bytes;
+		p->tx_bytes = s->tx_bytes;
+	} else {
+		p->state = PLATFORM_PEER_CONNECTING;
+	}
+}
+
+/* Report every configured remote, then every session not tied to one */
+static void report_peer_status(struct app_ctx *ctx, time_t now)
+{
+	struct platform_peer peers[MAX_REMOTES + MAX_SESSIONS];
+	char remote[MAX_SESSIONS][INET6_ADDRSTRLEN + 10];
+	int n = 0;
+
+	if (!platform->peer_status)
+		return;
+
+	for (int i = 0; i < MAX_REMOTES; i++) {
+		const struct remote_slot *rs = &ctx->remotes[i];
+		struct platform_peer *p;
+
+		if (!rs->used)
+			continue;
+		p = &peers[n++];
+		*p = (struct platform_peer){
+			.name = rs->label,
+			.remote = rs->label,
+			.proto = rs->proto == UVPN_PROTO_TCP ? "tcp" : "udp",
+			.state = PLATFORM_PEER_DOWN,
+			.server = ctx->args->pull,
+		};
+		if (rs->slot >= 0)
+			peer_from_session(p, ctx->slots[rs->slot], now);
+		else if (rs->retry_at > now)
+			p->retry_secs = rs->retry_at - now;
+	}
+
+	for (int i = 0; i < MAX_SESSIONS; i++) {
+		const struct session *s = ctx->slots[i];
+		char host[INET6_ADDRSTRLEN], port[8];
+		struct platform_peer *p;
+
+		if (!s || slot_of_remote(ctx, i) >= 0)
+			continue;
+		p = &peers[n++];
+		*p = (struct platform_peer){ .remote = "" };
+		peer_from_session(p, s, now);
+		if (getnameinfo((const struct sockaddr *)&s->cfg.peer_addr,
+				s->cfg.peer_addrlen, host, sizeof(host), port,
+				sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
+			snprintf(remote[i], sizeof(remote[i]),
+				 strchr(host, ':') ? "[%s]:%s" : "%s:%s", host,
+				 port);
+			p->remote = remote[i];
+		}
+	}
+
+	platform->peer_status(peers, n);
 }
 
 /* "udco" when the data plane runs in userspace, "kernel" otherwise.  Reliable
@@ -1873,16 +1952,19 @@ static int uvpn_run(int argc, char **argv)
 				struct session *s = ctx.slots[i];
 
 				if (s && session_has_keys(s)) {
+					ctx.stats_sess = s;
 					ldco_get_peer_stats(ctx.dco,
 							   s->cfg.dco_peer_id);
 					any = true;
 				}
 			}
+			ctx.stats_sess = NULL;
 			if (any)
 				platform->stats(ctx.stats_rx_bytes,
 						ctx.stats_tx_bytes,
 						ctx.stats_rx_pkts,
 						ctx.stats_tx_pkts);
+			report_peer_status(&ctx, now);
 		}
 
 		/* Reap TCP sessions whose connection died (socket_closed
