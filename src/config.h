@@ -39,14 +39,21 @@ struct remote_addr {
 };
 
 /*
- * A trusted peer in raw-key (WireGuard-style) authentication: its public
- * key (base64 DER SPKI) and the local name to identify it by — the role a
- * certificate's common name would play.  Both point into the config-file
- * buffer (or argv), which lives for the process lifetime.
+ * A trusted mesh peer (<peer> block): its public key (base64 DER SPKI, for
+ * raw-key authentication) or its certificate's SHA-256 fingerprint, and the
+ * local name to identify it by — the role a certificate's common name would
+ * play.  Strings point into the config-file buffer (or argv), which lives
+ * for the process lifetime.
  */
 struct peer_id {
 	const char *name;
+	/* exactly one: its raw public key, or its certificate fingerprint */
 	const char *pubkey_b64;
+	uint8_t fp[32];
+	bool has_fp;
+	/* where to dial it: failover alternatives; none = it dials us */
+	struct remote_addr remotes[MAX_ALTS];
+	int remote_count;
 	/* optional 'vpn-ip' pins (validated literals; NULL = none): the
 	 * only VPN IPs this peer may claim, one per family
 	 */
@@ -115,9 +122,9 @@ struct args {
 	const char *ca_file, *ca_inline;
 	uint8_t fps[MAX_FPS][32];
 	int fp_count;
-	/* Raw-key (WireGuard-style) authentication: our own Ed25519 keypair
-	 * (base64) and the table of trusted peers.  Setting privkey selects
-	 * raw-key mode, mutually exclusive with cert/key/ca/peer-fingerprint.
+	/* Mesh: our raw Ed25519 keypair (base64; presented to mesh peers in
+	 * place of cert/key, which then serve only the servers) and the table
+	 * of trusted <peer>s.
 	 */
 	const char *privkey_b64;
 	const char *pubkey_b64;

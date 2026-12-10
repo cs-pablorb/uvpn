@@ -477,10 +477,12 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				return -1;
 		}
 	} else if (!strcmp(tag, "peer")) {
-		/* A trusted peer for raw-key authentication.  The block body
-		 * holds 'name' and 'pubkey' sub-directives (one per line); an
-		 * unknown sub-directive or a missing field is a hard error
-		 * (silently dropping a peer key is security-relevant).
+		/* A trusted mesh peer.  The block body holds a 'name' and
+		 * either a 'pubkey' (raw-key) or a 'peer-fingerprint' (X.509),
+		 * plus optional 'vpn-ip' pins and failover 'remote's to dial
+		 * it at, one sub-directive per line; an unknown sub-directive
+		 * or a missing field is a hard error (silently dropping a peer
+		 * key is security-relevant).
 		 */
 		if (a->peer_count >= MAX_PEERS) {
 			logmsg("config: too many <peer> blocks (max %d)\n",
@@ -495,6 +497,10 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		     l = strtok_r(NULL, "\n", &save)) {
 			while (isspace((unsigned char)*l))
 				l++;
+			/* and trailing whitespace, a CR included */
+			for (size_t ll = strlen(l);
+			     ll && isspace((unsigned char)l[ll - 1]);)
+				l[--ll] = '\0';
 			if (*l == '\0' || *l == '#' || *l == ';')
 				continue;
 
@@ -513,15 +519,30 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				pe->name = val;
 			else if (!strcmp(l, "pubkey"))
 				pe->pubkey_b64 = val;
-			else if (!strcmp(l, "vpn-ip")) {
+			else if (!strcmp(l, "peer-fingerprint")) {
+				if (pe->has_fp ||
+				    parse_fingerprint(val, pe->fp) < 0) {
+					logmsg("config: <peer>: bad or duplicate peer-fingerprint '%s'\n",
+					       val);
+					return -1;
+				}
+				pe->has_fp = true;
+			} else if (!strcmp(l, "remote")) {
+				if (pe->remote_count >= MAX_ALTS) {
+					logmsg("config: <peer>: too many remotes (max %d)\n",
+					       MAX_ALTS);
+					return -1;
+				}
+				if (parse_block_remote(
+					    val, &pe->remotes[pe->remote_count],
+					    tag) < 0)
+					return -1;
+				pe->remote_count++;
+			} else if (!strcmp(l, "vpn-ip")) {
 				/* pin the VPN IP this peer may claim (one per
-				 * family); see vpn_claim_resolve() */
-				char *end = val + strlen(val);
+				 * family) */
 				uint8_t buf[16];
 
-				while (end > val &&
-				       isspace((unsigned char)end[-1]))
-					*--end = '\0';
 				if (inet_pton(AF_INET, val, buf) == 1 &&
 				    !pe->vpn_ip4) {
 					pe->vpn_ip4 = val;
@@ -539,9 +560,10 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				return -1;
 			}
 		}
-		if (!pe->name || !*pe->name || !pe->pubkey_b64 ||
-		    !*pe->pubkey_b64) {
-			logmsg("config: <peer> requires both 'name' and 'pubkey'\n");
+		bool has_pub = pe->pubkey_b64 && *pe->pubkey_b64;
+
+		if (!pe->name || !*pe->name || has_pub == pe->has_fp) {
+			logmsg("config: <peer> requires a 'name' and either a 'pubkey' or a 'peer-fingerprint'\n");
 			return -1;
 		}
 		a->peer_count++;
@@ -948,9 +970,28 @@ int parse_args(int argc, char **argv, struct args *a)
 		logmsg("uvpn: bare 'remote' and <connection> blocks cannot be combined\n");
 		return -1;
 	}
-	if (a->remote_count + a->connection_count + a->pull_count >
-	    MAX_REMOTES) {
-		logmsg("uvpn: too many remotes and <pull> blocks (max %d)\n",
+	int dialed = a->remote_count + a->connection_count + a->pull_count;
+
+	for (int i = 0; i < a->peer_count; i++) {
+		const char *n = a->peers[i].name;
+
+		/* the session identity it becomes is at most 63 characters */
+		if (strlen(n) >= 64 || strpbrk(n, " \t")) {
+			logmsg("uvpn: <peer> name '%s': must be 1-63 characters without spaces\n",
+			       n);
+			return -1;
+		}
+		if (a->peers[i].remote_count)
+			dialed++;
+		for (int j = 0; j < i; j++)
+			if (!strcmp(a->peers[j].name, a->peers[i].name)) {
+				logmsg("uvpn: duplicate <peer> name '%s'\n",
+				       a->peers[i].name);
+				return -1;
+			}
+	}
+	if (dialed > MAX_REMOTES) {
+		logmsg("uvpn: too many remotes, <pull> and dialed <peer> blocks (max %d)\n",
 		       MAX_REMOTES);
 		return -1;
 	}
@@ -980,21 +1021,16 @@ int parse_args(int argc, char **argv, struct args *a)
 	 * with no bare remote the global cert/key/ca/tls-crypt may be partial
 	 * or absent here.
 	 */
+	/* <peer>s, dialed or dialing us, use the global tls-crypt key */
+	if (a->peer_count && !a->tls_crypt_file && !a->tls_crypt_inline) {
+		logmsg("uvpn: tls-crypt is required\n");
+		return -1;
+	}
 	if (a->privkey_b64) {
-		/* Raw-key (WireGuard-style) mesh mode: mutually exclusive with
-		 * the X.509 credentials and with <connection>/<pull> blocks;
-		 * needs our pubkey plus at least one trusted <peer>.
+		/* Raw-key (WireGuard-style) mesh identity: needs our pubkey
+		 * plus at least one trusted <peer>.  Any X.509 credentials are
+		 * for the servers, which never see the raw key.
 		 */
-		if (a->connection_count || a->pull_count) {
-			logmsg("uvpn: <connection> and <pull> blocks cannot be combined with raw-key mode\n");
-			return -1;
-		}
-		if (a->cert_file || a->cert_inline || a->key_file ||
-		    a->key_inline || a->ca_file || a->ca_inline ||
-		    a->fp_count) {
-			logmsg("uvpn: privkey (raw-key mode) is mutually exclusive with cert/key/ca/peer-fingerprint\n");
-			return -1;
-		}
 		if (!a->pubkey_b64) {
 			logmsg("uvpn: privkey requires pubkey\n");
 			return -1;
@@ -1007,6 +1043,12 @@ int parse_args(int argc, char **argv, struct args *a)
 			logmsg("uvpn: tls-crypt is required\n");
 			return -1;
 		}
+	} else if (a->peer_count &&
+		   ((!a->cert_file && !a->cert_inline) ||
+		    (!a->key_file && !a->key_inline))) {
+		/* the mesh identity presented to every <peer> */
+		logmsg("uvpn: <peer> blocks need privkey/pubkey or cert/key\n");
+		return -1;
 	} else if (a->remote_count ||
 		   (a->connection_count == 0 && a->pull_count == 0)) {
 		/* X.509 mode with bare remotes, or only listening: the single
@@ -1021,8 +1063,9 @@ int parse_args(int argc, char **argv, struct args *a)
 			logmsg("uvpn: cert and key (or privkey) are required\n");
 			return -1;
 		}
-		if (!a->ca_file && !a->ca_inline && a->fp_count == 0) {
-			logmsg("uvpn: one of ca or peer-fingerprint is required\n");
+		if (!a->ca_file && !a->ca_inline && a->fp_count == 0 &&
+		    a->peer_count == 0) {
+			logmsg("uvpn: one of ca, peer-fingerprint or <peer> is required\n");
 			return -1;
 		}
 	}

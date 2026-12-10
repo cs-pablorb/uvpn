@@ -531,7 +531,7 @@ static bool addr_is(int af, const void *addr, const char *str)
  * another peer's address).
  *
  * - never a non-unicast/special address, nor one of our own;
- * - raw-key mode: if the matched <peer> pins its VPN IP(s) ('vpn-ip'),
+ * - if the matched <peer> pins its VPN IP(s) ('vpn-ip'),
  *   the pins are authoritative (WireGuard AllowedIPs style): a claim must
  *   equal the pin of its family, a family without a pin cannot be
  *   claimed, and a pinned address the peer does not announce is adopted.
@@ -560,11 +560,14 @@ static int vpn_claim_resolve(struct session *sess, struct vpn_claim *c)
 
 	const struct peer_id *pe = NULL;
 
-	if (sess->rawkey_mode && sess->matched_peer_name[0])
-		for (int i = 0; i < sess->cfg.peer_count; i++)
+	if (sess->matched_peer_name[0])
+		for (int i = 0;
+		     sess->cfg.peer_count && i < *sess->cfg.peer_count; i++)
 			if (!strcmp(sess->cfg.peers[i].name,
-				    sess->matched_peer_name))
+				    sess->matched_peer_name)) {
 				pe = &sess->cfg.peers[i];
+				break;
+			}
 	if (!pe || (!pe->vpn_ip4 && !pe->vpn_ip6))
 		return 0; /* nothing pinned */
 
@@ -782,11 +785,12 @@ static int km2_read(struct session *sess)
  * Failures are tolerated (duplicate add, already-gone delete): they are
  * logged but never fail the session.
  *
- * When the session has a server-pushed address (pull mode), pin the
- * same-family one as the route's source: the device may carry one
- * address per pulled server, and without the hint the kernel would
- * pick the first one — possibly another server's — which that server
- * then drops as a bad source.  `ip` auto-detects the family from the
+ * Pin the session's own same-family address as the route's source: a
+ * server-pushed one (pull mode), else our static mesh one.  The device may
+ * carry one address per pulled server next to the mesh one, and without
+ * the hint the kernel would pick the first one — possibly another
+ * server's — which the peer then drops as a bad source.  `ip` auto-detects
+ * the family from the
  * address, so the one command serves both v4 (prefix 32) and v6 (128).
  */
 static int peer_route(struct session *sess, bool add, const char *ip,
@@ -798,9 +802,9 @@ static int peer_route(struct session *sess, bool add, const char *ip,
 		const char *psrc =
 			(prefix == 128) ?
 				(sess->addr6_pushed ? sess->pushed_addr6 :
-						      NULL) :
+						      sess->cfg.local_vpn_ip6) :
 				(sess->addr4_pushed ? sess->pushed_addr4 :
-						      NULL);
+						      sess->cfg.local_vpn_ip4);
 		/* host route to the peer's own VPN address: on-link, no
 		 * gateway (the peer is directly reachable on the tun)
 		 */
@@ -1716,8 +1720,45 @@ static int verify_peer_ca_cb(int preverify_ok, X509_STORE_CTX *ctx)
 /* TLS peer raw public-key verification callback (WireGuard-style)       */
 /* ------------------------------------------------------------------ */
 
-static int verify_peer_rawkey_cb(int preverify_ok __attribute__((unused)),
-				 X509_STORE_CTX *ctx)
+/*
+ * Accept the peer's leaf @cert if it matches ANY configured <peer> — by its
+ * public key or its certificate fingerprint — and adopt that peer's name as
+ * this session's identity.  Returns 1 if accepted, else 0 (a certificate
+ * matching no <peer> is logged).
+ */
+static int peer_entry_accept(struct session *sess, X509 *cert)
+{
+	uint8_t digest[32];
+	unsigned int dlen = sizeof(digest);
+
+	if (!cert || !X509_digest(cert, EVP_sha256(), digest, &dlen) ||
+	    dlen != 32)
+		return 0;
+
+	for (int i = 0; sess->cfg.peer_count && i < *sess->cfg.peer_count;
+	     i++) {
+		const struct peer_id *pe = &sess->cfg.peers[i];
+		bool ok = pe->has_fp ?
+			CRYPTO_memcmp(digest, pe->fp, 32) == 0 :
+			rawkey_cert_pubkey_matches(cert, pe->pubkey_b64) == 1;
+
+		if (!ok)
+			continue;
+		snprintf(sess->matched_peer_name,
+			 sizeof(sess->matched_peer_name), "%s", pe->name);
+		if (pe->has_fp) {
+			memcpy(sess->matched_fp, digest, 32);
+			sess->matched_fp_set = true;
+		}
+		return 1;
+	}
+
+	plogmsg(sess->peer_name, "peer matches no configured <peer>\n");
+	return 0;
+}
+
+static int verify_peer_entry_cb(int preverify_ok __attribute__((unused)),
+				X509_STORE_CTX *ctx)
 {
 	/* We only care about the leaf certificate (depth 0) */
 	if (X509_STORE_CTX_get_error_depth(ctx) != 0)
@@ -1731,24 +1772,7 @@ static int verify_peer_rawkey_cb(int preverify_ok __attribute__((unused)),
 	if (!sess)
 		return 0;
 
-	X509 *cert = X509_STORE_CTX_get_current_cert(ctx);
-
-	/* Accept if the presented public key matches ANY configured <peer>,
-	 * and adopt that peer's name as this session's identity.
-	 */
-	for (int i = 0; i < sess->cfg.peer_count; i++) {
-		if (rawkey_cert_pubkey_matches(cert,
-					       sess->cfg.peers[i].pubkey_b64) == 1) {
-			snprintf(sess->matched_peer_name,
-				 sizeof(sess->matched_peer_name), "%s",
-				 sess->cfg.peers[i].name);
-			return 1;
-		}
-	}
-
-	plogmsg(sess->peer_name,
-		"peer public key matches no configured <peer>\n");
-	return 0;
+	return peer_entry_accept(sess, X509_STORE_CTX_get_current_cert(ctx));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1968,25 +1992,13 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 	SSL_CTX_set_num_tickets(sess->ssl_ctx, 0);
 	SSL_CTX_set_options(sess->ssl_ctx, SSL_OP_NO_TICKET);
 
+	/* Our identity: a raw Ed25519 key (WireGuard-style), or a certificate
+	 * and key (inline PEM wins over a path) */
 	if (cfg->privkey_b64) {
-		/* Raw-key (WireGuard-style) mode; the two modes do not
-		 * interoperate.
-		 */
 		sess->rawkey_mode = true;
 		if (use_rawkey(sess->ssl_ctx, cfg) < 0)
 			goto err;
-		SSL_CTX_set_verify(sess->ssl_ctx,
-				   SSL_VERIFY_PEER |
-					   SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-				   verify_peer_rawkey_cb);
-
-		if (session_ssl_new(sess) < 0)
-			goto err;
-		return 0;
-	}
-
-	/* Load certificate and private key (inline PEM wins over a path) */
-	if (cfg->cert_inline) {
+	} else if (cfg->cert_inline) {
 		if (use_cert_inline(sess->ssl_ctx, cfg->cert_inline) < 0)
 			goto err;
 	} else if (cfg->cert_file &&
@@ -1995,7 +2007,9 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 		ERR_print_errors_fp(stderr);
 		goto err;
 	}
-	if (cfg->key_inline) {
+	if (cfg->privkey_b64) {
+		/* loaded with the certificate above */
+	} else if (cfg->key_inline) {
 		if (use_key_inline(sess->ssl_ctx, cfg->key_inline) < 0)
 			goto err;
 	} else if (cfg->key_file &&
@@ -2005,8 +2019,14 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 		goto err;
 	}
 
-	/* Peer verification */
-	if (cfg->peer_fingerprint_count > 0) {
+	/* Peer verification: against the <peer> list when given (mesh), else
+	 * the peer-fingerprints or the CA */
+	if (cfg->peer_count && *cfg->peer_count > 0) {
+		SSL_CTX_set_verify(sess->ssl_ctx,
+				   SSL_VERIFY_PEER |
+					   SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+				   verify_peer_entry_cb);
+	} else if (cfg->peer_fingerprint_count > 0) {
 		/* Custom fingerprint-based verification: no CA needed */
 		SSL_CTX_set_verify(sess->ssl_ctx,
 				   SSL_VERIFY_PEER |
@@ -2281,12 +2301,12 @@ static void drive_state_machine(struct session *sess)
 				return;
 			}
 
-			/* Raw-key mode: the verify callback recorded which
+			/* The verify callback recorded which
 			 * <peer> the remote authenticated as; adopt that name
 			 * as the session identity for all further logging
 			 * (re-fires on each rekey handshake).
 			 */
-			if (sess->rawkey_mode && sess->matched_peer_name[0])
+			if (sess->matched_peer_name[0])
 				snprintf(sess->peer_name,
 					 sizeof(sess->peer_name), "%s",
 					 sess->matched_peer_name);

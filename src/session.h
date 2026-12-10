@@ -76,17 +76,20 @@ struct session_cfg {
 	 */
 	bool remote_cert_tls_server;
 
-	/* Raw-key (WireGuard-style) authentication.  When privkey_b64 is set
-	 * this mode is active (mutually exclusive with the cert/ca fields
-	 * above): our Ed25519 keypair is wrapped in an in-memory self-signed
-	 * cert, and the peer is authenticated by matching its presented
-	 * public key against @peers (any match accepted), adopting that
-	 * peer's name as the session identity.  All base64 DER.
+	/* Raw-key (WireGuard-style) identity.  When privkey_b64 is set our
+	 * Ed25519 keypair, wrapped in an in-memory self-signed cert, is
+	 * presented instead of the cert/key fields above.  All base64 DER.
 	 */
 	const char *privkey_b64;
 	const char *pubkey_b64;
+	/* Mesh peers (<peer> blocks): when @peer_count points at a non-zero
+	 * count, the peer is authenticated by its public key or certificate
+	 * fingerprint against @peers (any match accepted), adopting that
+	 * peer's name as the session identity.  The count is read live: a
+	 * reload rewrites the table in place.
+	 */
 	const struct peer_id *peers;
-	int peer_count;
+	const int *peer_count;
 
 	/* auth-user-pass credentials announced in key_method_2 (pull mode);
 	 * NULL = send empty strings.  A server-pushed auth-token replaces
