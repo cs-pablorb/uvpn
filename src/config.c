@@ -1347,6 +1347,14 @@ static int parse_args_do(int argc, char **argv, struct args *a)
 	const struct conn_cfg *c = &a->conn;
 	bool tc = c->tls_crypt || c->tls_crypt_inline || c->tls_crypt_v2;
 
+	/* a peer trusted by its key means nothing with certificates; left
+	 * in, it would stand for a peer that does not exist
+	 */
+	if (trusted && !a->privkey_b64) {
+		logmsg("uvpn: a <peer> with a pubkey needs privkey (raw-key mode)\n");
+		return -1;
+	}
+
 	/* Servers in <peer> blocks.  Mixing them with mesh peers is still to
 	 * come: for now the remotes at the top, if any, must be a server too.
 	 */

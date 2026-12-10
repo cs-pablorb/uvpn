@@ -1047,7 +1047,7 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 	struct remote_slot *nr = calloc(MAX_REMOTES, sizeof(*nr));
 	bool keep[MAX_REMOTES] = { false }, same[MAX_REMOTES] = { false };
 	const struct args *running = ctx->args;
-	int nn = 0;
+	int nn = 0, servers = 0;
 
 	if (!nr) {
 		logmsg("uvpn: reload: out of memory, keeping current topology\n");
@@ -1055,6 +1055,8 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 		return;
 	}
 	ctx->args = &na;
+	for (int p = 0; p < na.peer_count; p++)
+		servers += na.peers[p].pull;
 	for (int p = 0; p < na.peer_count; p++) {
 		const struct peer_cfg *pe = &na.peers[p];
 		int first = nn, order = 0;
@@ -1062,17 +1064,13 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 
 		for (int d = 0; d < pe->remote_count && !bad; d++) {
 			struct remote_slot *rs = &nr[nn];
-			int ret = nn < MAX_REMOTES ?
-					  setup_remote(ctx, rs, pe,
-						       &pe->remotes[d]) :
-					  -1;
-
-			if (ret != 0) { /* left out: unusable, or bad */
+			if (nn >= MAX_REMOTES ||
+			    setup_remote(ctx, rs, pe, &pe->remotes[d]) < 0) {
 				if (nn < MAX_REMOTES) {
 					remote_free_creds(rs);
 					memset(rs, 0, sizeof(*rs));
 				}
-				bad = ret < 0;
+				bad = true;
 				continue;
 			}
 			rs->used = true;
@@ -1107,6 +1105,46 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 				keep[i] = true;
 	}
 
+	/* The sockets of new servers' remotes, before anything is torn down:
+	 * a peer one cannot be opened for is left out, as a bad setting
+	 */
+	for (int j = 0; j < nn; j++) {
+		int fam;
+
+		if (same[j] || !nr[j].used || !nr[j].pull ||
+		    nr[j].proto == UVPN_PROTO_TCP)
+			continue;
+		nr[j].udp_sock = create_udp_socket(ctx->dco, 0, &fam);
+		if (nr[j].udp_sock)
+			continue;
+		logmsg("uvpn: reload: socket for %s failed, %s left out\n",
+		       nr[j].label, nr[j].group);
+		for (int k = 0; k < nn; k++) {
+			if (k == j || strcmp(nr[k].group, nr[j].group))
+				continue;
+			ldco_socket_close(ctx->dco, nr[k].udp_sock);
+			nr[k].udp_sock = NULL;
+			nr[k].used = false;
+		}
+		nr[j].used = false;
+	}
+
+	/* A client fails closed, as at startup: when none of the servers it
+	 * is given can be used, it keeps those it has.  Trust still updates.
+	 */
+	bool usable = false;
+
+	for (int j = 0; j < nn; j++)
+		usable |= nr[j].used && nr[j].pull;
+	if (servers && !usable) {
+		logmsg("uvpn: reload: no server can be used, keeping current topology (the servers keep their trust)\n");
+		for (int j = 0; j < nn; j++)
+			if (!same[j])
+				ldco_socket_close(ctx->dco, nr[j].udp_sock);
+		nn = 0;
+		memset(keep, 1, sizeof(keep));
+	}
+
 	/* Remotes no longer in the config: tear down without touching others. */
 	bool removed_any = false;
 
@@ -1128,29 +1166,18 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 		struct remote_slot *rs;
 		int idx;
 
-		if (same[j])
+		if (same[j] || !nr[j].used)
 			continue;
 		idx = find_free_remote(ctx);
 		if (idx < 0) {
 			logmsg("uvpn: reload: remote table full, cannot add %s\n",
 			       nr[j].label);
+			ldco_socket_close(ctx->dco, nr[j].udp_sock);
 			continue;
 		}
 		rs = &ctx->remotes[idx];
 		*rs = nr[j];
 		remote_own_creds(rs);
-		if (rs->pull && rs->proto != UVPN_PROTO_TCP) {
-			int fam;
-
-			rs->udp_sock = create_udp_socket(ctx->dco, 0, &fam);
-			if (!rs->udp_sock) {
-				logmsg("uvpn: reload: socket for %s failed\n",
-				       rs->label);
-				remote_free_creds(rs);
-				memset(rs, 0, sizeof(*rs));
-				continue;
-			}
-		}
 		plogmsg(rs->label, "reload: added\n");
 	}
 	for (int j = 0; j < nn; j++)
@@ -1842,36 +1869,46 @@ static int uvpn_run(int argc, char **argv)
 	 * literal, "host:port" otherwise.
 	 */
 	ctx.remote_count = 0;
+	int good = 0;
+
 	for (int p = 0; p < a.peer_count; p++) {
+		const struct peer_cfg *pe = &a.peers[p];
 		int usable = 0, first = ctx.remote_count;
+		bool bad = false;
 
-		for (int j = 0; j < a.peers[p].remote_count; j++) {
+		for (int j = 0; j < pe->remote_count && !bad; j++) {
 			struct remote_slot *rs = &ctx.remotes[ctx.remote_count];
-			int ret = setup_remote(&ctx, rs, &a.peers[p],
-					       &a.peers[p].remotes[j]);
 
-			if (ret < 0) {
-				rc = 1;
-				goto out;
-			}
-			if (ret > 0) { /* unusable here: left out */
+			if (setup_remote(&ctx, rs, pe, &pe->remotes[j]) < 0) {
 				remote_free_creds(rs);
 				memset(rs, 0, sizeof(*rs));
+				bad = true;
 				continue;
 			}
 			rs->used = true;
 			rs->order = usable++;
-			rs->random = a.peers[p].remote_random;
+			rs->random = pe->remote_random;
 			ctx.remote_count++;
 		}
-		if (a.peers[p].remote_count && !usable) {
-			logmsg("uvpn: %s: none of its remotes can be used\n",
-			       a.peers[p].name ? a.peers[p].name : "peer");
-			rc = 1;
-			goto out;
+		/* One peer that cannot be used does not stop the others */
+		if (bad) {
+			for (int i = first; i < ctx.remote_count; i++) {
+				remote_free_creds(&ctx.remotes[i]);
+				memset(&ctx.remotes[i], 0, sizeof(ctx.remotes[i]));
+			}
+			ctx.remote_count = first;
+			logmsg("uvpn: %s: left out\n",
+			       pe->name ? pe->name : "peer");
+			continue;
 		}
-		if (a.peers[p].remote_random)
+		good++;
+		if (pe->remote_random)
 			shuffle_group(ctx.remotes + first, usable);
+	}
+	if (a.peer_count && !good) { /* none at all: it only answers */
+		logmsg("uvpn: no peer can be used\n");
+		rc = 1;
+		goto out;
 	}
 	/* every remote now holds its own copy of its credentials */
 	config_wipe_inline_creds(&a);

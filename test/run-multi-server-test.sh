@@ -30,10 +30,12 @@
 #      tunnel; the S2 session recovers via keepalive timeout +
 #      reconnect, and its pushed address is cleanly re-installed
 #      (removed at teardown, added back on reconnect — no duplicates)
-#   5. the top level has tls-crypt, cert and key but no ca or
+#   5. a third <peer> that cannot be set up (its tls-crypt key file is
+#      missing) is left out, without stopping the other two
+#   6. the top level has tls-crypt, cert and key but no ca or
 #      peer-fingerprint: uvpn answers no inbound peer, so a mesh peer
 #      with a certificate nobody trusts (nodeR) gets no session up
-#   6. a reload that inserts a server before s2, with S1's fingerprint,
+#   7. a reload that inserts a server before s2, with S1's fingerprint,
 #      leaves s2 with its own: after S2 restarts, s2 reconnects
 #   8. a reload that gives s2 S1's fingerprint instead of S2's ends its
 #      session: a changed setting applies, and removed trust is revoked
@@ -265,7 +267,7 @@ start_client() {
     # connected at once.  (Remotes listed together at the top would be
     # alternatives for one server.)
     # The top has no ca or peer-fingerprint, so no inbound peer is
-    # answered (check 5).  s2 is written as a profile may be: port, and
+    # answered (check 6).  s2 is written as a profile may be: port, and
     # a <connection> with an option uvpn skips.
     cat >"$CLI_CONF" <<EOF
 dev tun0
@@ -295,6 +297,16 @@ remote $S2_TRANSPORT
 explicit-exit-notify 1
 </connection>
 tls-crypt $CERTS_DIR/tc.key
+cert $CERTS_DIR/nodeA.crt
+key $CERTS_DIR/nodeA.key
+peer-fingerprint $(cat "$CERTS_DIR/nodeC.fp")
+</peer>
+
+<peer>
+name broken
+client
+remote 192.0.2.1 $VPN_PORT
+tls-crypt /nonexistent/tc.key
 cert $CERTS_DIR/nodeA.crt
 key $CERTS_DIR/nodeA.key
 peer-fingerprint $(cat "$CERTS_DIR/nodeC.fp")
@@ -353,6 +365,12 @@ push_checks() {
         return 1
     fi
     echo "[multi-srv] Both servers pushed peer-id 0 — demuxed by rx-id + socket on one device."
+
+    if ! grep -q "uvpn: broken: left out" "$CLI_LOG"; then
+        echo "[multi-srv] ERROR: the broken <peer> was not left out"
+        return 1
+    fi
+    echo "[multi-srv] The broken <peer> was left out; S1 and S2 are up regardless."
 
     # No per-remote devices: everything lives on tun0
     if ip -n "$CLI_NS" link show tun0p0 >/dev/null 2>&1 \

@@ -17,6 +17,9 @@
 #      second session
 #   3. S2 goes down: uvpn notices (keepalive), moves on to S1, removes
 #      S2's address and installs S1's
+#   4. a reload with a config that makes the server unusable (a missing
+#      tls-crypt key) keeps the session: a client of one server fails
+#      closed, as at startup
 #
 # Set UVPN_FAILOVER_PEER=1 to give the two remotes in a <peer> block, in a
 # config file with CRLF line ends (run-failover-peer-test).  There each is
@@ -290,3 +293,13 @@ expect 2 'data channel active' "sessions up in total"
     || { echo "[failover] ERROR: expected only S1's address on tun0"; exit 1; }
 ping_tunnel "$S1_VPN" 3 || { echo "[failover] ERROR: S1 tunnel broken"; exit 1; }
 echo "[failover] Moved to S1; S2's address removed, S1's installed."
+
+echo
+echo "[failover] --- 4. reload with the server unusable: session kept ---"
+sed -i "s|^tls-crypt .*|tls-crypt /nonexistent/tc.key|" "$CLI_CONF"
+kill -HUP "$CLI_PID"
+sleep 4
+grep -q "no server can be used, keeping current topology" "$CLI_LOG" \
+    || { echo "[failover] ERROR: the reload dropped the only server"; exit 1; }
+ping_tunnel "$S1_VPN" 3 || { echo "[failover] ERROR: S1 tunnel lost on reload"; exit 1; }
+echo "[failover] The reload kept the session to S1."
