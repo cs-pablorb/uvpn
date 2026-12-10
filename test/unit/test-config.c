@@ -429,6 +429,33 @@ static void test_ifconfig_addresses(void)
 	       "ifconfig-ipv6: invalid IPv6 address '10.0.0.1'");
 }
 
+static void test_config_release(void)
+{
+	char inc[64], conf[2048];
+	size_t n = 0;
+
+	CHECK(parse(TC X509_ID "ca c\nremote h\n") == 0);
+	CHECK(A.files.count == 1 && A.files.file[0].data);
+	CHECK(A.files.file[0].len == strlen(TC X509_ID "ca c\nremote h\n") + 1);
+	config_release(&A);
+	CHECK(A.files.count == 0 && !A.files.file[0].data);
+	config_release(&A); /* twice is harmless */
+
+	/* every file read is recorded, up to a cap */
+	snprintf(inc, sizeof(inc), "%s", unit_write_file("verb 3\n"));
+	n += snprintf(conf + n, sizeof(conf) - n, TC X509_ID "ca c\nremote h\n");
+	for (int i = 0; i < MAX_CONFIG_FILES - 1; i++)
+		n += snprintf(conf + n, sizeof(conf) - n, "config %s\n", inc);
+	CHECK(parse(conf) == 0 && A.files.count == MAX_CONFIG_FILES);
+	config_release(&A);
+	snprintf(conf + n, sizeof(conf) - n, "config %s\n", inc);
+	REJECT(conf, "too many config files (max 16)");
+	/* those read before the refusal are still there to release */
+	CHECK(A.files.count == MAX_CONFIG_FILES);
+	config_release(&A);
+	unlink(inc);
+}
+
 static void *log_other_thread(void *arg)
 {
 	(void)arg;
@@ -632,6 +659,7 @@ int main(void)
 	RUN(test_refused_block_wiped);
 	RUN(test_old_mesh_config_hint);
 	RUN(test_ifconfig_addresses);
+	RUN(test_config_release);
 	RUN(test_log_capture);
 	RUN(test_auth_needs_server);
 	RUN(test_connection_alternatives);

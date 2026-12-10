@@ -43,7 +43,7 @@ struct remote_addr {
  * raw-key authentication) or its certificate's SHA-256 fingerprint, and the
  * local name to identify it by — the role a certificate's common name would
  * play.  Strings point into the config-file buffer (or argv), which lives
- * for the process lifetime.
+ * until the run ends.
  */
 struct peer_id {
 	const char *name;
@@ -72,7 +72,7 @@ struct peer_id {
  * global default, and a field left unset inherits it, but for the trust: a
  * block setting a ca or fingerprints uses only its own, and fingerprints
  * then take precedence over the ca.  All pointers reference the config-file
- * buffer (process lifetime).
+ * buffer, which lives until the run ends.
  */
 struct conn_creds {
 	const char *name; /* <pull> 'name': its label in logs; NULL = none */
@@ -93,13 +93,24 @@ struct conn_creds {
 	const char *auth_user_pass_file, *auth_user_pass_inline;
 };
 
+#define MAX_CONFIG_FILES 16 /* config files one parse may read */
+
+/* The buffers of the config files one parse read */
+struct config_files {
+	struct {
+		char *data;
+		size_t len;
+	} file[MAX_CONFIG_FILES];
+	int count;
+};
+
 /*
  * Parsed configuration.
  *
  * Every credential can be given as a file path (cert_file, ...) or as
  * inline PEM/key material (cert_inline, ...) loaded from an OpenVPN-compatible
  * <cert>...</cert> block in the config file.  Inline pointers reference
- * the config-file buffer, which stays alive for the process lifetime.
+ * the config-file buffers (files), which live until the run ends.
  */
 struct args {
 	/* The server: its failover remotes, as bare 'remote's or one per
@@ -162,6 +173,9 @@ struct args {
 	 * certificate (keyUsage + EKU serverAuth), as in stock
 	 */
 	bool remote_cert_tls_server;
+	/* the buffers of the config files read, which the pointers above
+	 * reference: kept for as long as the config is in use */
+	struct config_files files;
 };
 
 /*
@@ -175,12 +189,21 @@ int parse_args(int argc, char **argv, struct args *a);
 
 /*
  * config_wipe_inline_creds - erase every inline <auth-user-pass> block of
- * @a (global and per-<pull>) from the config buffer, which lives for
- * the process lifetime, and drop the pointers.  Called once the
+ * @a (global and per-<pull>) from the config buffer and drop the
+ * pointers.  Called once the
  * credentials have been copied where they are used, or the config is
  * refused.
  */
 void config_wipe_inline_creds(struct args *a);
+
+/*
+ * config_release - erase and free the config file buffers of @a, for a
+ * config that is not (or no longer) in use: every pointer into them dies.
+ */
+void config_release(struct args *a);
+
+/* config_files_release - the same, for buffers set apart from their args */
+void config_files_release(struct config_files *f);
 
 /*
  * config_load - parse an OpenVPN-compatible config file into @a.
@@ -189,7 +212,7 @@ void config_wipe_inline_creds(struct args *a);
  * blocks: <ca> <cert> <key> <tls-crypt> <peer-fingerprint>, <connection>
  * (failover remotes of the server), <pull> (another server, with its own
  * credentials) and <peer> (a mesh peer).
- * The file content is kept in memory for the process lifetime.
+ * The file content is kept in @a until config_release.
  * Returns 0 on success, -1 on error (after printing a message).
  */
 int config_load(const char *path, struct args *a);

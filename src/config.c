@@ -789,9 +789,9 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 		return -1;
 	}
 
-	/* Read the whole file.  The buffer is intentionally never freed:
-	 * option arguments and inline blocks point straight into it and are
-	 * used for the whole process lifetime.
+	/* Read the whole file.  Option arguments and inline blocks point
+	 * straight into it: it is recorded in @a, for config_release once
+	 * the run ends.
 	 */
 	fseek(fp, 0, SEEK_END);
 	long size = ftell(fp);
@@ -799,6 +799,13 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 	fseek(fp, 0, SEEK_SET);
 	if (size < 0 || size > 1024 * 1024) {
 		logmsg("config: %s: unreasonable file size\n", path);
+		fclose(fp);
+		return -1;
+	}
+
+	if (a->files.count >= MAX_CONFIG_FILES) {
+		logmsg("config: too many config files (max %d)\n",
+		       MAX_CONFIG_FILES);
 		fclose(fp);
 		return -1;
 	}
@@ -813,6 +820,8 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 	}
 	buf[size] = '\0';
 	fclose(fp);
+	a->files.file[a->files.count].data = buf;
+	a->files.file[a->files.count++].len = (size_t)size + 1;
 
 	int lineno = 0;
 	char *p = buf;
@@ -964,6 +973,21 @@ void config_wipe_inline_creds(struct args *a)
 	wipe_str(&a->auth_user_pass_inline);
 	for (int i = 0; i < a->pull_count; i++)
 		wipe_str(&a->pulls[i].auth_user_pass_inline);
+}
+
+void config_files_release(struct config_files *f)
+{
+	for (int i = 0; i < f->count; i++) {
+		OPENSSL_cleanse(f->file[i].data, f->file[i].len);
+		free(f->file[i].data);
+		f->file[i].data = NULL;
+	}
+	f->count = 0;
+}
+
+void config_release(struct args *a)
+{
+	config_files_release(&a->files);
 }
 
 int parse_args(int argc, char **argv, struct args *a)

@@ -527,9 +527,10 @@ key (its mesh identity) and a certificate (for servers, and for X.509 `<peer>`s)
 
 Options come from the command line (`--opt args`) and/or an OpenVPN-compatible config
 file (`--config FILE`, mixable, processed in order). Parsing is in `config.c`
-(`apply_option`, `store_inline`, `config_load_depth`) and the config buffer
-stays alive for the process lifetime, so option values and inline PEM material
-are used in place (no copies). Notable rules:
+(`apply_option`, `store_inline`, `config_load_depth`) and the config buffers
+(at most 16 files per parse, includes counted) stay alive until the run ends,
+then are cleansed and freed, so option values and inline PEM material are used
+in place (no copies). Notable rules:
 
 - **`remote HOST [PORT] [PROTO]`** is in the OpenVPN-compatible style: host and port are *space-separated*
   (not `HOST:PORT`), an IPv6 host is bare (no brackets), and the port defaults

@@ -290,6 +290,12 @@ struct app_ctx {
 	ldco_context_t *dco;
 	struct tls_wrap_key initiator_key, responder_key;
 	bool have_global_tc; /* the two keys above are loaded */
+	/* the config buffers of applied reloads, which live state points
+	 * into: released on exit */
+	struct config_files kept[4];
+	int kept_count;
+	struct config_files *kept_more; /* beyond kept[], one per reload */
+	int kept_more_count;
 
 	/* Per-poll traffic accumulator: zeroed before each stats poll, then
 	 * summed across the active peers by on_peer_stats()
@@ -611,8 +617,8 @@ static char *own_str(const char *s)
 
 /*
  * Deep-copy a runtime-added remote's retained credential strings so they
- * outlive the reload's temporary config buffer (startup remotes instead point
- * into the process-lifetime config buffer and are never owned).  The tls-crypt
+ * do not depend on the reload's config buffer (startup remotes instead point
+ * into the startup config buffer and are never owned).  The tls-crypt
  * material is already loaded into the slot's keys by setup_remote, so only the
  * fields a (re)connect re-reads need owning: hosts and cert/key/ca and the
  * fingerprint table.  Freed by remote_free_creds on removal.
@@ -646,7 +652,7 @@ static void remote_free_creds(struct remote_slot *rs)
 	OPENSSL_cleanse(rs->auth_user, sizeof(rs->auth_user));
 	OPENSSL_cleanse(rs->auth_pass, sizeof(rs->auth_pass));
 	if (!rs->owned)
-		return; /* startup creds live in the config buffer; never freed */
+		return; /* startup creds live in the config buffer */
 	for (int i = 0; i < rs->alt_count; i++)
 		free((void *)rs->alts[i].host);
 	free((void *)rs->cert_file);
@@ -1026,8 +1032,8 @@ static void revoke_session(struct app_ctx *ctx, int slot, const char *why)
  * Reconcile the trust set (the servers' peer-fingerprints and the <peer>s)
  * with the new config: a credential dropped from the config revokes any live
  * session that authenticated against it, then the new trust set is adopted so
- * future handshakes use it.  The trust strings live in the (leaked,
- * process-lifetime) config buffer, like the startup ones.
+ * future handshakes use it.  The trust strings live in the reload's config
+ * buffer, kept until the run ends, like the startup ones.
  */
 static void reload_trust(struct app_ctx *ctx, const struct args *na)
 {
@@ -1258,6 +1264,35 @@ static void reload_adopt_options(struct args *la, const struct args *na)
 	la->key_inline = na->key_inline;
 }
 
+/* Keep the config buffers of applied reload @na until exit */
+static void keep_config(struct app_ctx *ctx, const struct args *na)
+{
+	struct config_files *k;
+
+	if (ctx->kept_count < (int)(sizeof(ctx->kept) / sizeof(ctx->kept[0]))) {
+		k = &ctx->kept[ctx->kept_count++];
+	} else {
+		k = realloc(ctx->kept_more,
+			    (size_t)(ctx->kept_more_count + 1) * sizeof(*k));
+		if (!k)
+			return; /* left to the process' end */
+		ctx->kept_more = k;
+		k = &ctx->kept_more[ctx->kept_more_count++];
+	}
+	*k = na->files;
+}
+
+static void release_kept(struct app_ctx *ctx)
+{
+	for (int i = 0; i < ctx->kept_count; i++)
+		config_files_release(&ctx->kept[i]);
+	for (int i = 0; i < ctx->kept_more_count; i++)
+		config_files_release(&ctx->kept_more[i]);
+	free(ctx->kept_more);
+	ctx->kept_more = NULL;
+	ctx->kept_count = ctx->kept_more_count = 0;
+}
+
 /* Is session slot @s an inbound one, owned by no link? */
 static bool slot_inbound(const struct app_ctx *ctx, int s)
 {
@@ -1285,14 +1320,14 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 	struct reload_plan plan;
 
 	if (parse_args(argc, argv, &na) < 0) {
-		config_wipe_inline_creds(&na);
+		config_release(&na);
 		logmsg("uvpn: reload: config parse failed, keeping current topology\n");
 		return;
 	}
 	const char *opt = reload_restart_option(ctx->args, &na);
 
 	if (opt) {
-		config_wipe_inline_creds(&na);
+		config_release(&na);
 		logmsg("uvpn: reload: '%s' changed, which needs a restart: keeping current topology\n",
 		       opt);
 		return;
@@ -1302,7 +1337,7 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 	    plan_links(&ng, &plan) < 0) {
 		OPENSSL_cleanse(&ng, sizeof(ng));
 		plan_wipe(&plan);
-		config_wipe_inline_creds(&na);
+		config_release(&na);
 		logmsg("uvpn: reload: invalid config, keeping current topology\n");
 		return;
 	}
@@ -1355,6 +1390,7 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 
 	/* added remotes copied their credentials; the rest never will */
 	config_wipe_inline_creds(&na);
+	keep_config(ctx, &na);
 
 	/* A removal shrinks the tun's address/route set; the teardown above
 	 * already emitted the addr_del/route_del callbacks, so nudge the embedder
@@ -2022,7 +2058,7 @@ int uvpn_main(int argc, char **argv)
 	       " starting up — mesh OpenVPN-compatible control channel over DCO\n");
 
 	if (parse_args(argc, argv, &a) < 0) {
-		config_wipe_inline_creds(&a);
+		config_release(&a);
 		usage(argv[0]);
 		return 1;
 	}
@@ -2031,7 +2067,7 @@ int uvpn_main(int argc, char **argv)
 	 * startup error, not a handshake that silently never authenticates.
 	 */
 	if (!keys_valid(&a)) {
-		config_wipe_inline_creds(&a);
+		config_release(&a);
 		return 1;
 	}
 
@@ -2070,7 +2106,7 @@ int uvpn_main(int argc, char **argv)
 
 	if (link_globals_load(&g, &a) < 0) {
 		OPENSSL_cleanse(&g, sizeof(g));
-		config_wipe_inline_creds(&a);
+		config_release(&a);
 		return 1;
 	}
 	ctx.initiator_key = g.initiator_key;
@@ -2089,7 +2125,7 @@ int uvpn_main(int argc, char **argv)
 	OPENSSL_cleanse(&g, sizeof(g));
 	if (lret < 0) {
 		links_wipe(&ctx);
-		config_wipe_inline_creds(&a);
+		config_release(&a);
 		return 1;
 	}
 	/* every remote now holds its own copy of its credentials */
@@ -2151,6 +2187,7 @@ int uvpn_main(int argc, char **argv)
 		logmsg("uvpn: ldco_new(%s) failed: %s\n", a.dev,
 			strerror(errno));
 		links_wipe(&ctx);
+		config_release(&a);
 		return 1;
 	}
 
@@ -2397,6 +2434,9 @@ err_udp:
 err_dco:
 	ldco_free(ctx.dco);
 	links_wipe(&ctx);
+	/* the config buffers, startup's and applied reloads' */
+	release_kept(&ctx);
+	config_release(&a);
 	return 0;
 }
 

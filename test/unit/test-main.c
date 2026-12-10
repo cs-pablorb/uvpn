@@ -944,6 +944,24 @@ static void test_reload_restart_option(void)
 	}
 }
 
+static void test_keep_config(void)
+{
+	int n = (int)(sizeof(C.kept) / sizeof(C.kept[0])) + 2;
+
+	start(TC X509_ID "ca c\nremote h\n");
+	/* each applied reload's buffers, beyond the fixed slots too */
+	for (int i = 0; i < n; i++) {
+		CHECK(parse_into(&NA, TC X509_ID "ca c\nremote h\n") == 0);
+		keep_config(&C, &NA);
+	}
+	CHECK(C.kept_count + C.kept_more_count == n && C.kept_more);
+	CHECK(C.kept[0].count == 1 && C.kept[0].file[0].data);
+	CHECK(C.kept_more[1].count == 1 && C.kept_more[1].file[0].data);
+	release_kept(&C);
+	CHECK(!C.kept_count && !C.kept_more_count && !C.kept_more);
+	CHECK(!C.kept[0].file[0].data);
+}
+
 static void test_reload_adopt_options(void)
 {
 	start(TC X509_ID "ca c\nremote h\n");
@@ -1036,5 +1054,6 @@ int main(void)
 	RUN(test_slot_inbound);
 	RUN(test_keys_valid);
 	RUN(test_links_wipe);
+	RUN(test_keep_config);
 	return unit_done();
 }
