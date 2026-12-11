@@ -2896,7 +2896,12 @@ int session_rekey_start(struct session *sess)
  *    of the reset that started this rekey — or the peer started
  *    simultaneously (both ends bump to the same key_id, so the streams
  *    stay aligned).  Consume packet 0 and (re-)ACK it.
+ *  - ACTIVE and key_id matches ours: a retransmission of the reset of
+ *    the rekey that has already completed here.  (Re-)ACK it.
  *  - anything else: stale or out of place, drop.
+ *
+ * Packets the peer sent after its reset may already sit in the receive
+ * window; the caller delivers them once packet 0 is consumed.
  */
 static void handle_soft_reset(struct session *sess, uint8_t key_id,
 			      uint32_t pkt_id)
@@ -2933,6 +2938,14 @@ static void handle_soft_reset(struct session *sess, uint8_t key_id,
 		if (sess->rel_recv.recv_next_id == 0)
 			sess->rel_recv.recv_next_id =
 				1; /* simultaneous reset */
+		reliable_queue_ack(&sess->rel_recv, 0);
+		send_ack_pkt(sess);
+	} else if (sess->state == SESS_ACTIVE && key_id == sess->key_id) {
+		/* Our ACK of the reset was lost; without a fresh one the peer
+		 * keeps retransmitting it.
+		 */
+		trace("RX SOFT_RESET (key_id %u): already rekeyed, re-ACK",
+		      key_id);
 		reliable_queue_ack(&sess->rel_recv, 0);
 		send_ack_pkt(sess);
 	} else {
@@ -3304,32 +3317,36 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 
 	/* SOFT_RESET starts the peer's new stream: handle it before the
 	 * (old) receive window, which would discard packet 0 as a
-	 * duplicate of the previous stream.
+	 * duplicate of the previous stream.  Then fall through to the
+	 * delivery loop: packets 1+ that overtook the reset are already
+	 * buffered (and ACKed, so the peer will not send them again).
 	 */
 	if (opcode == P_CONTROL_SOFT_RESET_V1) {
 		handle_soft_reset(sess, key_id, pkt_id);
-		return 0;
-	}
+	} else {
+		/* Unacknowledged too, so that it is sent again once allowed */
+		if (!control_payload_allowed(sess, opcode)) {
+			trace("RX DROP: op=%u before our session id was echoed",
+			      opcode);
+			return 0;
+		}
+		if (!tls_start_allowed(sess, opcode))
+			return 0;
 
-	/* Unacknowledged too, so that it is sent again once allowed */
-	if (!control_payload_allowed(sess, opcode)) {
-		trace("RX DROP: op=%u before our session id was echoed",
-		      opcode);
-		return 0;
-	}
-	if (!tls_start_allowed(sess, opcode))
-		return 0;
+		/* Queue ACK for this packet */
+		reliable_queue_ack(&sess->rel_recv, pkt_id);
 
-	/* Queue ACK for this packet */
-	reliable_queue_ack(&sess->rel_recv, pkt_id);
-
-	/* Feed into receive window (the per-packet opcode is stored with it,
-	 * so out-of-order delivery keeps each payload's own opcode rather
-	 * than the opcode of whichever datagram happened to flush it).
-	 */
-	if (!reliable_recv(&sess->rel_recv, pkt_id, opcode, p, remaining)) {
-		trace("RX DROP: pid=%u duplicate or recv window full", pkt_id);
-		return 0; /* duplicate or buffer full */
+		/* Feed into receive window (the per-packet opcode is stored
+		 * with it, so out-of-order delivery keeps each payload's own
+		 * opcode rather than the opcode of whichever datagram
+		 * happened to flush it).
+		 */
+		if (!reliable_recv(&sess->rel_recv, pkt_id, opcode, p,
+				   remaining)) {
+			trace("RX DROP: pid=%u duplicate or recv window full",
+			      pkt_id);
+			return 0; /* duplicate or buffer full */
+		}
 	}
 
 	/* Deliver in-order payloads */
