@@ -37,6 +37,7 @@
 
 #include "config.h"
 #include "log.h"
+#include "rawkey.h"
 
 #define MAX_CONFIG_DEPTH 5 /* nested "config" includes */
 #define MAX_LINE_TOKENS 8
@@ -205,33 +206,78 @@ static bool is_number(const char *s)
 	return true;
 }
 
+/*
+ * @v (@n of @cap elements of @size used) with room for one more: @v itself,
+ * or a larger copy of it; NULL when out of memory (@v is left as it was).
+ */
+static void *grow(void *v, int n, int *cap, size_t size)
+{
+	if (n < *cap)
+		return v;
+
+	int nc = *cap ? *cap * 2 : 16;
+	void *p = realloc(v, (size_t)nc * size);
+
+	if (p)
+		*cap = nc;
+	return p;
+}
+
 static int add_fingerprint(struct conn_cfg *c, const char *what,
 			   const char *str)
 {
-	if (c->fp_count >= MAX_FPS) {
+	struct fp_list *l = &c->fps;
+
+	if (l->count >= MAX_FPS) {
 		logmsg("config: %s: too many fingerprints (max %d)\n", what,
 		       MAX_FPS);
 		return -1;
 	}
-	if (parse_fingerprint(str, c->fps[c->fp_count]) < 0) {
+
+	void *p = grow(l->fp, l->count, &l->cap, sizeof(*l->fp));
+
+	if (!p) {
+		logmsg("config: %s: out of memory\n", what);
+		return -1;
+	}
+	l->fp = p;
+	if (parse_fingerprint(str, l->fp[l->count]) < 0) {
 		logmsg("config: %s: invalid fingerprint: %s\n", what, str);
 		return -1;
 	}
-	c->fp_count++;
+	l->count++;
 	return 0;
 }
 
-/* A new peer at the end of @a->peers, or NULL (logged) when they are full */
-static struct peer_cfg *new_peer(struct args *a)
+/*
+ * The next entry of @a->peers, uninitialised, or NULL (logged) when there
+ * can be no more.  It moves the peers: a pointer to one is good until then.
+ */
+static struct peer_cfg *peer_slot(struct args *a)
 {
 	if (a->peer_count >= MAX_PEERS) {
 		logmsg("config: too many peers (max %d)\n", MAX_PEERS);
 		return NULL;
 	}
 
-	struct peer_cfg *pe = &a->peers[a->peer_count++];
+	void *p = grow(a->peers, a->peer_count, &a->peer_cap,
+		       sizeof(*a->peers));
 
-	memset(pe, 0, sizeof(*pe));
+	if (!p) {
+		logmsg("config: out of memory\n");
+		return NULL;
+	}
+	a->peers = p;
+	return &a->peers[a->peer_count++];
+}
+
+/* A new peer at the end of @a->peers, or NULL (logged) */
+static struct peer_cfg *new_peer(struct args *a)
+{
+	struct peer_cfg *pe = peer_slot(a);
+
+	if (pe)
+		memset(pe, 0, sizeof(*pe));
 	return pe;
 }
 
@@ -506,13 +552,16 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
  * buffer is intentionally never freed: option arguments and inline blocks
  * point straight into it and are used for the whole process lifetime.
  */
+/* room for MAX_PEERS <peer> blocks of a hundred bytes or so */
+#define CONFIG_FILE_MAX (16 * 1024 * 1024)
+
 static char *config_read_fp(FILE *fp, const char *path)
 {
 	fseek(fp, 0, SEEK_END);
 	long size = ftell(fp);
 
 	fseek(fp, 0, SEEK_SET);
-	if (size < 0 || size > 1024 * 1024) {
+	if (size < 0 || size > CONFIG_FILE_MAX) {
 		logmsg("config: %s: unreasonable file size\n", path);
 		fclose(fp);
 		return NULL;
@@ -790,11 +839,10 @@ static void conn_inherit(struct conn_cfg *c, const struct conn_cfg *base)
 	/* what to trust (ca, peer-fingerprints) and the control channel
 	 * key (or no-tls-crypt) are each taken whole or not at all
 	 */
-	if (!c->ca_file && !c->ca_inline && !c->fp_count) {
+	if (!c->ca_file && !c->ca_inline && !c->fps.count) {
 		c->ca_file = base->ca_file;
 		c->ca_inline = base->ca_inline;
-		memcpy(c->fps, base->fps, sizeof(c->fps));
-		c->fp_count = base->fp_count;
+		c->fps = base->fps; /* shared; neither grows any more */
 	}
 	if (!c->tls_crypt && !c->tls_crypt_inline && !c->tls_crypt_v2 &&
 	    !c->no_tls_crypt) {
@@ -1003,14 +1051,6 @@ static int parse_peer(struct args *a, char *content, int depth)
 		logmsg("config: <peer>: the name 'profile' is reserved\n");
 		return -1;
 	}
-	for (int i = 0; i < a->peer_count - 1; i++) {
-		if (a->peers[i].name && !strcmp(a->peers[i].name, pe->name)) {
-			logmsg("config: <peer> %s: name used twice\n",
-			       pe->name);
-			return -1;
-		}
-	}
-
 	if (pe->pull) {
 		if (pe->pubkey_b64 || pe->vpn_ip4 || pe->vpn_ip6) {
 			logmsg("config: <peer> %s: pubkey and vpn-ip are for mesh peers, not for a server (pull)\n",
@@ -1060,16 +1100,6 @@ static int store_inline(struct args *a, const char *tag, char *content,
 	return conn_item(&a->conn, "config", tag, NULL, content);
 }
 
-/* The next free entry of a->peers, or NULL (logged) when there is none */
-static struct peer_cfg *peer_slot(struct args *a)
-{
-	if (a->peer_count >= MAX_PEERS) {
-		logmsg("config: too many peers (max %d)\n", MAX_PEERS);
-		return NULL;
-	}
-	return &a->peers[a->peer_count++];
-}
-
 /*
  * The peers, once the whole config is read.  The settings given at the top
  * become the profile's own server's (with pull); without pull, each remote
@@ -1078,13 +1108,12 @@ static struct peer_cfg *peer_slot(struct args *a)
  */
 static int config_peers(struct args *a)
 {
-	struct peer_cfg *old = malloc(sizeof(a->peers));
+	struct peer_cfg *old = a->peers;
 	int n = a->peer_count;
 
-	if (!old)
-		return -1;
-	memcpy(old, a->peers, sizeof(a->peers));
+	a->peers = NULL;
 	a->peer_count = 0;
+	a->peer_cap = 0;
 
 	for (int i = 0; i < n; i++) {
 		struct peer_cfg *pe = &old[i];
@@ -1299,6 +1328,200 @@ void config_wipe_inline_creds(struct args *a)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* Peer-fingerprints and the mesh peers' indexes                        */
+/* ------------------------------------------------------------------ */
+
+static int fp_cmp(const void *x, const void *y)
+{
+	return memcmp(x, y, 32);
+}
+
+static void fp_list_sort(struct fp_list *l)
+{
+	if (l->count > 1)
+		qsort(l->fp, (size_t)l->count, sizeof(*l->fp), fp_cmp);
+}
+
+bool fp_list_has(const struct fp_list *l, const uint8_t *fp)
+{
+	return l->count &&
+	       bsearch(fp, l->fp, (size_t)l->count, sizeof(*l->fp), fp_cmp);
+}
+
+bool fp_list_same(const struct fp_list *a, const struct fp_list *b)
+{
+	return a->count == b->count &&
+	       (!a->count ||
+		!memcmp(a->fp, b->fp, (size_t)a->count * sizeof(*a->fp)));
+}
+
+int fp_list_copy(struct fp_list *dst, const struct fp_list *src)
+{
+	memset(dst, 0, sizeof(*dst));
+	if (!src->count)
+		return 0;
+	dst->fp = malloc((size_t)src->count * sizeof(*dst->fp));
+	if (!dst->fp)
+		return -1;
+	memcpy(dst->fp, src->fp, (size_t)src->count * sizeof(*dst->fp));
+	dst->count = dst->cap = src->count;
+	return 0;
+}
+
+void fp_list_free(struct fp_list *l)
+{
+	free(l->fp);
+	memset(l, 0, sizeof(*l));
+}
+
+/* By hash, then by position in the config: the first of equal keys wins */
+static int key_cmp(const void *x, const void *y)
+{
+	const struct peer_key *a = x, *b = y;
+	int c = memcmp(a->hash, b->hash, sizeof(a->hash));
+
+	return c ? c : (a->peer > b->peer) - (a->peer < b->peer);
+}
+
+static int name_cmp(const void *x, const void *y)
+{
+	const struct peer_name *a = x, *b = y;
+
+	return strcmp(a->name, b->name);
+}
+
+/*
+ * Once the peers are final: sort every peer-fingerprint list, check that no
+ * two <peer> blocks share a name, and index the mesh peers by key and by
+ * name.  Returns 0, or -1 (logged).
+ */
+static int config_index(struct args *a)
+{
+	int nk = 0, nn = 0;
+
+	fp_list_sort(&a->conn.fps);
+	for (int i = 0; i < a->peer_count; i++) {
+		struct peer_cfg *pe = &a->peers[i];
+
+		/* a shared list is sorted again: harmless */
+		fp_list_sort(&pe->conn.fps);
+		for (int j = 0; j < pe->remote_count; j++)
+			if (pe->remotes[j].own)
+				fp_list_sort(&pe->remotes[j].own->fps);
+		nk += pe->pubkey_b64 != NULL;
+		nn += pe->name && !pe->top;
+	}
+
+	a->keys = nk ? malloc((size_t)nk * sizeof(*a->keys)) : NULL;
+	a->names = nn ? malloc((size_t)nn * sizeof(*a->names)) : NULL;
+	if ((nk && !a->keys) || (nn && !a->names)) {
+		logmsg("config: out of memory\n");
+		return -1;
+	}
+	for (int i = 0; i < a->peer_count; i++) {
+		const struct peer_cfg *pe = &a->peers[i];
+
+		if (pe->name && !pe->top)
+			a->names[a->name_count++] =
+				(struct peer_name){ .name = pe->name, .peer = i };
+		if (!pe->pubkey_b64)
+			continue;
+
+		/* an unusable key is a config error, not a peer that can
+		 * never authenticate
+		 */
+		EVP_PKEY *k = rawkey_pubkey_from_b64(pe->pubkey_b64);
+		struct peer_key *pk = &a->keys[a->key_count];
+
+		if (!k || rawkey_pubkey_hash(k, pk->hash) < 0) {
+			EVP_PKEY_free(k);
+			logmsg("config: <peer> '%s': invalid base64 pubkey\n",
+			       pe->name);
+			return -1;
+		}
+		EVP_PKEY_free(k);
+		pk->peer = i;
+		a->key_count++;
+	}
+	if (a->key_count > 1)
+		qsort(a->keys, (size_t)a->key_count, sizeof(*a->keys),
+		      key_cmp);
+	if (a->name_count > 1)
+		qsort(a->names, (size_t)a->name_count, sizeof(*a->names),
+		      name_cmp);
+	for (int i = 1; i < a->name_count; i++) {
+		if (!strcmp(a->names[i - 1].name, a->names[i].name)) {
+			logmsg("config: <peer> %s: name used twice\n",
+			       a->names[i].name);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+const struct peer_cfg *config_peer_by_key(const struct args *a,
+					  const uint8_t *hash)
+{
+	int lo = 0, hi = a->key_count;
+
+	while (lo < hi) { /* the first entry not below @hash */
+		int mid = lo + (hi - lo) / 2;
+
+		if (memcmp(a->keys[mid].hash, hash, 32) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo < a->key_count && !memcmp(a->keys[lo].hash, hash, 32))
+		return &a->peers[a->keys[lo].peer];
+	return NULL;
+}
+
+const struct peer_cfg *config_peer_by_name(const struct args *a,
+					   const char *name)
+{
+	struct peer_name want = { .name = name };
+	const struct peer_name *n;
+
+	if (!a->name_count)
+		return NULL;
+	n = bsearch(&want, a->names, (size_t)a->name_count, sizeof(*a->names),
+		    name_cmp);
+	if (!n || !a->peers[n->peer].pubkey_b64)
+		return NULL; /* a server: no key, no pins */
+	return &a->peers[n->peer];
+}
+
+void config_free(struct args *a)
+{
+	/* each fingerprint list once: a copy of a conn_cfg shares its list.
+	 * A <connection>'s own settings belong to the one remote that has them.
+	 */
+	for (int i = 0; i < a->peer_count; i++) {
+		struct peer_cfg *pe = &a->peers[i];
+
+		for (int j = 0; j < pe->remote_count; j++) {
+			struct conn_cfg *own = pe->remotes[j].own;
+
+			if (own && own->fps.fp != pe->conn.fps.fp &&
+			    own->fps.fp != a->conn.fps.fp)
+				fp_list_free(&own->fps);
+			free(own);
+		}
+		if (pe->conn.fps.fp != a->conn.fps.fp)
+			fp_list_free(&pe->conn.fps);
+	}
+	free(a->peers);
+	free(a->keys);
+	free(a->names);
+	a->peers = NULL;
+	a->keys = NULL;
+	a->names = NULL;
+	a->peer_count = a->peer_cap = a->key_count = a->name_count = 0;
+	fp_list_free(&a->conn.fps);
+}
+
 static int parse_args_do(int argc, char **argv, struct args *a)
 {
 	memset(a, 0, sizeof(*a));
@@ -1403,7 +1626,7 @@ static int parse_args_do(int argc, char **argv, struct args *a)
 			return -1;
 		}
 		if (c->cert_file || c->cert_inline || c->key_file ||
-		    c->key_inline || c->ca_file || c->ca_inline || c->fp_count) {
+		    c->key_inline || c->ca_file || c->ca_inline || c->fps.count) {
 			logmsg("uvpn: privkey (raw-key mode) is mutually exclusive with cert/key/ca/peer-fingerprint\n");
 			return -1;
 		}
@@ -1432,7 +1655,7 @@ static int parse_args_do(int argc, char **argv, struct args *a)
 			logmsg("uvpn: cert and key (or privkey) are required\n");
 			return -1;
 		}
-		if (!c->ca_file && !c->ca_inline && c->fp_count == 0) {
+		if (!c->ca_file && !c->ca_inline && c->fps.count == 0) {
 			logmsg("uvpn: one of ca or peer-fingerprint is required\n");
 			return -1;
 		}
@@ -1479,14 +1702,18 @@ static int parse_args_do(int argc, char **argv, struct args *a)
 	if (!a->local_vpn4 && !a->local_vpn6 && !a->pull)
 		logmsg(
 			"uvpn: warning: no ifconfig — peers will have no route to this node\n");
-	return config_peers(a);
+	if (config_peers(a) < 0)
+		return -1;
+	return config_index(a);
 }
 
 int parse_args(int argc, char **argv, struct args *a)
 {
 	int ret = parse_args_do(argc, argv, a);
 
-	if (ret < 0) /* what was read so far is not used: wipe it */
+	if (ret < 0) { /* what was read so far is not used: wipe it */
 		config_wipe_inline_creds(a);
+		config_free(a);
+	}
 	return ret;
 }
