@@ -271,15 +271,8 @@ static int send_ack_pkt(struct session *sess)
 
 static void flush_tls_output(struct session *sess)
 {
-	/*
-	 * Maximum TLS bytes per UDP packet.  Each packet needs room for:
-	 *   plaintext framing: ack_block_max(1+8*4+8) + pkt_id(4)      = 45 bytes
-	 *   tls-crypt wire:    opcode(1) + sid(8) + pid(8) + tag(32)   = 49 bytes
-	 * i.e. 94 bytes of worst-case overhead.  Round up to 128 so the
-	 * wire size also stays below the 1472-byte UDP payload limit of a
-	 * 1500-MTU link (no IP fragmentation).
-	 */
-	const int chunk = MAX_PKT_SIZE - 128;
+	/* TLS bytes per packet, so the wire size stays within CTL_MAX_WIRE */
+	const int chunk = CTL_MAX_WIRE - CTL_MAX_OVERHEAD;
 
 	for (;;) {
 		/* Check window capacity BEFORE reading from the BIO so that

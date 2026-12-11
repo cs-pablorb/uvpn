@@ -157,8 +157,8 @@ arrive in.
 
 **TLS** runs over memory BIOs, not a socket: `bio_in`/`bio_out` (`session.c`,
 `session_ssl_new`). `flush_tls_output` pulls ciphertext out of `bio_out` in
-chunks of `MAX_PKT_SIZE - 128` so that after tls-crypt and framing overhead the
-datagram still fits under a 1500-MTU link.
+chunks small enough that, after tls-crypt and framing overhead, the datagram
+is at most `CTL_MAX_WIRE` (1232) bytes and crosses any path unfragmented.
 
 **Key exchange is post-quantum by default**: every session runs TLS 1.3 with
 the hybrid ML-KEM groups `X25519MLKEM768` and `SecP384r1MLKEM1024`
@@ -658,8 +658,13 @@ Not supported: net30 topology, compression.
 
 The wire format adds up to 94 bytes around the TLS payload: plaintext framing
 (ACK block up to 41 + packet-id 4) plus tls-crypt overhead (header 9 +
-packet-id 8 + HMAC tag 32). `flush_tls_output` chunks TLS bytes to
-`MAX_PKT_SIZE - 128` so the wire size stays under the 1472-byte UDP payload of a
-1500-MTU link. The receive buffer in `main.c` is deliberately larger than
-`MAX_PKT_SIZE` so an oversized datagram arrives intact and fails authentication
-visibly instead of being silently truncated by `recvfrom()`.
+packet-id 8 + HMAC tag 32), `CTL_MAX_OVERHEAD`. `flush_tls_output` chunks TLS
+bytes to `CTL_MAX_WIRE - CTL_MAX_OVERHEAD`, so a control datagram is at most
+1232 bytes: the IPv6 minimum MTU (1280) minus the IPv6 and UDP headers. It
+therefore never needs IP fragmentation, on any path. A fragmented chunk is
+easily overtaken by the next one, and a stock server silently drops a new
+client's packets that arrive before its first (the stateless-HMAC
+handshake), which cost a full retransmit timeout on a 1416-MTU mobile link.
+The receive buffer in `main.c` is deliberately larger than `MAX_PKT_SIZE` so
+an oversized datagram arrives intact and fails authentication visibly instead
+of being silently truncated by `recvfrom()`.

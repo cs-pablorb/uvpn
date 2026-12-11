@@ -50,6 +50,21 @@
  */
 #define MAX_PKT_SIZE 1500
 
+/*
+ * Largest control-packet datagram we send: the IPv6 minimum MTU (1280)
+ * minus the IPv6 and UDP headers, so it crosses any path unfragmented.
+ * A fragmented chunk is easily overtaken by the next one, and a stock
+ * server drops a new client's packets that arrive before its first.
+ */
+#define CTL_MAX_WIRE 1232
+
+/*
+ * Worst-case bytes around the TLS payload of a control packet:
+ *   plaintext framing: ack_block_max(1+8*4+8) + pkt_id(4)      = 45 bytes
+ *   tls-crypt wire:    opcode(1) + sid(8) + pid(8) + tag(32)   = 49 bytes
+ */
+#define CTL_MAX_OVERHEAD 94
+
 /* Encode the first byte of a control packet */
 static inline uint8_t pkt_header_encode(uint8_t opcode, uint8_t key_id)
 {
