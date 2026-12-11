@@ -255,6 +255,7 @@ struct remote_slot {
 	const uint8_t (*fps)[32];
 	int fp_count;
 	bool remote_cert_tls; /* the server must present a server cert */
+	const char *tls_groups; /* NULL = the hybrid ML-KEM groups */
 	struct tls_wrap_key initiator_key, responder_key;
 	/* auth-user-pass sent to this (pulled) server: a <pull>'s own, or
 	 * the global one for the main server; empty = none.  Wiped by
@@ -419,6 +420,12 @@ static int link_globals_load(struct link_globals *g, const struct args *a)
 		logmsg("uvpn: failed to load tls-crypt key\n");
 		return -1;
 	}
+	/* the global one; a <pull>'s own is checked with its link */
+	if (a->tls_groups && session_check_groups(a->tls_groups) < 0) {
+		logmsg("uvpn: tls-groups %s: not a list the TLS library takes\n",
+		       a->tls_groups);
+		return -1;
+	}
 	g->have_v2 = a->tls_crypt_v2_file || a->tls_crypt_v2_inline;
 	if (g->have_v2 &&
 	    tls_wrap_key_load_v2(a->tls_crypt_v2_inline ?
@@ -517,6 +524,8 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 	bool server = kind != LINK_PEER;
 
 	rs->server = server;
+	rs->tls_groups = server && cc->tls_groups ? cc->tls_groups :
+						    a->tls_groups;
 	rs->alt_count = cc->remote_count;
 	for (int i = 0; i < cc->remote_count; i++) {
 		resolve_alt(&rs->alts[i], &cc->remotes[i], cc->proto, a);
@@ -531,6 +540,11 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 	else
 		remote_label(rs->label, sizeof(rs->label), rs->alts[0].host,
 			     rs->alts[0].port);
+	if (rs->tls_groups && session_check_groups(rs->tls_groups) < 0) {
+		logmsg("uvpn: %s: tls-groups %s: not a list the TLS library takes\n",
+		       rs->label, rs->tls_groups);
+		return -1;
+	}
 	rs->slot = -1;
 	rs->backoff = BACKOFF_INITIAL;
 	rs->udp_sock = NULL;
@@ -769,6 +783,7 @@ static void session_cfg_trust(const struct app_ctx *ctx, int remote,
 
 	/* only a server we pull from must prove it is a server */
 	cfg->remote_cert_tls_server = rs && rs->remote_cert_tls;
+	cfg->tls_groups = cr ? cr->tls_groups : a->tls_groups;
 	/* the raw key is the (global) mesh identity */
 	cfg->privkey_b64 = rs ? NULL : a->privkey_b64;
 	cfg->pubkey_b64 = rs ? NULL : a->pubkey_b64;
@@ -991,7 +1006,8 @@ static bool link_same(const struct remote_slot *x, const struct remote_slot *y)
 	if (x->server != y->server || x->has_peer != y->has_peer ||
 	    x->remote_random != y->remote_random || strcmp(x->label, y->label) ||
 	    x->alt_count != y->alt_count || x->fp_count != y->fp_count ||
-	    x->remote_cert_tls != y->remote_cert_tls)
+	    x->remote_cert_tls != y->remote_cert_tls ||
+	    !str_eq_null(x->tls_groups, y->tls_groups))
 		return false;
 	/* fingerprints as a set (the parser refuses none twice) */
 	for (int i = 0; i < x->fp_count; i++)
@@ -1319,6 +1335,7 @@ static void reload_adopt_options(struct args *la, const struct args *na)
 	la->redirect_gw4 = na->redirect_gw4;
 	la->redirect_gw6 = na->redirect_gw6;
 	la->remote_cert_tls_server = na->remote_cert_tls_server;
+	la->tls_groups = na->tls_groups;
 	la->cert_file = na->cert_file;
 	la->cert_inline = na->cert_inline;
 	la->key_file = na->key_file;
@@ -1444,6 +1461,13 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 	ctx->responder_key = ng.responder_key;
 	ctx->have_global_tc = ng.have_tc;
 	OPENSSL_cleanse(&ng, sizeof(ng));
+
+	/* inbound sessions offer the global tls-groups: those on the old
+	 * list go (a dialed link compared its own with its settings) */
+	if (!str_eq_null(ctx->args->tls_groups, na.tls_groups))
+		for (int s = 0; s < MAX_SESSIONS; s++)
+			if (ctx->slots[s] && slot_inbound(ctx, s))
+				revoke_session(ctx, s, "tls-groups changed");
 
 	/* Reconcile the trust set (add/revoke peers). */
 	reload_trust(ctx, &na);

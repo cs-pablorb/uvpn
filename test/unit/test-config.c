@@ -299,6 +299,18 @@ static void test_pull_inline_tls_crypt(void)
 	       "<connection> holds only 'remote' and 'proto'");
 }
 
+static void test_tls_groups(void)
+{
+	CHECK(parse(TC X509_ID "ca c\ntls-groups X25519MLKEM768\nremote h\n"
+		    "<pull>\nremote h2\ntls-groups X25519MLKEM768:X25519\n"
+		    "</pull>\n") == 0);
+	CHECK(!strcmp(A.tls_groups, "X25519MLKEM768"));
+	CHECK(!strcmp(A.pulls[0].tls_groups, "X25519MLKEM768:X25519"));
+	REJECT(TC RAWKEY "<peer>\nname n\npubkey P\ntls-groups X25519\n"
+	       "</peer>\n",
+	       "unknown directive 'tls-groups'");
+}
+
 static void test_nothing_to_do(void)
 {
 	REJECT(TC X509_ID "ca c\n", "nothing to connect to");
@@ -740,6 +752,7 @@ int main(void)
 	RUN(test_mesh_identity_required);
 	RUN(test_pull_blocks);
 	RUN(test_pull_errors);
+	RUN(test_tls_groups);
 	RUN(test_tls_crypt_v2);
 	RUN(test_pull_inline_tls_crypt);
 	RUN(test_nothing_to_do);

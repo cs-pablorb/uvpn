@@ -87,6 +87,7 @@ struct conn_creds {
 	const char *ca_file, *ca_inline;
 	const char *tls_crypt; /* file or base64; NULL = inherit global */
 	const char *tls_crypt_v2; /* client key file; NULL = inherit global */
+	const char *tls_groups; /* <pull>: NULL = inherit the global */
 	/* the same keys given inline, as nested blocks */
 	const char *tls_crypt_inline, *tls_crypt_v2_inline;
 	uint8_t fps[MAX_FPS][32];
@@ -139,6 +140,11 @@ struct args {
 	 * which mesh peers keep using)
 	 */
 	const char *tls_crypt_v2_file, *tls_crypt_v2_inline;
+	/* tls-groups: the key-exchange groups to offer; NULL = the hybrid
+	 * ML-KEM ones.  The mesh's and inbound sessions', and the servers'
+	 * unless a <pull> has its own.
+	 */
+	const char *tls_groups;
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
 	const char *ca_file, *ca_inline;

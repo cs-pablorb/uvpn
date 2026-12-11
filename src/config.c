@@ -63,6 +63,10 @@ void usage(const char *prog)
 		"                              OpenVPN-compatible configs\n"
 		"  remote-random               try the server's remotes in a\n"
 		"                              random order\n"
+		"  tls-groups LIST             key-exchange groups to offer, by\n"
+		"                              name, ':'-separated (default: the\n"
+		"                              hybrid ML-KEM X25519MLKEM768:\n"
+		"                              SecP384r1MLKEM1024); others warn\n"
 		"  tls-crypt FILE|BASE64       tls-crypt static key: a file, or\n"
 		"                              (if not a file) a base64 key\n"
 		"  tls-crypt-v2 FILE           tls-crypt-v2 client key, for the\n"
@@ -94,8 +98,9 @@ void usage(const char *prog)
 		"holding 'remote' and 'proto' lines), are failover addresses of\n"
 		"one server, which uses the global credentials.  Each <pull>\n"
 		"block is one more server: its 'remote' lines, 'remote-random',\n"
-		"an optional 'name' and its own cert/key/ca/peer-fingerprint/\n"
-		"tls-crypt (or tls-crypt-v2)/auth-user-pass/remote-cert-tls;\n"
+		"'tls-groups', an optional 'name' and its own cert/key/ca/\n"
+		"peer-fingerprint/tls-crypt (or tls-crypt-v2)/auth-user-pass/\n"
+		"remote-cert-tls;\n"
 		"omitted fields inherit the globals (ca and peer-fingerprint\n"
 		"together, as its trust), except auth-user-pass: a <pull>\n"
 		"sends only its own.\n"
@@ -411,6 +416,10 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 	} else if (!strcmp(opt, "remote-random")) {
 		a->remote_random = true;
 		return 0;
+	} else if (!strcmp(opt, "tls-groups")) {
+		NEED(1);
+		a->tls_groups = rest[0];
+		return 1;
 	} else if (!strcmp(opt, "remote-cert-tls")) {
 		/* Only the server variant: uvpn connects to servers (pull)
 		 * and to mesh peers, never to clients it would vet this way.
@@ -763,6 +772,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				cc->tls_crypt = val;
 			} else if (!strcmp(l, "tls-crypt-v2")) {
 				cc->tls_crypt_v2 = val;
+			} else if (is_pull && !strcmp(l, "tls-groups")) {
+				cc->tls_groups = val;
 			} else if (!strcmp(l, "auth-user-pass")) {
 				/* bare form: credentials in a nested
 				 * <auth-user-pass> block */
