@@ -566,16 +566,24 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 
 	/* a server: the block's key, else the global tls-crypt-v2 key, else
 	 * the global tls-crypt one; a mesh peer: the global tls-crypt key */
-	if (cc->tls_crypt_v2) {
-		if (tls_wrap_key_load_v2(cc->tls_crypt_v2, &rs->initiator_key) < 0) {
+	if (cc->tls_crypt_v2 || cc->tls_crypt_v2_inline) {
+		/* inline wins, as for the other credentials */
+		if (tls_wrap_key_load_v2(cc->tls_crypt_v2_inline ?
+						 cc->tls_crypt_v2_inline :
+						 cc->tls_crypt_v2,
+					 &rs->initiator_key) < 0) {
 			logmsg("uvpn: %s: failed to load tls-crypt-v2 key\n",
 			       rs->label);
 			return -1;
 		}
-	} else if (cc->tls_crypt) {
-		if (tls_wrap_key_load_both_auto(cc->tls_crypt,
-						&rs->initiator_key,
-						&rs->responder_key) < 0) {
+	} else if (cc->tls_crypt || cc->tls_crypt_inline) {
+		if ((cc->tls_crypt_inline ?
+			     tls_wrap_key_load_both_mem(cc->tls_crypt_inline,
+							&rs->initiator_key,
+							&rs->responder_key) :
+			     tls_wrap_key_load_both_auto(cc->tls_crypt,
+							 &rs->initiator_key,
+							 &rs->responder_key)) < 0) {
 			logmsg("uvpn: %s: failed to load tls-crypt key\n",
 			       rs->label);
 			return -1;

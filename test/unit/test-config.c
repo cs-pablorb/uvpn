@@ -277,6 +277,28 @@ static void test_tls_crypt_v2(void)
 	       "tls-crypt is required");
 }
 
+/* a <pull> block's tls-crypt or tls-crypt-v2 key, given inline */
+static void test_pull_inline_tls_crypt(void)
+{
+	CHECK(parse(TC X509_ID "ca c\n<pull>\nremote h\n<tls-crypt>\nKEY\n"
+		    "</tls-crypt>\n</pull>\n") == 0);
+	CHECK(!strcmp(A.pulls[0].tls_crypt_inline, "KEY\n"));
+	CHECK(parse(TC X509_ID "ca c\n<pull>\nremote h\n<tls-crypt-v2>\n"
+		    V2_KEY "</tls-crypt-v2>\n</pull>\n") == 0);
+	CHECK(A.pulls[0].tls_crypt_v2_inline != NULL);
+	REJECT(TC X509_ID "ca c\n<pull>\nremote h\n<tls-crypt-v2>\nKEY\n"
+	       "</tls-crypt-v2>\n</pull>\n",
+	       "<pull>: <tls-crypt-v2> holds no client key");
+	REJECT(TC X509_ID "ca c\n<pull>\nremote h\n<tls-crypt>\nKEY\n"
+	       "</tls-crypt>\n<tls-crypt-v2>\n" V2_KEY "</tls-crypt-v2>\n"
+	       "</pull>\n",
+	       "<pull>: use either tls-crypt or tls-crypt-v2");
+	/* a <connection> holds addresses only */
+	REJECT(TC X509_ID "ca c\n<connection>\nremote h\n<tls-crypt>\nKEY\n"
+	       "</tls-crypt>\n</connection>\n",
+	       "<connection> holds only 'remote' and 'proto'");
+}
+
 static void test_nothing_to_do(void)
 {
 	REJECT(TC X509_ID "ca c\n", "nothing to connect to");
@@ -719,6 +741,7 @@ int main(void)
 	RUN(test_pull_blocks);
 	RUN(test_pull_errors);
 	RUN(test_tls_crypt_v2);
+	RUN(test_pull_inline_tls_crypt);
 	RUN(test_nothing_to_do);
 	RUN(test_pull_directive_gone);
 	RUN(test_server_remotes);

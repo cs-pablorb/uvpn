@@ -87,6 +87,8 @@ struct conn_creds {
 	const char *ca_file, *ca_inline;
 	const char *tls_crypt; /* file or base64; NULL = inherit global */
 	const char *tls_crypt_v2; /* client key file; NULL = inherit global */
+	/* the same keys given inline, as nested blocks */
+	const char *tls_crypt_inline, *tls_crypt_v2_inline;
 	uint8_t fps[MAX_FPS][32];
 	int fp_count; /* 0 and no ca = inherit the global trust */
 	/* this server's own auth-user-pass (file, or a nested inline block;

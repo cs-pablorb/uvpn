@@ -649,8 +649,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			if (*l == '\0' || *l == '#' || *l == ';')
 				continue;
 
-			/* Nested inline credential block: <cert>/<key>/<ca> ...
-			 * </tag>.  Capture the inner PEM verbatim (as the global
+			/* Nested inline credential block: <cert>/<key>/<ca>/
+			 * <tls-crypt>/<tls-crypt-v2> ... </tag>.  Capture the inner PEM verbatim (as the global
 			 * <cert> blocks do) and store it as the *_inline field.
 			 */
 			if (l[0] == '<' && l[1] != '/' && l[ll - 1] == '>') {
@@ -696,6 +696,10 @@ static int store_inline(struct args *a, const char *tag, char *content)
 					field = &cc->ca_inline;
 				else if (!strcmp(btag, "auth-user-pass"))
 					field = &cc->auth_user_pass_inline;
+				else if (!strcmp(btag, "tls-crypt"))
+					field = &cc->tls_crypt_inline;
+				else if (!strcmp(btag, "tls-crypt-v2"))
+					field = &cc->tls_crypt_v2_inline;
 				else {
 					logmsg("config: <%s>: unsupported inline <%s> block\n",
 					       tag, btag);
@@ -787,7 +791,15 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			logmsg("config: <%s> requires a 'remote'\n", tag);
 			return -1;
 		}
-		if (cc->tls_crypt && cc->tls_crypt_v2) {
+		if (cc->tls_crypt_v2_inline &&
+		    !strstr(cc->tls_crypt_v2_inline,
+			    "-----BEGIN OpenVPN tls-crypt-v2 client key-----")) {
+			logmsg("config: <%s>: <tls-crypt-v2> holds no client key\n",
+			       tag);
+			return -1;
+		}
+		if ((cc->tls_crypt || cc->tls_crypt_inline) &&
+		    (cc->tls_crypt_v2 || cc->tls_crypt_v2_inline)) {
 			logmsg("config: <%s>: use either tls-crypt or tls-crypt-v2\n",
 			       tag);
 			return -1;
@@ -795,7 +807,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		if (!is_pull &&
 		    (cc->cert_file || cc->cert_inline || cc->key_file ||
 		     cc->key_inline || cc->ca_file || cc->ca_inline ||
-		     cc->tls_crypt || cc->tls_crypt_v2 || cc->fp_count ||
+		     cc->tls_crypt || cc->tls_crypt_inline ||
+		     cc->tls_crypt_v2 || cc->tls_crypt_v2_inline || cc->fp_count ||
 		     cc->auth_user_pass_file || cc->auth_user_pass_inline)) {
 			logmsg("config: <connection> holds only 'remote' and 'proto': give another server its own credentials in a <pull> block\n");
 			return -1;
