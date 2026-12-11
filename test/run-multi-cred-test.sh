@@ -27,7 +27,8 @@
 #      auth-user-pass: no server sees another server's credentials)
 #   4. negative control: the SAME uvpn run with a SINGLE global credential
 #      set (CL1 + TC1), S1 as the bare remote and S2 as a <pull> block with
-#      no credentials of its own (so it inherits the globals), reaches only
+#      no credentials of its own (so it inherits the global cert/key and
+#      tls-crypt), reaches only
 #      S1 — S2 rejects the wrong client fingerprint and tls-crypt key.  This
 #      proves the per-<pull> credentials in (1) are what made both tunnels
 #      work.
@@ -384,7 +385,7 @@ data_plane_check() {
 # Negative control: prove the per-<pull> creds are what made both work.
 # Restart uvpn with a SINGLE global credential set (cl1 + tc1, pinning BOTH
 # servers): S1 is the bare remote, S2 a credential-less <pull> block that
-# inherits the globals (two bare remotes would be failover addresses of one
+# inherits the global cert/key/tls-crypt (two bare remotes would be failover addresses of one
 # server, so S2 would never even be tried).  S1 accepts cl1/tc1; S2 must
 # reject it (it pins cl2 and uses tc2), so only S1 comes up.
 negative_control() {

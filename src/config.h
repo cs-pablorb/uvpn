@@ -89,7 +89,7 @@ struct conn_creds {
 	uint8_t fps[MAX_FPS][32];
 	int fp_count; /* 0 and no ca = inherit the global trust */
 	/* this server's own auth-user-pass (file, or a nested inline block;
-	 * inline wins); both NULL = inherit the global credentials
+	 * inline wins); both NULL = none sent (never inherited)
 	 */
 	const char *auth_user_pass_file, *auth_user_pass_inline;
 };
@@ -125,7 +125,7 @@ struct args {
 	int connection_count;
 	bool remote_random; /* try the server's remotes in a random order */
 	/* <pull> blocks: each one more server, with its own credentials
-	 * (any field omitted inherits the global one) */
+	 * (any field omitted inherits the global one, but auth-user-pass) */
 	struct conn_creds pulls[MAX_REMOTES];
 	int pull_count;
 	int port;

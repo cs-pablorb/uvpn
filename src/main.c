@@ -262,8 +262,9 @@ struct remote_slot {
 	int fp_count;
 	bool remote_cert_tls; /* the server must present a server cert */
 	struct tls_wrap_key initiator_key, responder_key;
-	/* auth-user-pass sent to this (pulled) server: its block's own or
-	 * the global one; empty = none.  Wiped by remote_free_creds.
+	/* auth-user-pass sent to this (pulled) server: a <pull>'s own, or
+	 * the global one for the main server; empty = none.  Wiped by
+	 * remote_free_creds.
 	 */
 	char auth_user[AUTH_USER_MAX];
 	char auth_pass[AUTH_PASS_MAX];
@@ -486,19 +487,27 @@ static void shuffle(int *v, int n)
 	}
 }
 
+/* What a link is: it decides which global credentials it may use */
+enum link_kind {
+	LINK_MAIN, /* the server of the bare remotes */
+	LINK_PULL, /* a <pull> server */
+	LINK_PEER, /* a mesh <peer> */
+};
+
 /*
- * Fill @rs from the link descriptor @cc (a server we pull from when
- * @server, else a <peer> link): each cert/key/ca field is inline > file >
- * global default (@g), the tls-crypt key is the block's own (file or
- * base64) or the global one, and the result is validated.  The server of
- * the bare remotes and a <peer> link are a @cc with only addresses set, so
- * this one helper serves every link, at startup and on reload.  Returns 0,
- * or -1 on a missing/incomplete credential set (logged).
+ * Fill @rs from the link descriptor @cc, a link of @kind: each
+ * cert/key/ca field is inline > file > global default (@g), the tls-crypt
+ * key is the block's own (file or base64) or the global one, and the
+ * result is validated.  The main server and a <peer> link are a @cc with
+ * only addresses set, so this one helper serves every link, at startup
+ * and on reload.  Returns 0, or -1 on a missing/incomplete credential set
+ * (logged).
  */
 static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
-			const struct conn_creds *cc, bool server)
+			const struct conn_creds *cc, enum link_kind kind)
 {
 	const struct args *a = g->a;
+	bool server = kind != LINK_PEER;
 
 	rs->server = server;
 	rs->alt_count = cc->remote_count;
@@ -565,8 +574,9 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 		return -1;
 	}
 
-	/* auth-user-pass, for a server only: the block's own, else the
-	 * global default */
+	/* auth-user-pass: a <pull> sends its own only (credentials are per
+	 * server, and the global ones must not reach another server), the
+	 * main server the global ones, a mesh peer none */
 	if (!server) {
 		/* a mesh peer never receives credentials */
 	} else if (cc->auth_user_pass_inline || cc->auth_user_pass_file) {
@@ -576,7 +586,7 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 			logmsg("uvpn: %s: bad auth-user-pass\n", rs->label);
 			return -1;
 		}
-	} else {
+	} else if (kind == LINK_MAIN) {
 		memcpy(rs->auth_user, g->auth_user, sizeof(rs->auth_user));
 		memcpy(rs->auth_pass, g->auth_pass, sizeof(rs->auth_pass));
 	}
@@ -1117,11 +1127,12 @@ static int plan_links(const struct link_globals *g, struct reload_plan *p)
 				cc.remotes[cc.remote_count++] = ra;
 			}
 		}
-		if (setup_remote(g, &p->link[p->n++], &cc, true) < 0)
+		if (setup_remote(g, &p->link[p->n++], &cc, LINK_MAIN) < 0)
 			return -1;
 	}
 	for (int i = 0; i < a->pull_count; i++)
-		if (setup_remote(g, &p->link[p->n++], &a->pulls[i], true) < 0)
+		if (setup_remote(g, &p->link[p->n++], &a->pulls[i],
+				 LINK_PULL) < 0)
 			return -1;
 	for (int i = 0; i < a->peer_count; i++) {
 		if (!peer_link(&a->peers[i], &cc))
@@ -1130,7 +1141,7 @@ static int plan_links(const struct link_globals *g, struct reload_plan *p)
 		struct remote_slot *rs = &p->link[p->n];
 
 		p->peer[p->n++] = &a->peers[i];
-		if (setup_remote(g, rs, &cc, false) < 0)
+		if (setup_remote(g, rs, &cc, LINK_PEER) < 0)
 			return -1;
 		rs->peer = a->peers[i];
 		rs->has_peer = true;

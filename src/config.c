@@ -92,7 +92,8 @@ void usage(const char *prog)
 		"block is one more server: its 'remote' lines, 'remote-random',\n"
 		"an optional 'name' and its own cert/key/ca/peer-fingerprint/\n"
 		"tls-crypt/auth-user-pass/remote-cert-tls; omitted fields inherit\n"
-		"the globals (ca and peer-fingerprint together, as its trust).\n"
+		"the globals (ca and peer-fingerprint together, as its trust),\n"
+		"except auth-user-pass: a <pull> sends only its own.\n"
 		"\n"
 		"Mesh peers: one <peer> block each, holding a 'name', its 'pubkey'\n"
 		"(raw key) or 'peer-fingerprint' (certificate), optional 'remote'\n"
@@ -586,7 +587,8 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		/* <pull>: one more server, with an optional 'name', failover
 		 * 'remote's, 'remote-random' and the cert/key/ca/
 		 * peer-fingerprint/tls-crypt/auth-user-pass to use; omitted
-		 * fields inherit the global defaults (the trust as a whole).
+		 * fields inherit the global defaults (the trust as a whole),
+		 * auth-user-pass excepted.
 		 * <connection>: one failover alternative of the main server, as
 		 * in OpenVPN-compatible configs: its 'remote's and 'proto' only.
 		 * An unknown sub-directive or a missing 'remote' is a hard
@@ -1139,20 +1141,24 @@ int parse_args(int argc, char **argv, struct args *a)
 		return -1;
 	}
 
-	/* auth-user-pass is for a server (stock refuses it without pull,
-	 * too): never sent to mesh peers.  A command-line typo is fatal; in a
-	 * (possibly third-party) config file it is ignored.
+	/* The global auth-user-pass is for the server of the bare remotes
+	 * (stock refuses it without pull, too): never sent to a <pull>,
+	 * which sends only its own, nor to mesh peers.  A command-line typo
+	 * is fatal; in a (possibly third-party) config file it is ignored.
 	 */
 	bool servers = server || a->pull_count;
 
-	if (!servers && (a->auth_user_pass_cli || a->auth_user_pass_file ||
-			 a->auth_user_pass_inline)) {
+	if (!server && (a->auth_user_pass_cli || a->auth_user_pass_file ||
+			a->auth_user_pass_inline)) {
 		if (a->auth_user_pass_cli) {
-			logmsg("uvpn: --auth-user-pass requires a server (a remote or a <pull> block)\n");
+			logmsg("uvpn: --auth-user-pass requires a server (a remote; a <pull> block takes its own)\n");
 			return -1;
 		}
-		logmsg("uvpn: warning: auth-user-pass without a server ignored (credentials are only sent to servers)\n");
-		config_wipe_inline_creds(a);
+		if (a->pull_count)
+			logmsg("uvpn: warning: global auth-user-pass ignored: it only goes to the server of the bare remotes, and a <pull> block needs its own\n");
+		else
+			logmsg("uvpn: warning: auth-user-pass without a server ignored (credentials are only sent to servers)\n");
+		wipe_str(&a->auth_user_pass_inline);
 		a->auth_user_pass_file = NULL;
 	}
 

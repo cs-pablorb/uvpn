@@ -541,6 +541,23 @@ static void test_auth_needs_server(void)
 	CHECK(parse(TC X509_ID "ca c\nauth-user-pass a.txt\nremote h\n") ==
 	      0);
 	CHECK(A.auth_user_pass_file);
+
+	/* a <pull> never takes the global credentials: with no main server
+	 * they are dropped, the block's own kept */
+	unit_log_reset();
+	CHECK(parse(TC X509_ID "ca c\n<auth-user-pass>\nu\np\n"
+			       "</auth-user-pass>\n<pull>\nremote h\n"
+			       "<auth-user-pass>\nv\nq\n</auth-user-pass>\n"
+			       "</pull>\n") == 0);
+	CHECK_LOG("global auth-user-pass ignored");
+	CHECK(!A.auth_user_pass_inline && A.pulls[0].auth_user_pass_inline);
+
+	argv[4] = (char *)unit_write_file(TC X509_ID
+					  "ca c\n<pull>\nremote h\n</pull>\n");
+	unit_log_reset();
+	CHECK(parse_args(5, argv, &A) < 0);
+	CHECK_LOG("--auth-user-pass requires a server");
+	unlink(argv[4]);
 }
 
 static void test_connection_alternatives(void)

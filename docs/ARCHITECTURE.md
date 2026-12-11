@@ -384,7 +384,8 @@ the mesh or alone. The bare `remote` lines (or `<connection>` blocks) are one
 server, whose addresses are failover alternatives tried in order (shuffled by
 `remote-random`), using the global credentials, as in a stock client config
 (whose `client` line is ignored). Each further server is a `<pull>` block with
-its own addresses and credentials, inheriting the globals it omits. All
+its own addresses and credentials, inheriting the globals it omits except
+`auth-user-pass`: credentials are per server, so a `<pull>` sends only its own. All
 sessions, mesh peers and pulled servers alike, live on the one MP device. The
 hard problem multi-server solves is **peer-id collision**: a stock server always
 assigns its first client peer-id 0 and stamps that id on the DATA_V2 packets it
@@ -541,11 +542,12 @@ in place (no copies). Notable rules:
   server: `remote` and `proto` only), `<pull>` (another server) and `<peer>` (a
   mesh peer). `<auth-user-pass>` (two lines: user, pass) is a uvpn extension.
   Inline material takes precedence over the corresponding path option.
-- **`auth-user-pass`** requires a server (an error on the command line; ignored
-  with a warning in a config file), and its credentials only ever go to a
-  server we pull from — never to a mesh peer. A `<pull>` may carry its own
-  (`auth-user-pass FILE` or a nested `<auth-user-pass>` block), so each server
-  gets only its own; each link keeps a private copy, the inline text is erased
+- **`auth-user-pass`** (global) requires the server of the bare remotes (an
+  error on the command line; ignored with a warning in a config file), and its
+  credentials go to that server only — never to a `<pull>` or a mesh peer. A
+  `<pull>` may carry its own (`auth-user-pass FILE` or a nested
+  `<auth-user-pass>` block) and sends only those, so each server gets only its
+  own; each link keeps a private copy, the inline text is erased
   from the config buffer once copied (or once a block holding it is refused),
   and every copy is wiped when the run ends.
 - **Links** are at most 16 (the server, the `<pull>` blocks and the dialed

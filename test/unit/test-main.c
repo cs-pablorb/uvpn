@@ -174,6 +174,25 @@ static void test_setup_links(void)
 	CHECK(C.remotes[c].peer.has_fp && C.remotes[c].peer.fp[0] == 0x57);
 }
 
+static void test_pull_auth_not_inherited(void)
+{
+	/* the global credentials go to the main server only, never to a
+	 * <pull> without its own */
+	start(TC X509_ID "ca c\nremote 192.0.2.1\n"
+			 "<auth-user-pass>\nu\np\n</auth-user-pass>\n"
+			 "<pull>\nname other\nremote 192.0.2.2\n</pull>\n"
+			 "<pull>\nname own\nremote 192.0.2.3\n"
+			 "<auth-user-pass>\nv\nq\n</auth-user-pass>\n</pull>\n");
+
+	int m = find_link("192.0.2.1:1194"), o = find_link("other"),
+	    w = find_link("own");
+
+	CHECK(m >= 0 && o >= 0 && w >= 0);
+	CHECK(!strcmp(C.remotes[m].auth_user, "u"));
+	CHECK(!C.remotes[o].auth_user[0] && !C.remotes[o].auth_pass[0]);
+	CHECK(!strcmp(C.remotes[w].auth_user, "v"));
+}
+
 static void test_setup_remote_requirements(void)
 {
 	struct conn_creds cc = { .remotes = { { .host = "h" } },
@@ -184,24 +203,24 @@ static void test_setup_remote_requirements(void)
 	start(TC RAWKEY "<peer>\nname n\npubkey P\n</peer>\n");
 	memset(&rs, 0, sizeof(rs));
 	unit_log_reset();
-	CHECK(setup_remote(&G, &rs, &cc, true) < 0);
+	CHECK(setup_remote(&G, &rs, &cc, LINK_MAIN) < 0);
 	CHECK_LOG("cert and key are required");
 	/* ...while a mesh link presents the raw key */
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&G, &rs, &cc, false) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, LINK_PEER) == 0);
 
 	/* a server needs a ca or fingerprint, a mesh link its <peer>s */
 	start(TC X509_ID "<peer>\nname n\npubkey P\n</peer>\n");
 	memset(&rs, 0, sizeof(rs));
 	unit_log_reset();
-	CHECK(setup_remote(&G, &rs, &cc, true) < 0);
+	CHECK(setup_remote(&G, &rs, &cc, LINK_MAIN) < 0);
 	CHECK_LOG("ca or peer-fingerprint is required");
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&G, &rs, &cc, false) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, LINK_PEER) == 0);
 	CHECK(!rs.ca_file && !rs.ca_inline && !rs.fps && !rs.fp_count);
 	cc.fp_count = 1;
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&G, &rs, &cc, true) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, LINK_MAIN) == 0);
 	CHECK(rs.fps == (const uint8_t(*)[32])cc.fps && rs.fp_count == 1);
 
 	/* a block's trust replaces the global one whole */
@@ -209,17 +228,17 @@ static void test_setup_remote_requirements(void)
 	cc = (struct conn_creds){ .remotes = { { .host = "h" } },
 				  .remote_count = 1, .ca_file = "own" };
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&G, &rs, &cc, true) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, LINK_MAIN) == 0);
 	CHECK(!strcmp(rs.ca_file, "own") && !rs.fps && !rs.fp_count);
 	cc.ca_file = NULL;
 	cc.fp_count = 1;
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&G, &rs, &cc, true) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, LINK_MAIN) == 0);
 	CHECK(!rs.ca_file && !rs.ca_inline && rs.fp_count == 1);
 	CHECK(rs.fps == (const uint8_t(*)[32])cc.fps);
 	cc.fp_count = 0;
 	memset(&rs, 0, sizeof(rs));
-	CHECK(setup_remote(&G, &rs, &cc, true) == 0);
+	CHECK(setup_remote(&G, &rs, &cc, LINK_MAIN) == 0);
 	CHECK(!strcmp(rs.ca_file, "c") && rs.fp_count == 1);
 	CHECK(rs.fps == (const uint8_t(*)[32])A.fps);
 
@@ -228,7 +247,7 @@ static void test_setup_remote_requirements(void)
 	G.have_tc = false;
 	memset(&rs, 0, sizeof(rs));
 	unit_log_reset();
-	CHECK(setup_remote(&G, &rs, &cc, true) < 0);
+	CHECK(setup_remote(&G, &rs, &cc, LINK_MAIN) < 0);
 	CHECK_LOG("tls-crypt required (no global default)");
 }
 
@@ -845,9 +864,9 @@ static void test_reload_plan_globals(void)
 		/* the global tls-crypt key */
 		{ "tls-crypt tc2.key\n" SRV "ca c\n" PULL PEER, false, false,
 		  false },
-		/* the global auth-user-pass: servers only */
+		/* the global auth-user-pass: the main server only */
 		{ TC SRV "ca c\n<auth-user-pass>\nu\np\n</auth-user-pass>\n"
-			 PULL PEER, false, false, true },
+			 PULL PEER, false, true, true },
 		/* the identity presented */
 		{ TC "cert node2.crt\nkey node.key\nifconfig 10.0.0.1\n"
 		     "remote 192.0.2.1\nca c\n" PULL PEER, false, true, false },
@@ -1207,6 +1226,7 @@ int main(void)
 	RUN(test_resolve_alt);
 	RUN(test_peer_link);
 	RUN(test_setup_links);
+	RUN(test_pull_auth_not_inherited);
 	RUN(test_setup_remote_requirements);
 	RUN(test_remote_retry);
 	RUN(test_remote_random);

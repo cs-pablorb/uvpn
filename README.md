@@ -113,7 +113,8 @@ tls-crypt <tls-crypt key>
 Both at once: add the client's `remote` lines and `<ca>`, `<cert>` and
 `<key>` to the mesh config. The server and the mesh share the tls-crypt
 key; a server with credentials of its own, and any further server, goes in
-a `<pull>` block:
+a `<pull>` block. A block takes the global options it omits, except
+`auth-user-pass`, which a `<pull>` sends only when it has its own:
 
 ```
 <pull>
