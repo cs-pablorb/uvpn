@@ -612,12 +612,9 @@ static int vpn_claim_resolve(struct session *sess, struct vpn_claim *c)
 
 	const struct peer_cfg *pe = NULL;
 
-	if (sess->rawkey_mode && sess->matched_peer_name[0])
-		for (int i = 0; i < sess->cfg.peer_count; i++)
-			if (sess->cfg.peers[i].pubkey_b64 &&
-			    !strcmp(sess->cfg.peers[i].name,
-				    sess->matched_peer_name))
-				pe = &sess->cfg.peers[i];
+	if (sess->rawkey_mode && sess->matched_peer_name[0] && sess->cfg.mesh)
+		pe = config_peer_by_name(sess->cfg.mesh,
+					 sess->matched_peer_name);
 	if (!pe || (!pe->vpn_ip4 && !pe->vpn_ip6))
 		return 0; /* nothing pinned */
 
@@ -1919,15 +1916,12 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 	/* Accept the certificate if it matches ANY configured fingerprint;
 	 * record which one so a runtime revocation can target this session.
 	 */
-	for (int i = 0; i < sess->cfg.peer_fingerprint_count; i++) {
-		if (CRYPTO_memcmp(digest, sess->cfg.peer_fingerprints[i], 32) ==
-		    0) {
-			if (!remote_cert_tls_ok(sess, cert))
-				return 0;
-			memcpy(sess->matched_fp, digest, 32);
-			sess->matched_fp_set = true;
-			return 1;
-		}
+	if (sess->cfg.peer_fps && fp_list_has(sess->cfg.peer_fps, digest)) {
+		if (!remote_cert_tls_ok(sess, cert))
+			return 0;
+		memcpy(sess->matched_fp, digest, 32);
+		sess->matched_fp_set = true;
+		return 1;
 	}
 
 	plogmsg(sess->peer_name, "peer certificate matches no configured fingerprint\n");
@@ -1973,20 +1967,20 @@ static int verify_peer_rawkey_cb(int preverify_ok __attribute__((unused)),
 		return 0;
 
 	X509 *cert = X509_STORE_CTX_get_current_cert(ctx);
+	const struct peer_cfg *pe = NULL;
+	uint8_t hash[32];
 
-	/* Accept if the presented public key matches ANY configured <peer>,
-	 * and adopt that peer's name as this session's identity.
+	/* Accept if the presented public key is a configured <peer>'s (looked
+	 * up by its hash, then compared whole), and adopt that peer's name as
+	 * this session's identity.
 	 */
-	for (int i = 0; i < sess->cfg.peer_count; i++) {
-		if (!sess->cfg.peers[i].pubkey_b64)
-			continue; /* a server, or a mesh remote outside <peer> */
-		if (rawkey_cert_pubkey_matches(cert,
-					       sess->cfg.peers[i].pubkey_b64) == 1) {
-			snprintf(sess->matched_peer_name,
-				 sizeof(sess->matched_peer_name), "%s",
-				 sess->cfg.peers[i].name);
-			return 1;
-		}
+	if (sess->cfg.mesh &&
+	    rawkey_pubkey_hash(X509_get0_pubkey(cert), hash) == 0)
+		pe = config_peer_by_key(sess->cfg.mesh, hash);
+	if (pe && rawkey_cert_pubkey_matches(cert, pe->pubkey_b64) == 1) {
+		snprintf(sess->matched_peer_name,
+			 sizeof(sess->matched_peer_name), "%s", pe->name);
+		return 1;
 	}
 
 	plogmsg(sess->peer_name,
@@ -2249,7 +2243,7 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 	}
 
 	/* Peer verification */
-	if (cfg->peer_fingerprint_count > 0) {
+	if (cfg->peer_fps && cfg->peer_fps->count > 0) {
 		/* Custom fingerprint-based verification: no CA needed */
 		SSL_CTX_set_verify(sess->ssl_ctx,
 				   SSL_VERIFY_PEER |

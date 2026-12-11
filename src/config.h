@@ -11,12 +11,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define MAX_PEERS 32 /* <peer> blocks and remotes outside them */
+#define MAX_PEERS 65536 /* <peer> blocks and remotes outside them */
 #define PEER_NAME_MAX 64
 #define REMOTE_HOST_MAX 253 /* a DNS name */
 #define MAX_PEER_REMOTES 16 /* the alternatives of one peer */
 #define MAX_REMOTES 32 /* of all peers together */
-#define MAX_FPS 16
+#define MAX_FPS 65536 /* the peer-fingerprints of one list */
 
 /*
  * Transport protocol.  UNSET (the zero-initialised default) means "inherit":
@@ -31,6 +31,24 @@ enum uvpn_proto {
 };
 
 /*
+ * SHA-256 certificate fingerprints (peer-fingerprint), on the heap.  Sorted
+ * once the config is read, for fp_list_has.  A copy of a conn_cfg shares its
+ * list; config_free frees each list once.
+ */
+struct fp_list {
+	uint8_t (*fp)[32];
+	int count;
+	int cap;
+};
+
+bool fp_list_has(const struct fp_list *l, const uint8_t *fp);
+/* Whether @a and @b (both sorted) hold the same fingerprints */
+bool fp_list_same(const struct fp_list *a, const struct fp_list *b);
+/* A copy of @src in @dst, which owns it; -1 when out of memory */
+int fp_list_copy(struct fp_list *dst, const struct fp_list *src);
+void fp_list_free(struct fp_list *l);
+
+/*
  * How uvpn connects to a peer: its credentials and the settings that apply
  * to one server.  Each certificate, key and CA is a file or inline PEM (an
  * OpenVPN-style <cert>...</cert> block; inline wins).  All pointers
@@ -41,8 +59,7 @@ struct conn_cfg {
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
 	const char *ca_file, *ca_inline;
-	uint8_t fps[MAX_FPS][32]; /* peer-fingerprints */
-	int fp_count;
+	struct fp_list fps; /* peer-fingerprints */
 	const char *tls_crypt; /* a file, or the key in base64 */
 	const char *tls_crypt_inline; /* a <tls-crypt> block */
 	const char *tls_crypt_v2; /* a client key: a file, or its PEM */
@@ -107,6 +124,16 @@ struct peer_cfg {
 	int port; /* its remotes' default port (port in a profile); 0 = --port */
 };
 
+struct peer_key {
+	uint8_t hash[32];
+	int peer;
+};
+
+struct peer_name {
+	const char *name;
+	int peer;
+};
+
 /*
  * Parsed configuration: the peers, and what applies to the whole instance.
  */
@@ -115,8 +142,17 @@ struct args {
 	 * pull), each remote given at the top without pull (a mesh peer of
 	 * its own), and the <peer> blocks.
 	 */
-	struct peer_cfg peers[MAX_PEERS];
+	struct peer_cfg *peers; /* on the heap, freed by config_free */
 	int peer_count;
+	int peer_cap;
+	/* The mesh peers (those with a pubkey), indexed once the config is
+	 * read: by the SHA-256 of their DER public key, and by name.  Each
+	 * entry is an index into peers.
+	 */
+	struct peer_key *keys;
+	int key_count;
+	struct peer_name *names;
+	int name_count;
 	/* The settings given at the top: the profile's own server's, those of
 	 * the mesh remotes given there, and ours toward mesh peers that
 	 * connect to us
@@ -186,6 +222,24 @@ void config_wipe_inline_creds(struct args *a);
  * Returns 0 on success, -1 on error (after printing a message).
  */
 int config_load(const char *path, struct args *a);
+
+/*
+ * config_peer_by_key - the mesh peer whose public key has the SHA-256 @hash
+ * (of its DER SubjectPublicKeyInfo), the first in the config if several;
+ * NULL if none.
+ */
+const struct peer_cfg *config_peer_by_key(const struct args *a,
+					  const uint8_t *hash);
+
+/* config_peer_by_name - the mesh peer named @name, or NULL */
+const struct peer_cfg *config_peer_by_name(const struct args *a,
+					   const char *name);
+
+/*
+ * config_free - free what parse_args allocated for @a: the peers, their
+ * indexes, the <connection>s' own settings and the peer-fingerprint lists.
+ */
+void config_free(struct args *a);
 
 void usage(const char *prog);
 

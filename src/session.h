@@ -26,7 +26,8 @@
 /* Forward declarations */
 typedef struct ldco_context ldco_context_t;
 typedef struct ldco_socket ldco_socket_t;
-struct peer_cfg; /* config.h: a peer; the mesh ones carry a pubkey */
+struct args; /* config.h: the mesh peers, indexed (raw-key mode) */
+struct fp_list; /* config.h: sorted SHA-256 certificate fingerprints */
 struct session;
 
 /* ------------------------------------------------------------------ */
@@ -63,12 +64,12 @@ struct session_cfg {
 	const char *key_file, *key_inline;
 	const char *ca_file, *ca_inline; /* unused when fingerprints set */
 
-	/* Table of acceptable peer certificate fingerprints (SHA-256).
-	 * Shared by all sessions; any match is accepted.
-	 * NULL / 0 means "use CA instead".
+	/* Acceptable peer certificate fingerprints (SHA-256), read at each
+	 * handshake: the running config's or the remote's, which a reload
+	 * updates in place.  Any match is accepted; an empty list at session
+	 * start means "use CA instead".
 	 */
-	const uint8_t (*peer_fingerprints)[32];
-	int peer_fingerprint_count;
+	const struct fp_list *peer_fps;
 
 	/* remote-cert-tls server: the peer's certificate must be a TLS server
 	 * certificate (keyUsage present, EKU serverAuth).  Set for pulled
@@ -79,14 +80,14 @@ struct session_cfg {
 	/* Raw-key (WireGuard-style) authentication.  When privkey_b64 is set
 	 * this mode is active (mutually exclusive with the cert/ca fields
 	 * above): our Ed25519 keypair is wrapped in an in-memory self-signed
-	 * cert, and the peer is authenticated by matching its presented
-	 * public key against @peers (any match accepted), adopting that
-	 * peer's name as the session identity.  All base64 DER.
+	 * cert, and the peer is authenticated by looking its presented
+	 * public key up among the mesh peers of @mesh (the running config,
+	 * which a reload updates in place), adopting that peer's name as the
+	 * session identity.  All base64 DER.
 	 */
 	const char *privkey_b64;
 	const char *pubkey_b64;
-	const struct peer_cfg *peers;
-	int peer_count;
+	const struct args *mesh;
 
 	/* auth-user-pass credentials announced in key_method_2 (pull mode);
 	 * NULL = send empty strings.  A server-pushed auth-token replaces
