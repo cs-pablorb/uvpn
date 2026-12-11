@@ -166,7 +166,10 @@ the hybrid ML-KEM groups `X25519MLKEM768` and `SecP384r1MLKEM1024`
 stock, for instance to add `X25519` for a server without ML-KEM. Like the
 other settings for connecting it may be a server's own, in its `<pull>`
 block; inbound and mesh sessions use the global one. A session that ends
-on a group outside the hybrid ones logs a warning. TLS 1.2 is refused,
+on a group outside the hybrid ones logs a warning. A server without ML-KEM
+does not answer the ClientHello at all, so when a session with a server on
+the default groups times out in its handshake, uvpn suggests `tls-groups`,
+once per server. TLS 1.2 is refused,
 session tickets are off so every handshake runs a full key exchange, and the
 negotiated group is checked against the offered list once the handshake
 completes. Each handshake logs its TLS version and group.

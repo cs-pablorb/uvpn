@@ -9,7 +9,8 @@
 > groups `X25519MLKEM768` or `SecP384r1MLKEM1024`. A classical group, such as
 > X25519 for a server without ML-KEM, is offered only when `tls-groups` lists
 > it, which a server's own settings can do for that server alone; uvpn logs a
-> warning when a session uses one. Data-channel keys always
+> warning when a session uses one. A server without ML-KEM does not answer,
+> and uvpn's log then suggests `tls-groups X25519MLKEM768:X25519`. Data-channel keys always
 > come from the TLS keying-material exporter (EKM); peers without EKM are
 > refused as well.
 
