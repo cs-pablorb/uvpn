@@ -43,6 +43,8 @@ TESTS=(
     run-redirect-test
     run-remote-cert-tls-test
     run-rawkey-test
+    run-many-trust-test
+    run-many-trust-fp-test
     run-tlscrypt-b64-test
     run-auto-dev-test
     run-pq-test
