@@ -114,7 +114,7 @@ the kernel module.
 
 ## Testing
 
-`test/` holds 24 end-to-end tests that run unprivileged in user and network
+`test/` holds 28 end-to-end tests that run unprivileged in user and network
 namespaces; `bash test/run-all.sh` runs each on both data-plane backends. The
 interop tests need an OpenVPN-compatible reference binary, release 2.7.0 or
 later. Kernel-backend runs need an `ovpn` module that accepts
