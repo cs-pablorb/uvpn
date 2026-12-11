@@ -19,6 +19,26 @@ void reliable_init(struct reliable *rel)
 	memset(rel, 0, sizeof(*rel));
 }
 
+void reliable_restart(struct reliable *rel)
+{
+	int srtt = rel->srtt_ms;
+	bool fixed = rel->fixed_timeout;
+
+	reliable_init(rel);
+	rel->srtt_ms = srtt;
+	rel->fixed_timeout = fixed;
+}
+
+/* The timeout a packet starts with */
+static int initial_timeout(const struct reliable *rel)
+{
+	int t = rel->srtt_ms * REL_RTT_FACTOR;
+
+	if (rel->fixed_timeout || !rel->srtt_ms || t > REL_INITIAL_TIMEOUT_MS)
+		return REL_INITIAL_TIMEOUT_MS;
+	return t < REL_MIN_TIMEOUT_MS ? REL_MIN_TIMEOUT_MS : t;
+}
+
 bool reliable_send_window_full(const struct reliable *rel)
 {
 	for (int i = 0; i < REL_SEND_CAPACITY; i++)
@@ -44,20 +64,42 @@ int reliable_enqueue(struct reliable *rel, const uint8_t *buf, size_t len,
 		e->opcode = opcode;
 		e->len = len;
 		memcpy(e->buf, buf, len);
-		e->timeout = REL_INITIAL_TIMEOUT;
-		e->next_retx = now_secs() + e->timeout;
+		e->sent_ms = now_ms();
+		e->timeout_ms = initial_timeout(rel);
+		e->next_retx_ms = e->sent_ms + e->timeout_ms;
+		e->retransmitted = false;
 		return (int)e->packet_id;
 	}
 	return -1; /* window full */
 }
 
-void reliable_process_acks(struct reliable *rel, const uint32_t *ack_ids, int n)
+/* Fold a round-trip sample into the estimate (weight 1/8, as TCP) */
+static void rtt_sample(struct reliable *rel, int64_t rtt)
+{
+	if (rtt < 0)
+		return;
+	if (rtt > REL_MAX_TIMEOUT_MS)
+		rtt = REL_MAX_TIMEOUT_MS;
+	if (!rel->srtt_ms)
+		rel->srtt_ms = rtt ? (int)rtt : 1;
+	else
+		rel->srtt_ms = (int)((7 * (int64_t)rel->srtt_ms + rtt) / 8);
+	if (!rel->srtt_ms)
+		rel->srtt_ms = 1;
+}
+
+void reliable_process_acks(struct reliable *rel, const uint32_t *ack_ids, int n,
+			   int64_t now)
 {
 	for (int a = 0; a < n; a++) {
 		for (int i = 0; i < REL_SEND_CAPACITY; i++) {
-			if (rel->send[i].active &&
-			    rel->send[i].packet_id == ack_ids[a]) {
-				rel->send[i].active = false;
+			struct rel_entry *e = &rel->send[i];
+
+			if (e->active && e->packet_id == ack_ids[a]) {
+				/* an ACK of a resent packet may answer either copy */
+				if (!e->retransmitted)
+					rtt_sample(rel, now - e->sent_ms);
+				e->active = false;
 				break;
 			}
 		}
@@ -115,21 +157,36 @@ const uint8_t *reliable_next_inorder(struct reliable *rel, size_t *len_out,
 	return NULL;
 }
 
-struct rel_entry *reliable_retransmit(struct reliable *rel, time_t now)
+struct rel_entry *reliable_retransmit(struct reliable *rel, int64_t now)
 {
 	for (int i = 0; i < REL_SEND_CAPACITY; i++) {
 		struct rel_entry *e = &rel->send[i];
 
-		if (!e->active || now < e->next_retx)
+		if (!e->active || now < e->next_retx_ms)
 			continue;
 		/* Exponential backoff */
-		e->timeout = e->timeout * 2;
-		if (e->timeout > REL_MAX_TIMEOUT)
-			e->timeout = REL_MAX_TIMEOUT;
-		e->next_retx = now + e->timeout;
+		e->timeout_ms *= 2;
+		if (e->timeout_ms > REL_MAX_TIMEOUT_MS)
+			e->timeout_ms = REL_MAX_TIMEOUT_MS;
+		e->next_retx_ms = now + e->timeout_ms;
+		e->retransmitted = true;
+		rel->srtt_ms = 0;
 		return e;
 	}
 	return NULL;
+}
+
+int64_t reliable_next_retx(const struct reliable *rel)
+{
+	int64_t next = 0;
+
+	for (int i = 0; i < REL_SEND_CAPACITY; i++) {
+		const struct rel_entry *e = &rel->send[i];
+
+		if (e->active && (!next || e->next_retx_ms < next))
+			next = e->next_retx_ms;
+	}
+	return next;
 }
 
 void reliable_queue_ack(struct reliable *rel, uint32_t packet_id)
@@ -201,7 +258,7 @@ bool reliable_parse_ack_block(struct reliable *rel, const uint8_t **buf,
 		ack_ids[i] = ntohl(id_net);
 	}
 
-	reliable_process_acks(rel, ack_ids, n);
+	reliable_process_acks(rel, ack_ids, n, now_ms());
 
 	*buf += need;
 	*len -= need;

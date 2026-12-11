@@ -75,9 +75,10 @@ executable('uvpn',
 # Unit tests (meson test).  A test may include the source file it covers, to
 # reach its static helpers; it then links every other source.
 unit_tests = {
-    'config'  : ['src/config.c', 'src/log.c'],
-    'main'    : uvpn_sources,
-    'session' : uvpn_sources,
+    'config'   : ['src/config.c', 'src/log.c'],
+    'main'     : uvpn_sources,
+    'reliable' : ['src/reliable.c', 'src/log.c'],
+    'session'  : uvpn_sources,
 }
 foreach name, srcs : unit_tests
     covered = name == 'config' ? [] : ['src/@0@.c'.format(name)]

@@ -2188,6 +2188,7 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 
 	reliable_init(&sess->rel_send);
 	reliable_init(&sess->rel_recv);
+	sess->rel_send.fixed_timeout = sess->cfg.tcp;
 
 	/* Allocate SSL context index once */
 	if (g_ssl_ctx_idx < 0)
@@ -2764,8 +2765,8 @@ static int rekey_begin(struct session *sess)
 	sess->auth_pending_reported = false;
 	sess->cr_pending = false;
 
-	reliable_init(&sess->rel_send);
-	reliable_init(&sess->rel_recv);
+	reliable_restart(&sess->rel_send);
+	reliable_restart(&sess->rel_recv);
 
 	if (session_ssl_new(sess) < 0) {
 		sess->state = SESS_ERROR;
@@ -2948,8 +2949,8 @@ static void session_become_responder(struct session *sess)
 	 */
 	memset(&sess->wrap_replay, 0, sizeof(sess->wrap_replay));
 
-	reliable_init(&sess->rel_send);
-	reliable_init(&sess->rel_recv);
+	reliable_restart(&sess->rel_send);
+	reliable_restart(&sess->rel_recv);
 
 	if (session_ssl_new(sess) < 0) {
 		sess->state = SESS_ERROR;
@@ -3201,9 +3202,9 @@ void session_tick(struct session *sess)
 	/* Retransmit overdue send-window entries */
 	struct rel_entry *e;
 
-	while ((e = reliable_retransmit(&sess->rel_send, now)) != NULL) {
-		trace("RETX op=%u pid=%u (timeout now %ds)", e->opcode,
-		      e->packet_id, e->timeout);
+	while ((e = reliable_retransmit(&sess->rel_send, now_ms())) != NULL) {
+		trace("RETX op=%u pid=%u (timeout now %dms)", e->opcode,
+		      e->packet_id, e->timeout_ms);
 		send_control_pkt(sess, e->opcode, sess->key_id, e->buf, e->len,
 				 e->packet_id);
 	}

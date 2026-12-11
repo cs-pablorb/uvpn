@@ -2372,7 +2372,19 @@ int uvpn_main(int argc, char **argv)
 			stdin_idx = nfds++;
 		}
 
-		int n = poll(fds, (nfds_t)nfds, 1000 /* 1-second tick */);
+		/* 1-second tick, sooner for a due control retransmission */
+		int timeout = 1000;
+		int64_t tnow = now_ms();
+
+		for (int i = 0; i < MAX_SESSIONS; i++) {
+			int64_t due = ctx.slots[i] ?
+				reliable_next_retx(&ctx.slots[i]->rel_send) : 0;
+
+			if (due && due - tnow < timeout)
+				timeout = due > tnow ? (int)(due - tnow) : 0;
+		}
+
+		int n = poll(fds, (nfds_t)nfds, timeout);
 
 		if (n < 0) {
 			if (errno == EINTR)

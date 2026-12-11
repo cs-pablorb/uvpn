@@ -438,7 +438,8 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 
 /*
  * session_tick - drive retransmission timers and flush pending TLS output.
- * Should be called on every event-loop iteration (or at least every second).
+ * Should be called on every event-loop iteration, which must come at least
+ * every second and by the earliest control retransmission deadline.
  */
 void session_tick(struct session *sess);
 

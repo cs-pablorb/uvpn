@@ -146,8 +146,13 @@ belongs to, and one carrying another sender session id is dropped.
 
 **Reliability** (`reliable.c`) is a small ARQ: each control packet gets a
 packet-id, sits in a bounded send window, and is retransmitted with exponential
-backoff until ACKed. ACKs (up to 8) are piggybacked on outgoing control
-packets. A subtle but important rule lives in `send_control_pkt` (`session.c`):
+backoff until ACKed. Over UDP the first timeout follows the path: three times
+the smoothed round-trip time measured from ACKs of packets sent once, between
+300 ms and 2 s (2 s until measured, and again after any retransmission, so an
+estimate a slower path invalidated cannot persist); over TCP it stays 2 s, as
+the stream already delivers everything. ACKs (up to 8) are piggybacked on
+outgoing control packets. A subtle but important rule lives in
+`send_control_pkt` (`session.c`):
 until the session is `SESS_ACTIVE`, it re-ACKs the peer's last in-order packet
 on *every* control packet. This is the guard against the
 stateless-HMAC-handshake reorder hazard (and `--mode server`'s CVE-2025-13086
@@ -289,8 +294,10 @@ delivered a single valid control packet within `PREAUTH_TIMEOUT` (5s, an idle
 TCP connection) is reaped.
 
 **Timers.** Every timeout, retransmission, backoff and cadence runs on
-`now_secs()` (`clock.h`), i.e. `CLOCK_BOOTTIME`: monotonic, so wall-clock steps
-(NTP, RTC) neither mass-reap sessions nor freeze reaping, and still counting
+`CLOCK_BOOTTIME` (`clock.h`; in seconds, or milliseconds for control
+retransmissions, which the main loop's `poll()` wakes for): monotonic, so
+wall-clock steps (NTP, RTC) neither mass-reap sessions nor freeze reaping, and
+still counting
 across system suspend, so after a resume a stalled handshake is reaped and a due
 reconnect fires immediately. Only the tls-crypt packet-id timestamp, a wire
 field, is wall-clock time.

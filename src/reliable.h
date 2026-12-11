@@ -11,7 +11,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <time.h>
 
 #include "proto.h"
 
@@ -22,10 +21,19 @@
 /* Maximum ACKs we append to one outgoing packet */
 #define REL_MAX_ACKS 8
 
-/* Initial retransmission timeout (seconds) */
-#define REL_INITIAL_TIMEOUT 2
-/* Maximum retransmission timeout (seconds) */
-#define REL_MAX_TIMEOUT 60
+/*
+ * Retransmission timeouts (ms).  Until the first round trip is measured
+ * a packet waits REL_INITIAL_TIMEOUT_MS; afterwards REL_RTT_FACTOR times
+ * the smoothed round-trip time, within [REL_MIN_TIMEOUT_MS,
+ * REL_INITIAL_TIMEOUT_MS].  Each retransmission doubles it, up to
+ * REL_MAX_TIMEOUT_MS, and discards the estimate: a path that got slower
+ * would otherwise see every packet resent before its ACK, and so never
+ * yield the clean sample that corrects it.
+ */
+#define REL_INITIAL_TIMEOUT_MS 2000
+#define REL_MIN_TIMEOUT_MS 300
+#define REL_MAX_TIMEOUT_MS 60000
+#define REL_RTT_FACTOR 3
 
 /* A single slot in the send or receive window */
 struct rel_entry {
@@ -34,8 +42,11 @@ struct rel_entry {
 	uint8_t opcode; /* control opcode of the (send or recv) packet */
 	uint8_t buf[MAX_PKT_SIZE];
 	size_t len;
-	time_t next_retx; /* only used in send window */
-	int timeout; /* current retransmission timeout, seconds */
+	/* send window only */
+	int64_t sent_ms; /* first transmission */
+	int64_t next_retx_ms; /* next retransmission deadline */
+	int timeout_ms; /* current retransmission timeout */
+	bool retransmitted; /* no round-trip sample from its ACK (Karn) */
 };
 
 /* Pending ACKs to be written into the next outgoing packet */
@@ -55,9 +66,22 @@ struct reliable {
 
 	/* Pending ACKs to piggyback on outgoing packets */
 	struct rel_ack_queue pending_acks;
+
+	/* Smoothed round-trip time (ms) of the send side, 0 until measured */
+	int srtt_ms;
+	/* Always start at REL_INITIAL_TIMEOUT_MS (a stream transport, where
+	 * an early resend only queues a duplicate behind a stall) */
+	bool fixed_timeout;
 };
 
 void reliable_init(struct reliable *rel);
+
+/*
+ * reliable_restart - empty both windows and restart the packet ids, as for
+ * a new key; the round-trip estimate and timeout mode are kept (same peer,
+ * same path).
+ */
+void reliable_restart(struct reliable *rel);
 
 /*
  * reliable_enqueue - copy payload into a send slot and assign a packet_id.
@@ -72,7 +96,7 @@ int reliable_enqueue(struct reliable *rel, const uint8_t *buf, size_t len,
  * @n:       number of entries in @ack_ids
  */
 void reliable_process_acks(struct reliable *rel, const uint32_t *ack_ids,
-			   int n);
+			   int n, int64_t now);
 
 /*
  * reliable_recv - hand an incoming packet to the receive window.
@@ -98,7 +122,13 @@ const uint8_t *reliable_next_inorder(struct reliable *rel, size_t *len_out,
  * Returns NULL when nothing needs retransmission.  Bumps the timeout on return.
  * Call in a loop until NULL.
  */
-struct rel_entry *reliable_retransmit(struct reliable *rel, time_t now);
+struct rel_entry *reliable_retransmit(struct reliable *rel, int64_t now);
+
+/*
+ * reliable_next_retx - the earliest retransmission deadline (ms, on the
+ * timer clock), or 0 when nothing awaits an ACK.
+ */
+int64_t reliable_next_retx(const struct reliable *rel);
 
 /*
  * reliable_send_window_full - true when no more outgoing slots are available.
