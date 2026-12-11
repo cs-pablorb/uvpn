@@ -233,6 +233,7 @@ struct remote_slot {
 	bool remote_cert_tls; /* the server must prove it is one */
 	const char *tls_groups; /* NULL = the hybrid ML-KEM groups */
 	int poll_timeout; /* server-poll-timeout, seconds; 0 = none */
+	bool groups_hinted; /* the tls-groups hint was logged */
 	int slot; /* index into slots[], -1 when down */
 	int backoff; /* current reconnect backoff, seconds */
 	time_t retry_at; /* 0 = no retry scheduled */
@@ -2202,6 +2203,16 @@ static int uvpn_run(int argc, char **argv)
 				plogmsg(s->peer_name,
 					"session for peer %u %s\n",
 					s->cfg.dco_peer_id, why);
+				/* a server without ML-KEM leaves our
+				 * ClientHello unanswered: say so, once
+				 */
+				if (s->state == SESS_TLS_HANDSHAKE && rr >= 0 &&
+				    s->cfg.pull && !s->cfg.tls_groups &&
+				    !ctx.remotes[rr].groups_hinted) {
+					plogmsg(s->peer_name,
+						"a server without post-quantum key exchange (ML-KEM) does not answer: for such a server, add \"tls-groups X25519MLKEM768:X25519\" to its settings\n");
+					ctx.remotes[rr].groups_hinted = true;
+				}
 				session_destroy(&ctx, i, false);
 				schedule_reconnect(&ctx, i);
 			}
