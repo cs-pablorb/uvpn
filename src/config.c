@@ -38,6 +38,8 @@
 #include "log.h"
 
 #define MAX_CONFIG_DEPTH 5 /* nested "config" includes */
+/* a file's size limit: room for MAX_PEERS <peer> blocks */
+#define CONFIG_FILE_MAX (16 * 1024 * 1024)
 #define MAX_LINE_TOKENS 8
 
 /* apply_option()/store_inline() sentinel: the option/inline tag is not
@@ -180,16 +182,17 @@ static int parse_fingerprint(const char *str, uint8_t out[32])
 
 static int add_fingerprint(struct args *a, const char *str)
 {
-	if (a->fp_count >= MAX_FPS) {
+	uint8_t fp[32];
+
+	if (parse_fingerprint(str, fp) < 0) {
+		logmsg("config: invalid fingerprint: %s\n", str);
+		return -1;
+	}
+	if (fp_list_add(&a->fps, fp, MAX_FPS) < 0) {
 		logmsg("config: too many fingerprints (max %d)\n",
 			MAX_FPS);
 		return -1;
 	}
-	if (parse_fingerprint(str, a->fps[a->fp_count]) < 0) {
-		logmsg("config: invalid fingerprint: %s\n", str);
-		return -1;
-	}
-	a->fp_count++;
 	return 0;
 }
 
@@ -561,14 +564,14 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		 * or a missing field is a hard error (silently dropping a peer
 		 * key is security-relevant).
 		 */
-		if (a->peer_count >= MAX_PEERS) {
+		struct peer_id *pe = peer_table_add(&a->peers, MAX_PEERS);
+		char *save = NULL;
+
+		if (!pe) {
 			logmsg("config: too many <peer> blocks (max %d)\n",
 				MAX_PEERS);
 			return -1;
 		}
-
-		struct peer_id *pe = &a->peers[a->peer_count];
-		char *save = NULL;
 
 		for (char *l = strtok_r(content, "\n", &save); l;
 		     l = strtok_r(NULL, "\n", &save)) {
@@ -643,7 +646,6 @@ static int store_inline(struct args *a, const char *tag, char *content)
 			logmsg("config: <peer> requires a 'name' and either a 'pubkey' or a 'peer-fingerprint'\n");
 			return -1;
 		}
-		a->peer_count++;
 	} else if (!strcmp(tag, "connection") || !strcmp(tag, "pull")) {
 		/* <pull>: one more server, with an optional 'name', failover
 		 * 'remote's, 'remote-random' and the cert/key/ca/
@@ -809,18 +811,18 @@ static int store_inline(struct args *a, const char *tag, char *content)
 				if (*val)
 					cc->auth_user_pass_file = val;
 			} else if (!strcmp(l, "peer-fingerprint")) {
-				if (cc->fp_count >= MAX_FPS) {
-					logmsg("config: <%s>: too many peer-fingerprints (max %d)\n",
-					       tag, MAX_FPS);
-					return -1;
-				}
-				if (parse_fingerprint(
-					    val, cc->fps[cc->fp_count]) < 0) {
+				uint8_t fp[32];
+
+				if (parse_fingerprint(val, fp) < 0) {
 					logmsg("config: <%s>: invalid fingerprint: %s\n",
 					       tag, val);
 					return -1;
 				}
-				cc->fp_count++;
+				if (fp_list_add(&cc->fps, fp, MAX_FPS) < 0) {
+					logmsg("config: <%s>: too many peer-fingerprints (max %d)\n",
+					       tag, MAX_FPS);
+					return -1;
+				}
 			} else {
 				logmsg("config: <%s>: unknown directive '%s'\n",
 				       tag, l);
@@ -848,7 +850,7 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		    (cc->cert_file || cc->cert_inline || cc->key_file ||
 		     cc->key_inline || cc->ca_file || cc->ca_inline ||
 		     cc->tls_crypt || cc->tls_crypt_inline ||
-		     cc->tls_crypt_v2 || cc->tls_crypt_v2_inline || cc->fp_count ||
+		     cc->tls_crypt_v2 || cc->tls_crypt_v2_inline || cc->fps.count ||
 		     cc->auth_user_pass_file || cc->auth_user_pass_inline)) {
 			logmsg("config: <connection> holds only 'remote' and 'proto': give another server its own credentials in a <pull> block\n");
 			return -1;
@@ -886,7 +888,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 	long size = ftell(fp);
 
 	fseek(fp, 0, SEEK_SET);
-	if (size < 0 || size > 1024 * 1024) {
+	if (size < 0 || size > CONFIG_FILE_MAX) {
 		logmsg("config: %s: unreasonable file size\n", path);
 		fclose(fp);
 		return -1;
@@ -1074,8 +1076,19 @@ void config_files_release(struct config_files *f)
 	f->count = 0;
 }
 
+void config_free_trust(struct args *a)
+{
+	peer_table_free(&a->peers);
+	fp_list_free(&a->fps);
+	for (int i = 0; i < MAX_REMOTES; i++)
+		fp_list_free(&a->pulls[i].fps);
+	for (int i = 0; i < MAX_ALTS; i++)
+		fp_list_free(&a->connections[i].fps);
+}
+
 void config_release(struct args *a)
 {
+	config_free_trust(a);
 	config_files_release(&a->files);
 }
 
@@ -1132,8 +1145,8 @@ int parse_args(int argc, char **argv, struct args *a)
 	bool server = alts > 0;
 	int links = server + a->pull_count;
 
-	for (int i = 0; i < a->peer_count; i++) {
-		const char *n = a->peers[i].name;
+	for (int i = 0; i < a->peers.count; i++) {
+		const char *n = a->peers.list[i].name;
 
 		/* the session identity it becomes is at most 63 characters */
 		if (strlen(n) >= 64 || strpbrk(n, " \t")) {
@@ -1141,15 +1154,16 @@ int parse_args(int argc, char **argv, struct args *a)
 			       n);
 			return -1;
 		}
-		if (a->peers[i].remote_count)
+		if (a->peers.list[i].remote_count)
 			links++;
-		for (int j = 0; j < i; j++)
-			if (!strcmp(a->peers[j].name, a->peers[i].name)) {
-				logmsg("uvpn: duplicate <peer> name '%s'\n",
-				       a->peers[i].name);
-				return -1;
-			}
 	}
+	if (peer_table_index_names(&a->peers) < 0)
+		return -1;
+	fp_list_sort(&a->fps);
+	for (int i = 0; i < a->pull_count; i++)
+		fp_list_sort(&a->pulls[i].fps);
+	for (int i = 0; i < a->connection_count; i++)
+		fp_list_sort(&a->connections[i].fps);
 	if (links > MAX_REMOTES) {
 		logmsg("uvpn: too many servers and dialed <peer> blocks (max %d)\n",
 		       MAX_REMOTES);
@@ -1173,7 +1187,7 @@ int parse_args(int argc, char **argv, struct args *a)
 				return -1;
 			}
 	}
-	if (!server && !a->pull_count && !a->peer_count) {
+	if (!server && !a->pull_count && !a->peers.count) {
 		logmsg("uvpn: nothing to connect to: give a 'remote', a <pull> or a <peer>\n");
 		return -1;
 	}
@@ -1190,7 +1204,7 @@ int parse_args(int argc, char **argv, struct args *a)
 		logmsg("uvpn: tls-crypt is required\n");
 		return -1;
 	}
-	if (a->peer_count && !tc) {
+	if (a->peers.count && !tc) {
 		/* a tls-crypt-v2 client key only works toward a server:
 		 * uvpn cannot unwrap another client's key */
 		logmsg("uvpn: tls-crypt is required%s\n",
@@ -1203,7 +1217,7 @@ int parse_args(int argc, char **argv, struct args *a)
 			logmsg("uvpn: cert and key are required for the server\n");
 			return -1;
 		}
-		if (!a->ca_file && !a->ca_inline && a->fp_count == 0) {
+		if (!a->ca_file && !a->ca_inline && a->fps.count == 0) {
 			logmsg("uvpn: one of ca or peer-fingerprint is required for the server\n");
 			return -1;
 		}
@@ -1217,11 +1231,11 @@ int parse_args(int argc, char **argv, struct args *a)
 			logmsg("uvpn: privkey requires pubkey\n");
 			return -1;
 		}
-		if (a->peer_count == 0) {
+		if (a->peers.count == 0) {
 			logmsg("uvpn: raw-key mode requires at least one <peer> block\n");
 			return -1;
 		}
-	} else if (a->peer_count &&
+	} else if (a->peers.count &&
 		   ((!a->cert_file && !a->cert_inline) ||
 		    (!a->key_file && !a->key_inline))) {
 		/* the mesh identity presented to every <peer> */
@@ -1255,9 +1269,9 @@ int parse_args(int argc, char **argv, struct args *a)
 
 	/* a server pushes our addresses: a static one with only a server
 	 * looks like a mesh config of old, where 'remote' meant a peer */
-	if (server && !a->peer_count && (a->local_vpn4 || a->local_vpn6))
+	if (server && !a->peers.count && (a->local_vpn4 || a->local_vpn6))
 		logmsg("uvpn: warning: static ifconfig with only a server: 'remote' is a server to pull from; declare mesh peers in <peer> blocks\n");
-	if (a->peer_count && !a->local_vpn4 && !a->local_vpn6)
+	if (a->peers.count && !a->local_vpn4 && !a->local_vpn6)
 		logmsg("uvpn: warning: no ifconfig — mesh peers will have no route to this node\n");
 	return 0;
 }

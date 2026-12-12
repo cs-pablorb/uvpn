@@ -264,3 +264,16 @@ out:
 	EVP_PKEY_free(pkey);
 	return rc;
 }
+
+bool rawkey_pubkey_hash(EVP_PKEY *pkey, uint8_t out[32])
+{
+	unsigned char *der = NULL;
+	unsigned int len = 32;
+	int n = pkey ? i2d_PUBKEY(pkey, &der) : -1;
+	bool ok = n > 0 &&
+		  EVP_Digest(der, (size_t)n, out, &len, EVP_sha256(), NULL) &&
+		  len == 32;
+
+	OPENSSL_free(der);
+	return ok;
+}

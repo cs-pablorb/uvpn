@@ -604,15 +604,13 @@ static int vpn_claim_resolve(struct session *sess, struct vpn_claim *c)
 	}
 
 	const struct peer_id *pe = NULL;
+	const char *name = sess->matched_peer_name;
 
-	if (sess->matched_peer_name[0])
-		for (int i = 0;
-		     sess->cfg.peer_count && i < *sess->cfg.peer_count; i++)
-			if (!strcmp(sess->cfg.peers[i].name,
-				    sess->matched_peer_name)) {
-				pe = &sess->cfg.peers[i];
-				break;
-			}
+	if (name[0] && sess->cfg.peer_one)
+		pe = strcmp(sess->cfg.peer_one->name, name) ? NULL :
+							      sess->cfg.peer_one;
+	else if (name[0] && sess->cfg.peers)
+		pe = peer_table_by_name(sess->cfg.peers, name);
 	if (!pe || (!pe->vpn_ip4 && !pe->vpn_ip6))
 		return 0; /* nothing pinned */
 
@@ -1913,15 +1911,17 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 	/* Accept the certificate if it matches ANY configured fingerprint;
 	 * record which one so a runtime revocation can target this session.
 	 */
-	for (int i = 0; i < sess->cfg.peer_fingerprint_count; i++) {
-		if (CRYPTO_memcmp(digest, sess->cfg.peer_fingerprints[i], 32) ==
-		    0) {
-			if (!remote_cert_tls_ok(sess, cert))
-				return 0;
-			memcpy(sess->matched_fp, digest, 32);
-			sess->matched_fp_set = true;
-			return 1;
-		}
+	const struct fp_list fps = {
+		.fp = (uint8_t(*)[32])sess->cfg.peer_fingerprints,
+		.count = sess->cfg.peer_fingerprint_count,
+	};
+
+	if (fp_list_has(&fps, digest)) {
+		if (!remote_cert_tls_ok(sess, cert))
+			return 0;
+		memcpy(sess->matched_fp, digest, 32);
+		sess->matched_fp_set = true;
+		return 1;
 	}
 
 	plogmsg(sess->peer_name, "peer certificate matches no configured fingerprint\n");
@@ -1966,15 +1966,15 @@ static int peer_entry_accept(struct session *sess, X509 *cert)
 	    dlen != 32)
 		return 0;
 
-	for (int i = 0; sess->cfg.peer_count && i < *sess->cfg.peer_count;
-	     i++) {
-		const struct peer_id *pe = &sess->cfg.peers[i];
-		bool ok = pe->has_fp ?
-			CRYPTO_memcmp(digest, pe->fp, 32) == 0 :
-			rawkey_cert_pubkey_matches(cert, pe->pubkey_b64) == 1;
+	const struct peer_id *pe =
+		sess->cfg.peer_one ?
+			(peer_id_matches(sess->cfg.peer_one, cert, digest) ?
+				 sess->cfg.peer_one :
+				 NULL) :
+		sess->cfg.peers ? peer_table_match(sess->cfg.peers, cert, digest) :
+				  NULL;
 
-		if (!ok)
-			continue;
+	if (pe) {
 		snprintf(sess->matched_peer_name,
 			 sizeof(sess->matched_peer_name), "%s", pe->name);
 		if (pe->has_fp) {
@@ -2253,7 +2253,7 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 
 	/* Peer verification: a mesh peer against the <peer> list, a server
 	 * against its peer-fingerprints or CA */
-	if (cfg->peer_count && *cfg->peer_count > 0) {
+	if (cfg->peer_one || (cfg->peers && cfg->peers->count > 0)) {
 		SSL_CTX_set_verify(sess->ssl_ctx,
 				   SSL_VERIFY_PEER |
 					   SSL_VERIFY_FAIL_IF_NO_PEER_CERT,

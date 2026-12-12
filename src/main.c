@@ -254,8 +254,7 @@ struct remote_slot {
 	const char *cert_file, *cert_inline;
 	const char *key_file, *key_inline;
 	const char *ca_file, *ca_inline;
-	const uint8_t (*fps)[32];
-	int fp_count;
+	struct fp_list fps; /* its own sorted copy; freed by remote_free_creds */
 	bool remote_cert_tls; /* the server must present a server cert */
 	const char *tls_groups; /* NULL = the hybrid ML-KEM groups */
 	bool groups_hinted; /* the tls-groups hint was logged */
@@ -569,16 +568,16 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 	/* the server's trust is inherited whole: a block's own ca or
 	 * fingerprints replace both global ones (fingerprints would else
 	 * override its ca) */
-	if (cc->ca_inline || cc->ca_file || cc->fp_count) {
+	if (cc->ca_inline || cc->ca_file || cc->fps.count) {
 		rs->ca_inline = cc->ca_inline;
 		rs->ca_file = cc->ca_inline ? NULL : cc->ca_file;
-		rs->fps = cc->fp_count ? cc->fps : NULL;
-		rs->fp_count = cc->fp_count;
+		if (fp_list_copy(&rs->fps, &cc->fps) < 0)
+			goto oom;
 	} else {
 		rs->ca_inline = a->ca_inline;
 		rs->ca_file = a->ca_file;
-		rs->fps = a->fp_count ? a->fps : NULL;
-		rs->fp_count = a->fp_count;
+		if (fp_list_copy(&rs->fps, &a->fps) < 0)
+			goto oom;
 	}
 
 	/* a server: the block's key, else the global tls-crypt-v2 key, else
@@ -646,7 +645,7 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 		}
 	}
 	if (server) {
-		if (!rs->ca_file && !rs->ca_inline && rs->fp_count == 0) {
+		if (!rs->ca_file && !rs->ca_inline && rs->fps.count == 0) {
 			logmsg("uvpn: %s: ca or peer-fingerprint is required\n",
 			       rs->label);
 			return -1;
@@ -656,8 +655,7 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 	} else {
 		/* a mesh peer is verified by its <peer>, never by these */
 		rs->ca_file = rs->ca_inline = NULL;
-		rs->fps = NULL;
-		rs->fp_count = 0;
+		fp_list_free(&rs->fps);
 		/* and is shown the raw key, when there is one */
 		if (a->privkey_b64) {
 			rs->cert_file = rs->cert_inline = NULL;
@@ -665,6 +663,9 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 		}
 	}
 	return 0;
+oom:
+	logmsg("uvpn: %s: out of memory\n", rs->label);
+	return -1;
 }
 
 static char *own_str(const char *s)
@@ -677,8 +678,8 @@ static char *own_str(const char *s)
  * do not depend on the reload's config buffer (startup remotes instead point
  * into the startup config buffer and are never owned).  The tls-crypt
  * material is already loaded into the slot's keys by setup_remote, so only the
- * fields a (re)connect re-reads need owning: hosts and cert/key/ca and the
- * fingerprint table.  Freed by remote_free_creds on removal.
+ * fields a (re)connect re-reads need owning: hosts and cert/key/ca (the
+ * fingerprints are a copy already).  Freed by remote_free_creds on removal.
  */
 static void remote_own_creds(struct remote_slot *rs)
 {
@@ -690,17 +691,6 @@ static void remote_own_creds(struct remote_slot *rs)
 	rs->key_inline = own_str(rs->key_inline);
 	rs->ca_file = own_str(rs->ca_file);
 	rs->ca_inline = own_str(rs->ca_inline);
-	if (rs->fp_count) {
-		uint8_t (*fps)[32] = malloc((size_t)rs->fp_count * 32);
-
-		if (fps) {
-			memcpy(fps, rs->fps, (size_t)rs->fp_count * 32);
-			rs->fps = fps;
-		} else {
-			rs->fp_count = 0;
-			rs->fps = NULL;
-		}
-	}
 	rs->owned = true;
 }
 
@@ -708,6 +698,7 @@ static void remote_free_creds(struct remote_slot *rs)
 {
 	OPENSSL_cleanse(rs->auth_user, sizeof(rs->auth_user));
 	OPENSSL_cleanse(rs->auth_pass, sizeof(rs->auth_pass));
+	fp_list_free(&rs->fps); /* every link owns its copy */
 	if (!rs->owned)
 		return; /* startup creds live in the config buffer */
 	for (int i = 0; i < rs->alt_count; i++)
@@ -718,7 +709,6 @@ static void remote_free_creds(struct remote_slot *rs)
 	free((void *)rs->key_inline);
 	free((void *)rs->ca_file);
 	free((void *)rs->ca_inline);
-	free((void *)rs->fps);
 	rs->owned = false;
 }
 
@@ -745,7 +735,6 @@ static int on_pre_activate(struct session *sess, void *arg);
 static void session_cfg_trust(const struct app_ctx *ctx, int remote,
 			      struct session_cfg *cfg)
 {
-	static const int one = 1;
 	const struct args *a = ctx->args;
 	const struct remote_slot *cr = remote >= 0 ? &ctx->remotes[remote] :
 						     NULL;
@@ -763,21 +752,16 @@ static void session_cfg_trust(const struct app_ctx *ctx, int remote,
 	cfg->wrap_key_responder = cr ? cr->responder_key : ctx->responder_key;
 
 	/* A server by its own fingerprints or CA; a mesh peer by <peer> only:
-	 * the one it was dialed as, else any (counted live, as a reload
-	 * rewrites the table) */
+	 * the one it was dialed as, else any (read live, as a reload
+	 * replaces the table) */
 	if (rs) {
 		cfg->peers = NULL;
-		cfg->peer_count = NULL;
-		cfg->peer_fingerprints = rs->fps;
-		cfg->peer_fingerprint_count = rs->fp_count;
+		cfg->peer_one = NULL;
+		cfg->peer_fingerprints = rs->fps.fp;
+		cfg->peer_fingerprint_count = rs->fps.count;
 	} else {
-		if (cr && cr->has_peer) {
-			cfg->peers = &cr->peer;
-			cfg->peer_count = &one;
-		} else {
-			cfg->peers = a->peers;
-			cfg->peer_count = &a->peer_count;
-		}
+		cfg->peer_one = cr && cr->has_peer ? &cr->peer : NULL;
+		cfg->peers = cfg->peer_one ? NULL : &a->peers;
 		cfg->peer_fingerprints = NULL;
 		cfg->peer_fingerprint_count = 0;
 		cfg->ca_file = NULL;
@@ -986,14 +970,6 @@ static int remote_connect(struct app_ctx *ctx, int r)
 	return 0;
 }
 
-static bool fp_present(const uint8_t (*fps)[32], int n, const uint8_t *fp)
-{
-	for (int i = 0; i < n; i++)
-		if (memcmp(fps[i], fp, 32) == 0)
-			return true;
-	return false;
-}
-
 static bool str_eq_null(const char *a, const char *b)
 {
 	return a == b || (a && b && !strcmp(a, b));
@@ -1008,14 +984,11 @@ static bool link_same(const struct remote_slot *x, const struct remote_slot *y)
 {
 	if (x->server != y->server || x->has_peer != y->has_peer ||
 	    x->remote_random != y->remote_random || strcmp(x->label, y->label) ||
-	    x->alt_count != y->alt_count || x->fp_count != y->fp_count ||
+	    x->alt_count != y->alt_count ||
 	    x->remote_cert_tls != y->remote_cert_tls ||
-	    !str_eq_null(x->tls_groups, y->tls_groups))
+	    !str_eq_null(x->tls_groups, y->tls_groups) ||
+	    !fp_list_same(&x->fps, &y->fps)) /* sets, sorted */
 		return false;
-	/* fingerprints as a set (the parser refuses none twice) */
-	for (int i = 0; i < x->fp_count; i++)
-		if (!fp_present(y->fps, y->fp_count, x->fps[i]))
-			return false;
 	for (int i = 0; i < x->alt_count; i++)
 		if (strcmp(x->alts[i].host, y->alts[i].host) ||
 		    x->alts[i].port != y->alts[i].port ||
@@ -1036,10 +1009,10 @@ static bool link_same(const struct remote_slot *x, const struct remote_slot *y)
 }
 
 /* Add link @link (set up from the reloaded config) at runtime: take a free
- * slot, own copies of its credentials (its fingerprints may live in the
- * parsed config) and connect.  No effect on existing links. */
-static void reload_add_remote(struct app_ctx *ctx,
-			      const struct remote_slot *link, bool *keep)
+ * slot, its fingerprints and own copies of its credentials, and connect.
+ * No effect on existing links. */
+static void reload_add_remote(struct app_ctx *ctx, struct remote_slot *link,
+			      bool *keep)
 {
 	int idx = find_free_remote(ctx);
 
@@ -1052,6 +1025,7 @@ static void reload_add_remote(struct app_ctx *ctx,
 	struct remote_slot *rs = &ctx->remotes[idx];
 
 	*rs = *link;
+	memset(&link->fps, 0, sizeof(link->fps)); /* the slot owns them now */
 	remote_own_creds(rs);
 	rs->used = true;
 	keep[idx] = true;
@@ -1061,21 +1035,16 @@ static void reload_add_remote(struct app_ctx *ctx,
 		remote_retry(rs);
 }
 
-/* @pe (from the running config) is still trusted, with the same VPN IP
- * pins — a changed pin revokes the live session like a removed <peer>
- * (it may hold an address it is no longer allowed). */
-static bool peer_present(const struct peer_id *peers, int n,
-			 const struct peer_id *pe)
+/* <peer> @x (of the new config) trusts what @y (of the running one, by the
+ * same name) did, with the same VPN IP pins — a changed pin revokes the
+ * live session like a removed <peer> (it may hold an address it is no
+ * longer allowed). */
+static bool peer_same(const struct peer_id *x, const struct peer_id *y)
 {
-	for (int i = 0; i < n; i++)
-		if (!strcmp(peers[i].name, pe->name) &&
-		    str_eq_null(peers[i].pubkey_b64, pe->pubkey_b64) &&
-		    peers[i].has_fp == pe->has_fp &&
-		    !memcmp(peers[i].fp, pe->fp, sizeof(pe->fp)) &&
-		    str_eq_null(peers[i].vpn_ip4, pe->vpn_ip4) &&
-		    str_eq_null(peers[i].vpn_ip6, pe->vpn_ip6))
-			return true;
-	return false;
+	return str_eq_null(x->pubkey_b64, y->pubkey_b64) &&
+	       x->has_fp == y->has_fp && !memcmp(x->fp, y->fp, sizeof(x->fp)) &&
+	       str_eq_null(x->vpn_ip4, y->vpn_ip4) &&
+	       str_eq_null(x->vpn_ip6, y->vpn_ip6);
 }
 
 /* Drop the live session in @slot because its authenticating credential was
@@ -1096,39 +1065,39 @@ static void revoke_session(struct app_ctx *ctx, int slot, const char *why)
  * future handshakes use it.  The trust strings live in the reload's config
  * buffer, kept until the run ends, like the startup ones.
  */
-static void reload_trust(struct app_ctx *ctx, const struct args *na)
+static void reload_trust(struct app_ctx *ctx, struct args *na)
 {
 	struct args *la = (struct args *)ctx->args;
 
-	for (int i = 0; i < la->fp_count; i++) {
-		if (fp_present(na->fps, na->fp_count, la->fps[i]))
-			continue;
-		for (int s = 0; s < MAX_SESSIONS; s++) {
-			struct session *ss = ctx->slots[s];
+	for (int s = 0; s < MAX_SESSIONS; s++) {
+		struct session *ss = ctx->slots[s];
 
-			/* a <peer> session answers to its <peer> (below) */
-			if (ss && ss->matched_fp_set &&
-			    !ss->matched_peer_name[0] &&
-			    memcmp(ss->matched_fp, la->fps[i], 32) == 0)
-				revoke_session(ctx, s, "peer-fingerprint revoked");
-		}
-	}
-	for (int i = 0; i < la->peer_count; i++) {
-		if (peer_present(na->peers, na->peer_count, &la->peers[i]))
+		if (!ss)
 			continue;
-		for (int s = 0; s < MAX_SESSIONS; s++) {
-			struct session *ss = ctx->slots[s];
+		if (ss->matched_peer_name[0]) {
+			/* a <peer> session answers to its <peer> */
+			const struct peer_id *was = peer_table_by_name(
+				&la->peers, ss->matched_peer_name);
+			const struct peer_id *is = peer_table_by_name(
+				&na->peers, ss->matched_peer_name);
 
-			if (ss && ss->matched_peer_name[0] &&
-			    !strcmp(ss->matched_peer_name, la->peers[i].name))
+			if (was && (!is || !peer_same(is, was)))
 				revoke_session(ctx, s, "<peer> revoked");
+		} else if (ss->matched_fp_set &&
+			   fp_list_has(&la->fps, ss->matched_fp) &&
+			   !fp_list_has(&na->fps, ss->matched_fp)) {
+			revoke_session(ctx, s, "peer-fingerprint revoked");
 		}
 	}
 
-	memcpy(la->fps, na->fps, sizeof(la->fps));
-	la->fp_count = na->fp_count;
-	memcpy(la->peers, na->peers, sizeof(la->peers));
-	la->peer_count = na->peer_count;
+	/* swap, so the caller frees the old lists with @na */
+	struct peer_table pt = la->peers;
+	struct fp_list fl = la->fps;
+
+	la->peers = na->peers;
+	la->fps = na->fps;
+	na->peers = pt;
+	na->fps = fl;
 }
 
 /* The links a config wants, each set up as it would run: the server of
@@ -1178,16 +1147,18 @@ static int plan_links(const struct link_globals *g, struct reload_plan *p)
 		if (setup_remote(g, &p->link[p->n++], &a->pulls[i],
 				 LINK_PULL) < 0)
 			return -1;
-	for (int i = 0; i < a->peer_count; i++) {
-		if (!peer_link(&a->peers[i], &cc))
+	for (int i = 0; i < a->peers.count; i++) {
+		const struct peer_id *pe = &a->peers.list[i];
+
+		if (!peer_link(pe, &cc))
 			continue; /* it dials us */
 
 		struct remote_slot *rs = &p->link[p->n];
 
-		p->peer[p->n++] = &a->peers[i];
+		p->peer[p->n++] = pe;
 		if (setup_remote(g, rs, &cc, LINK_PEER) < 0)
 			return -1;
-		rs->peer = a->peers[i];
+		rs->peer = *pe;
 		rs->has_peer = true;
 	}
 	return 0;
@@ -1196,6 +1167,8 @@ static int plan_links(const struct link_globals *g, struct reload_plan *p)
 /* Wipe the credentials @p's links hold */
 static void plan_wipe(struct reload_plan *p)
 {
+	for (int d = 0; d < p->n; d++)
+		fp_list_free(&p->link[d].fps); /* those no slot took */
 	OPENSSL_cleanse(p->link, sizeof(p->link));
 }
 
@@ -1234,6 +1207,7 @@ static int start_links(struct app_ctx *ctx, const struct link_globals *g)
 		for (int d = 0; d < p.n; d++) {
 			ctx->remotes[d] = p.link[d];
 			ctx->remotes[d].used = true;
+			memset(&p.link[d].fps, 0, sizeof(p.link[d].fps));
 		}
 		ctx->remote_count = p.n;
 	}
@@ -1275,7 +1249,7 @@ static void links_wipe(struct app_ctx *ctx)
 }
 
 /* Is every raw key of @a valid?  Logs the first that is not. */
-static bool keys_valid(const struct args *a)
+static bool keys_valid(struct args *a)
 {
 	if (a->privkey_b64) {
 		EVP_PKEY *k = rawkey_privkey_from_b64(a->privkey_b64);
@@ -1286,20 +1260,8 @@ static bool keys_valid(const struct args *a)
 		}
 		EVP_PKEY_free(k);
 	}
-	for (int i = 0; i < a->peer_count; i++) {
-		EVP_PKEY *p;
-
-		if (a->peers[i].has_fp)
-			continue;
-		p = rawkey_pubkey_from_b64(a->peers[i].pubkey_b64);
-		if (!p) {
-			logmsg("uvpn: <peer> '%s': invalid base64 pubkey\n",
-			       a->peers[i].name);
-			return false;
-		}
-		EVP_PKEY_free(p);
-	}
-	return true;
+	/* the index decodes each <peer> key once, and logs a bad one */
+	return peer_table_index_keys(&a->peers) == 0;
 }
 
 /* A node-wide option a reload cannot apply (the listener, the tun and the
@@ -1472,8 +1434,10 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 			if (ctx->slots[s] && slot_inbound(ctx, s))
 				revoke_session(ctx, s, "tls-groups changed");
 
-	/* Reconcile the trust set (add/revoke peers). */
+	/* Reconcile the trust set (add/revoke peers); the lists it replaced
+	 * are freed here (their strings live in the kept buffers) */
 	reload_trust(ctx, &na);
+	config_free_trust(&na);
 	reload_adopt_options((struct args *)ctx->args, &na);
 
 	/* added remotes copied their credentials; the rest never will */
@@ -1772,7 +1736,7 @@ static bool inbound_enabled(const struct app_ctx *ctx)
 {
 	const struct args *a = ctx->args;
 
-	return ctx->have_global_tc && a->peer_count > 0;
+	return ctx->have_global_tc && a->peers.count > 0;
 }
 
 static bool admit_responder(const struct app_ctx *ctx,
@@ -2632,7 +2596,7 @@ static bool pems_ok(const struct args *a, const struct reload_plan *p)
 {
 	bool ok = true;
 
-	if (a->peer_count && !a->privkey_b64)
+	if (a->peers.count && !a->privkey_b64)
 		ok = pem_ok("inbound", "cert", a->cert_file, a->cert_inline,
 			    PEM_CERT) &&
 		     pem_ok("inbound", "key", a->key_file, a->key_inline,
@@ -2644,7 +2608,7 @@ static bool pems_ok(const struct args *a, const struct reload_plan *p)
 			    PEM_CERT) &&
 		     pem_ok(rs->label, "key", rs->key_file, rs->key_inline,
 			    PEM_KEY) &&
-		     (rs->fp_count ||
+		     (rs->fps.count ||
 		      pem_ok(rs->label, "ca", rs->ca_file, rs->ca_inline,
 			     PEM_CERT));
 	}

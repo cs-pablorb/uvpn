@@ -35,6 +35,18 @@ static void fingerprint(X509 *x, uint8_t out[32])
 		exit(2);
 }
 
+/* The <peer> table sessions read, as a config of @peers[0..n) builds it */
+static struct peer_table T;
+
+static void table_of(const struct peer_id *peers, int n)
+{
+	peer_table_free(&T);
+	for (int i = 0; i < n; i++)
+		*peer_table_add(&T, MAX_PEERS) = peers[i];
+	CHECK(peer_table_index_names(&T) == 0);
+	peer_table_index_keys(&T); /* a pins-only table has no keys */
+}
+
 static struct session *new_session(const struct peer_id *peers,
 				   const int *count)
 {
@@ -43,8 +55,10 @@ static struct session *new_session(const struct peer_id *peers,
 	if (!s)
 		exit(2);
 	snprintf(s->peer_name, sizeof(s->peer_name), "test");
-	s->cfg.peers = peers;
-	s->cfg.peer_count = count;
+	if (peers && count) {
+		table_of(peers, *count);
+		s->cfg.peers = &T;
+	}
 	return s;
 }
 
@@ -98,14 +112,28 @@ static void test_peer_entry_accept(void)
 	CHECK(peer_entry_accept(s, NULL) == 0);
 	free(s);
 
-	/* the count is read live: a reload that shrinks the table hides
-	 * the entries past it */
+	/* the table is read live: a reload that drops entries hides them */
 	s = new_session(peers, &count);
-	count = 1;
+	table_of(peers, 1);
 	CHECK(peer_entry_accept(s, ca) == 0);
 	CHECK(peer_entry_accept(s, raw) == 1);
 	free(s);
-	count = 3;
+
+	/* fingerprints only: the presented key is not needed */
+	s = new_session(&peers[1], &(int){ 1 });
+	CHECK(peer_entry_accept(s, ca) == 1);
+	CHECK(!strcmp(s->matched_peer_name, "node-a"));
+	CHECK(peer_entry_accept(s, cb) == 0);
+	free(s);
+
+		/* a dialed <peer> link trusts that one entry, not the table */
+	s = new_session(peers, &count);
+	s->cfg.peers = NULL;
+	s->cfg.peer_one = &peers[2];
+	CHECK(peer_entry_accept(s, ca) == 0);
+	CHECK(peer_entry_accept(s, cb) == 1);
+	CHECK(!strcmp(s->matched_peer_name, "node-b"));
+	free(s);
 
 	/* no <peer> list at all */
 	s = new_session(peers, NULL);
@@ -124,6 +152,26 @@ static void test_peer_entry_accept(void)
 	CHECK(peer_entry_accept(s, cb) == 1);
 	CHECK(!strcmp(s->matched_peer_name, "by-key") && !s->matched_fp_set);
 	free(s);
+	/* whichever index finds it: in the other order, the fingerprint */
+	struct peer_id swapped[2] = { twice[1], twice[0] };
+
+	s = new_session(swapped, &two);
+	CHECK(peer_entry_accept(s, cb) == 1);
+	CHECK(!strcmp(s->matched_peer_name, "by-fp") && s->matched_fp_set);
+	free(s);
+	/* and among equal keys, the first */
+	struct peer_id same[3] = {
+		{ .name = "k1", .pubkey_b64 = b_pub },
+		{ .name = "k2", .pubkey_b64 = b_pub },
+		{ .name = "k0", .pubkey_b64 = raw_pub },
+	};
+	int three = 3;
+
+	s = new_session(same, &three);
+	CHECK(peer_entry_accept(s, cb) == 1);
+	CHECK(!strcmp(s->matched_peer_name, "k1"));
+	free(s);
+	peer_table_free(&T);
 
 	X509_free(raw);
 	X509_free(ca);
