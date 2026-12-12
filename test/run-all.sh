@@ -42,6 +42,8 @@ TESTS=(
     run-rawkey-test
     run-peer-test
     run-mixed-test
+    run-many-trust-test
+    run-many-trust-fp-test
     run-tlscrypt-b64-test
     run-auto-dev-test
     run-pq-test
