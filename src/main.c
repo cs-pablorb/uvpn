@@ -239,6 +239,10 @@ struct remote_slot {
 	char label[80]; /* stable name, for logs: the block's name, else the
 			 * first alternative */
 	char addr[80]; /* the alternative in use, "host:port" */
+	/* the address last dialed: a reset from it most likely comes under
+	 * this <peer>'s key */
+	struct sockaddr_storage dial_addr;
+	socklen_t dial_addrlen;
 	int slot; /* index into slots[], -1 when down */
 	int backoff; /* current reconnect backoff, seconds */
 	time_t retry_at; /* 0 = no retry scheduled */
@@ -993,6 +997,8 @@ static int remote_connect(struct app_ctx *ctx, int r)
 	if (resolve_remote(ra->host, ra->port, ctx->udp_family,
 			   tcp ? SOCK_STREAM : SOCK_DGRAM, &addr, &addrlen) < 0)
 		return -1;
+	rs->dial_addr = addr;
+	rs->dial_addrlen = addrlen;
 
 	/* a pulled server's own UDP socket (see struct remote_slot) */
 	if (!tcp && rs->server && !rs->udp_sock) {
@@ -1847,31 +1853,77 @@ static bool inbound_enabled(const struct app_ctx *ctx)
  */
 #define MAX_RESET_SIZE 256
 
-/* The tls-crypt key an inbound reset @buf opens under: the index of the
- * first <peer> holding it, or -1 */
-static int inbound_key(struct app_ctx *ctx, const uint8_t *buf,
-		       size_t len)
+/* True if <peer> @k's key opens @buf */
+static bool key_opens(struct app_ctx *ctx, int k, const uint8_t *buf,
+		      size_t len)
 {
 	uint8_t scratch[MAX_RESET_SIZE];
 	size_t scratch_len;
-	int found = -1;
+	bool ok;
 
 	if (len > MAX_RESET_SIZE)
-		return -1;
-	for (int i = 0; found < 0 && i < ctx->args->peer_count; i++) {
-		bool tried = false;
+		return false;
+	ok = tls_crypt_unwrap(&ctx->peer_keys[k].responder_key, buf, len,
+			      scratch, &scratch_len) == 0;
+	OPENSSL_cleanse(scratch, sizeof(scratch));
+	return ok;
+}
 
-		/* each distinct key once: many <peer>s share the global one */
+/*
+ * The <peer> a reset from @src most likely comes from: the one a link dials
+ * at that address, or -1.
+ */
+static int hinted_peer(const struct app_ctx *ctx, const struct sockaddr *src,
+		       socklen_t srclen)
+{
+	for (int r = 0; r < MAX_REMOTES; r++) {
+		const struct remote_slot *rs = &ctx->remotes[r];
+
+		if (!rs->used || !rs->has_peer ||
+		    !sockaddr_equal(&rs->dial_addr, rs->dial_addrlen, src,
+				    srclen))
+			continue;
+		for (int i = 0; i < ctx->args->peer_count; i++)
+			if (!strcmp(ctx->args->peers[i].name, rs->peer.name))
+				return i;
+	}
+	return -1;
+}
+
+/*
+ * The <peer> whose key opens @buf, or -1.  Each distinct key is tried once,
+ * as many <peer>s share the global one; so is none equal to <peer> @skip's,
+ * already tried (-1: none).
+ */
+static int inbound_key(struct app_ctx *ctx, const uint8_t *buf, size_t len,
+		       int skip)
+{
+	for (int i = 0; i < ctx->args->peer_count; i++) {
+		bool tried = skip >= 0 &&
+			     wrap_key_eq(&ctx->peer_keys[skip].responder_key,
+					 &ctx->peer_keys[i].responder_key);
+
 		for (int j = 0; !tried && j < i; j++)
 			tried = wrap_key_eq(&ctx->peer_keys[j].responder_key,
 					    &ctx->peer_keys[i].responder_key);
-		if (!tried &&
-		    tls_crypt_unwrap(&ctx->peer_keys[i].responder_key, buf,
-				     len, scratch, &scratch_len) == 0)
-			found = i;
+		if (!tried && key_opens(ctx, i, buf, len))
+			return i;
 	}
-	OPENSSL_cleanse(scratch, sizeof(scratch));
-	return found;
+	return -1;
+}
+
+/*
+ * The <peer> key a reset with no session, from @src, opens under, or -1: a
+ * peer we dial reconnecting is tried under its own key first.
+ */
+static int reset_key(struct app_ctx *ctx, const uint8_t *buf, size_t len,
+		     const struct sockaddr *src, socklen_t srclen)
+{
+	int h = hinted_peer(ctx, src, srclen);
+
+	if (h >= 0 && key_opens(ctx, h, buf, len))
+		return h;
+	return inbound_key(ctx, buf, len, h);
 }
 
 static bool admit_responder(const struct app_ctx *ctx,
@@ -2097,7 +2149,8 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 	 * and only once it has fully authenticated does on_pre_activate()
 	 * retire the old one (the way stock promotes an untrusted session).
 	 */
-	int k = inbound_enabled(ctx) ? inbound_key(ctx, buf, len) : -1;
+	int k = inbound_enabled(ctx) ? reset_key(ctx, buf, len, src, srclen) :
+				       -1;
 
 	if (k < 0 || !admit_responder(ctx, src))
 		return -1;
@@ -2136,7 +2189,7 @@ static void on_control_rx(ldco_socket_t *sock, const uint8_t *pkt, size_t len,
 		if (ctx->wrap_unbound[i]) {
 			/* an accepted connection: its reset picks the
 			 * <peer> key, or no key opens it and it goes */
-			int k = inbound_key(ctx, pkt, len);
+			int k = inbound_key(ctx, pkt, len, -1);
 
 			if (k < 0) {
 				ctx->tcp_dead[i] = true;

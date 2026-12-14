@@ -1320,33 +1320,93 @@ static void test_inbound_key(void)
 	peer_key_mesh(gk, bk, sizeof(gk));
 	/* each peer's own key picks that peer, the global one d */
 	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
-	CHECK(inbound_key(&C, pkt, len) == 0);
+	CHECK(inbound_key(&C, pkt, len, -1) == 0);
 	len = reset_under(&C.peer_keys[1].initiator_key, pkt, sizeof(pkt));
-	CHECK(inbound_key(&C, pkt, len) == 1);
+	CHECK(inbound_key(&C, pkt, len, -1) == 1);
 	len = reset_under(&G.initiator_key, pkt, sizeof(pkt));
-	CHECK(inbound_key(&C, pkt, len) == 2);
+	CHECK(inbound_key(&C, pkt, len, -1) == 2);
 	/* a key no <peer> holds opens nothing, nor does a damaged packet */
 	CHECK(tls_wrap_key_load_both_mem(tc_key_seeded(7), &ini, &resp) == 0);
 	len = reset_under(&ini, pkt, sizeof(pkt));
-	CHECK(inbound_key(&C, pkt, len) == -1);
+	CHECK(inbound_key(&C, pkt, len, -1) == -1);
 	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
 	pkt[len - 1] ^= 1;
-	CHECK(inbound_key(&C, pkt, len) == -1);
+	CHECK(inbound_key(&C, pkt, len, -1) == -1);
 	/* a reset is small: one over the cap is not tried, however sound */
 	len = reset_sized(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt),
 			  MAX_RESET_SIZE - TLS_CRYPT_OVERHEAD);
 	CHECK(len == MAX_RESET_SIZE);
-	CHECK(inbound_key(&C, pkt, len) == 0);
+	CHECK(inbound_key(&C, pkt, len, -1) == 0);
 	len = reset_sized(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt),
 			  MAX_RESET_SIZE - TLS_CRYPT_OVERHEAD + 1);
-	CHECK(inbound_key(&C, pkt, len) == -1);
+	CHECK(inbound_key(&C, pkt, len, -1) == -1);
 	/* the responder view does not open what a responder sent */
 	len = reset_under(&C.peer_keys[0].responder_key, pkt, sizeof(pkt));
-	CHECK(inbound_key(&C, pkt, len) == -1);
+	CHECK(inbound_key(&C, pkt, len, -1) == -1);
 	/* nothing to open with once the <peer>s are gone */
 	A.peer_count = 0;
 	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
-	CHECK(inbound_key(&C, pkt, len) == -1);
+	CHECK(inbound_key(&C, pkt, len, -1) == -1);
+	unlink(gk);
+	unlink(bk);
+}
+
+static void set_v4(struct sockaddr_storage *ss, socklen_t *len,
+		   const char *ip, int port)
+{
+	struct sockaddr_in *v4 = (struct sockaddr_in *)ss;
+
+	memset(ss, 0, sizeof(*ss));
+	v4->sin_family = AF_INET;
+	v4->sin_port = htons(port);
+	inet_pton(AF_INET, ip, &v4->sin_addr);
+	*len = sizeof(*v4);
+}
+
+static void test_hinted_peer(void)
+{
+	char gk[96], bk[96];
+	struct sockaddr_storage src;
+	socklen_t srclen;
+	uint8_t pkt[256];
+	size_t len;
+
+	peer_key_mesh(gk, bk, sizeof(gk));
+	/* a link dials c at 192.0.2.8:1194 */
+	C.remotes[3].used = true;
+	C.remotes[3].has_peer = true;
+	C.remotes[3].peer.name = "c";
+	set_v4(&C.remotes[3].dial_addr, &C.remotes[3].dial_addrlen,
+	       "192.0.2.8", 1194);
+	set_v4(&src, &srclen, "192.0.2.8", 1194);
+	CHECK(hinted_peer(&C, (struct sockaddr *)&src, srclen) == 1);
+	/* another port, or another host, hints nothing */
+	set_v4(&src, &srclen, "192.0.2.8", 1195);
+	CHECK(hinted_peer(&C, (struct sockaddr *)&src, srclen) == -1);
+	set_v4(&src, &srclen, "192.0.2.9", 1194);
+	CHECK(hinted_peer(&C, (struct sockaddr *)&src, srclen) == -1);
+	/* nor does a link to no <peer> */
+	C.remotes[3].has_peer = false;
+	set_v4(&src, &srclen, "192.0.2.8", 1194);
+	CHECK(hinted_peer(&C, (struct sockaddr *)&src, srclen) == -1);
+	/* the hinted key, once tried, is not tried again: b still opens
+	 * under its own, c's does not */
+	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len, 1) == 0);
+	len = reset_under(&C.peer_keys[1].initiator_key, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len, 1) == -1);
+	/* skipping d skips the global key, shared by no other <peer> here */
+	len = reset_under(&G.initiator_key, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len, 2) == -1);
+	CHECK(key_opens(&C, 2, pkt, len));
+	/* from c's address, c's key or any other */
+	C.remotes[3].has_peer = true;
+	set_v4(&src, &srclen, "192.0.2.8", 1194);
+	len = reset_under(&C.peer_keys[1].initiator_key, pkt, sizeof(pkt));
+	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&src, srclen) == 1);
+	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
+	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&src, srclen) == 0);
+	memset(&C.remotes[3], 0, sizeof(C.remotes[3]));
 	unlink(gk);
 	unlink(bk);
 }
@@ -1480,6 +1540,7 @@ int main(void)
 	RUN(test_check_config);
 	RUN(test_peer_keys_load);
 	RUN(test_inbound_key);
+	RUN(test_hinted_peer);
 	RUN(test_peer_key_current);
 	RUN(test_peer_link_key);
 	return unit_done();
