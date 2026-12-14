@@ -782,8 +782,8 @@ static const char *full_table(void)
 			      "<pull>\nremote 192.0.2.%d\n</pull>\n", i + 1);
 	for (int i = 0; i < MAX_PEERS; i++)
 		n += snprintf(conf + n, sizeof(conf) - n,
-			      "<peer>\nname p%d\npubkey P\n%s</peer>\n", i,
-			      i ? "" : "remote 198.51.100.1\n");
+			      "<peer>\nname p%d\npubkey P%d\n%s</peer>\n", i,
+			      i, i ? "" : "remote 198.51.100.1\n");
 	return conf;
 }
 

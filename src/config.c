@@ -1143,12 +1143,25 @@ int parse_args(int argc, char **argv, struct args *a)
 		}
 		if (a->peers[i].remote_count)
 			links++;
-		for (int j = 0; j < i; j++)
-			if (!strcmp(a->peers[j].name, a->peers[i].name)) {
+		for (int j = 0; j < i; j++) {
+			const struct peer_id *x = &a->peers[j], *y = &a->peers[i];
+
+			if (!strcmp(x->name, y->name)) {
 				logmsg("uvpn: duplicate <peer> name '%s'\n",
-				       a->peers[i].name);
+				       y->name);
 				return -1;
 			}
+			/* the same identity twice: the first would always
+			 * match */
+			if ((x->pubkey_b64 && y->pubkey_b64 &&
+			     !strcmp(x->pubkey_b64, y->pubkey_b64)) ||
+			    (x->has_fp && y->has_fp &&
+			     !memcmp(x->fp, y->fp, sizeof(x->fp)))) {
+				logmsg("uvpn: <peer> %s and %s: the same identity\n",
+				       x->name, y->name);
+				return -1;
+			}
+		}
 	}
 	if (links > MAX_REMOTES) {
 		logmsg("uvpn: too many servers and dialed <peer> blocks (max %d)\n",

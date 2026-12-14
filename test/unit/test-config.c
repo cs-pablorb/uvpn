@@ -733,8 +733,21 @@ static void test_peer_table_full(void)
 	n += snprintf(conf + n, sizeof(conf) - n, TC RAWKEY);
 	for (int i = 0; i <= MAX_PEERS; i++)
 		n += snprintf(conf + n, sizeof(conf) - n,
-			      "<peer>\nname p%d\npubkey P\n</peer>\n", i);
+			      "<peer>\nname p%d\npubkey P%d\n</peer>\n", i, i);
 	REJECT(conf, "too many <peer> blocks (max 16)");
+}
+
+static void test_peer_same_identity(void)
+{
+	/* two <peer>s for one identity: the first would always match */
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\n</peer>\n"
+			 "<peer>\nname c\npubkey P\n</peer>\n",
+	       "<peer> b and c: the same identity");
+	REJECT(TC X509_ID "<peer>\nname b\npeer-fingerprint " FP_A "\n</peer>\n"
+			  "<peer>\nname c\npeer-fingerprint " FP_A "\n</peer>\n",
+	       "<peer> b and c: the same identity");
+	CHECK(parse(TC RAWKEY "<peer>\nname b\npeer-fingerprint " FP_A "\n"
+			      "</peer>\n<peer>\nname c\npubkey P\n</peer>\n") == 0);
 }
 
 /* Build a config with @pulls one-remote <pull> blocks and @dialed dialing
@@ -805,5 +818,6 @@ int main(void)
 	RUN(test_peer_identity_halves);
 	RUN(test_peer_body_whitespace);
 	RUN(test_peer_table_full);
+	RUN(test_peer_same_identity);
 	return unit_done();
 }
