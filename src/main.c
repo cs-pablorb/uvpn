@@ -1840,16 +1840,23 @@ static bool inbound_enabled(const struct app_ctx *ctx)
 	return ctx->args->peer_count > 0;
 }
 
+/*
+ * A client reset carries no TLS data: at most an ACK array, a message id
+ * and a few bytes of options.  Anything larger is dropped before any key
+ * is tried.
+ */
+#define MAX_RESET_SIZE 256
+
 /* The tls-crypt key an inbound reset @buf opens under: the index of the
  * first <peer> holding it, or -1 */
 static int inbound_key(struct app_ctx *ctx, const uint8_t *buf,
 		       size_t len)
 {
-	uint8_t scratch[MAX_PKT_SIZE];
+	uint8_t scratch[MAX_RESET_SIZE];
 	size_t scratch_len;
 	int found = -1;
 
-	if (len > sizeof(scratch) + TLS_CRYPT_OVERHEAD)
+	if (len > MAX_RESET_SIZE)
 		return -1;
 	for (int i = 0; found < 0 && i < ctx->args->peer_count; i++) {
 		bool tried = false;

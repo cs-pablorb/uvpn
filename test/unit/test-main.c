@@ -1289,23 +1289,31 @@ static void test_peer_keys_load(void)
 	unlink(bk);
 }
 
-/* A HARD_RESET_CLIENT_V2 as a peer dialing us sends it under @key */
-static size_t reset_under(struct tls_wrap_key *key, uint8_t *out, size_t n)
+/* A HARD_RESET_CLIENT_V2 as a peer dialing us sends it under @key, with
+ * @extra bytes of payload */
+static size_t reset_sized(struct tls_wrap_key *key, uint8_t *out, size_t n,
+			  size_t extra)
 {
 	struct tls_crypt_pid pid = { 0 };
-	uint8_t plain[1 + SESSION_ID_SIZE + 12] = {
+	uint8_t plain[1 + SESSION_ID_SIZE + 512] = {
 		P_CONTROL_HARD_RESET_CLIENT_V2 << 3, 1, 2, 3, 4, 5, 6, 7, 8,
 	};
-	int len = tls_crypt_wrap(key, &pid, plain, sizeof(plain), out, n);
+	int len = tls_crypt_wrap(key, &pid, plain, 1 + SESSION_ID_SIZE + extra,
+				 out, n);
 
 	CHECK(len > 0);
 	return len > 0 ? (size_t)len : 0;
 }
 
+static size_t reset_under(struct tls_wrap_key *key, uint8_t *out, size_t n)
+{
+	return reset_sized(key, out, n, 12);
+}
+
 static void test_inbound_key(void)
 {
 	char gk[96], bk[96];
-	uint8_t pkt[256];
+	uint8_t pkt[1024];
 	size_t len;
 	struct tls_wrap_key ini, resp;
 
@@ -1323,6 +1331,14 @@ static void test_inbound_key(void)
 	CHECK(inbound_key(&C, pkt, len) == -1);
 	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
 	pkt[len - 1] ^= 1;
+	CHECK(inbound_key(&C, pkt, len) == -1);
+	/* a reset is small: one over the cap is not tried, however sound */
+	len = reset_sized(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt),
+			  MAX_RESET_SIZE - TLS_CRYPT_OVERHEAD);
+	CHECK(len == MAX_RESET_SIZE);
+	CHECK(inbound_key(&C, pkt, len) == 0);
+	len = reset_sized(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt),
+			  MAX_RESET_SIZE - TLS_CRYPT_OVERHEAD + 1);
 	CHECK(inbound_key(&C, pkt, len) == -1);
 	/* the responder view does not open what a responder sent */
 	len = reset_under(&C.peer_keys[0].responder_key, pkt, sizeof(pkt));
