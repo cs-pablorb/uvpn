@@ -27,6 +27,7 @@ TESTS=(
     run-multi-cred-test
     run-dynamic-test
     run-dynamic-trust-test
+    run-peer-tls-crypt-test
     run-simopen-test
     run-spoof-test
     run-ipv6-test
