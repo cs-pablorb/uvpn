@@ -214,6 +214,11 @@ static int configure_local_tun(const struct args *a)
 /* Application context: session table + reconnect bookkeeping           */
 /* ------------------------------------------------------------------ */
 
+/* A <peer>'s tls-crypt key, in both directional views */
+struct peer_key {
+	struct tls_wrap_key initiator_key, responder_key;
+};
+
 struct remote_slot {
 	bool used; /* slot occupied (runtime add/remove reuses free slots) */
 	bool owned; /* creds were heap-allocated by a runtime add (free them) */
@@ -288,8 +293,11 @@ struct app_ctx {
 	ldco_socket_t *tcp_listen; /* TCP listener (TCP mode); NULL in UDP */
 	int udp_family; /* AF_INET or AF_INET6 (dual-stack); also resolve family */
 	ldco_context_t *dco;
-	struct tls_wrap_key initiator_key, responder_key;
-	bool have_global_tc; /* the two keys above are loaded */
+	/* each <peer>'s tls-crypt key (indexed as args->peers), which
+	 * secures its inbound handshakes */
+	struct peer_key peer_keys[MAX_PEERS];
+	/* an accepted TCP session whose key its first packet picks */
+	bool wrap_unbound[MAX_SESSIONS];
 	/* managed-tun: the tun's own address of each family (the static one,
 	 * else a placeholder), which servers' traffic is source-NAT'd from */
 	char tun_addr4[INET_ADDRSTRLEN], tun_addr6[INET6_ADDRSTRLEN];
@@ -394,6 +402,8 @@ static int auth_creds_load(const char *file, const char *inline_text,
 /* What a link inherits from the config it is set up from: its options,
  * and its global tls-crypt key and auth-user-pass, loaded */
 struct link_globals {
+	/* each <peer>'s key, indexed as a->peers: its own, else the global */
+	struct peer_key peer_keys[MAX_PEERS];
 	const struct args *a;
 	bool have_tc;
 	struct tls_wrap_key initiator_key, responder_key;
@@ -405,6 +415,15 @@ struct link_globals {
 	char auth_pass[AUTH_PASS_MAX];
 };
 
+/* Load a tls-crypt key, the inline PEM @inl or else @file (a file or
+ * base64), in both directional views.  Returns 0 or -1. */
+static int tc_load(const char *file, const char *inl,
+		   struct tls_wrap_key *ini, struct tls_wrap_key *resp)
+{
+	return inl ? tls_wrap_key_load_both_mem(inl, ini, resp) :
+		     tls_wrap_key_load_both_auto(file, ini, resp);
+}
+
 /* Load @g from config @a.  Returns 0, or -1 on an unreadable key or
  * credential (logged). */
 static int link_globals_load(struct link_globals *g, const struct args *a)
@@ -413,15 +432,31 @@ static int link_globals_load(struct link_globals *g, const struct args *a)
 	g->a = a;
 	g->have_tc = a->tls_crypt_file || a->tls_crypt_inline;
 	if (g->have_tc &&
-	    (a->tls_crypt_inline ?
-		     tls_wrap_key_load_both_mem(a->tls_crypt_inline,
-						&g->initiator_key,
-						&g->responder_key) :
-		     tls_wrap_key_load_both_auto(a->tls_crypt_file,
-						 &g->initiator_key,
-						 &g->responder_key)) < 0) {
+	    tc_load(a->tls_crypt_file, a->tls_crypt_inline, &g->initiator_key,
+		    &g->responder_key) < 0) {
 		logmsg("uvpn: failed to load tls-crypt key\n");
 		return -1;
+	}
+	for (int i = 0; i < a->peer_count; i++) {
+		const struct peer_id *pe = &a->peers[i];
+		struct peer_key *pk = &g->peer_keys[i];
+
+		if (pe->tls_crypt_file || pe->tls_crypt_inline) {
+			if (tc_load(pe->tls_crypt_file, pe->tls_crypt_inline,
+				    &pk->initiator_key,
+				    &pk->responder_key) < 0) {
+				logmsg("uvpn: <peer> %s: failed to load tls-crypt key\n",
+				       pe->name);
+				return -1;
+			}
+		} else if (g->have_tc) {
+			pk->initiator_key = g->initiator_key;
+			pk->responder_key = g->responder_key;
+		} else {
+			logmsg("uvpn: <peer> %s: tls-crypt required (no global default)\n",
+			       pe->name);
+			return -1;
+		}
 	}
 	/* the global one; a <pull>'s own is checked with its link */
 	if (a->tls_groups && session_check_groups(a->tls_groups) < 0) {
@@ -468,6 +503,8 @@ static bool peer_link(const struct peer_id *pe, struct conn_creds *cc)
 	*cc = (struct conn_creds){
 		.name = pe->name,
 		.remote_count = pe->remote_count,
+		.tls_crypt = pe->tls_crypt_file,
+		.tls_crypt_inline = pe->tls_crypt_inline,
 	};
 	memcpy(cc->remotes, pe->remotes, sizeof(cc->remotes));
 	return pe->remote_count > 0;
@@ -581,8 +618,8 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 		rs->fp_count = a->fp_count;
 	}
 
-	/* a server: the block's key, else the global tls-crypt-v2 key, else
-	 * the global tls-crypt one; a mesh peer: the global tls-crypt key */
+	/* the block's (or <peer>'s) own key, else for a server the global
+	 * tls-crypt-v2 key, else the global tls-crypt one */
 	if (cc->tls_crypt_v2 || cc->tls_crypt_v2_inline) {
 		/* inline wins, as for the other credentials */
 		if (tls_wrap_key_load_v2(cc->tls_crypt_v2_inline ?
@@ -594,13 +631,8 @@ static int setup_remote(const struct link_globals *g, struct remote_slot *rs,
 			return -1;
 		}
 	} else if (cc->tls_crypt || cc->tls_crypt_inline) {
-		if ((cc->tls_crypt_inline ?
-			     tls_wrap_key_load_both_mem(cc->tls_crypt_inline,
-							&rs->initiator_key,
-							&rs->responder_key) :
-			     tls_wrap_key_load_both_auto(cc->tls_crypt,
-							 &rs->initiator_key,
-							 &rs->responder_key)) < 0) {
+		if (tc_load(cc->tls_crypt, cc->tls_crypt_inline,
+			    &rs->initiator_key, &rs->responder_key) < 0) {
 			logmsg("uvpn: %s: failed to load tls-crypt key\n",
 			       rs->label);
 			return -1;
@@ -737,7 +769,8 @@ static int on_pre_activate(struct session *sess, void *arg);
  * Fill the identity, trust and addressing of a session for remote @remote
  * (-1: an inbound responder).  An initiated remote carries its own resolved
  * credentials and tls-crypt keys (block overrides merged over the globals
- * at startup); a responder uses the global defaults.  A mesh peer is trusted
+ * at startup); a responder uses the global defaults, and the tls-crypt key
+ * of the <peer> its first packet opens under.  A mesh peer is trusted
  * by the <peer> it was dialed as, else by any <peer>, never by the
  * peer-fingerprints or CA, which are the servers'.  A server never sees the
  * mesh identity, trust or VPN addresses.
@@ -758,9 +791,12 @@ static void session_cfg_trust(const struct app_ctx *ctx, int remote,
 	cfg->ca_file = cr ? cr->ca_file : a->ca_file;
 	cfg->ca_inline = cr ? cr->ca_inline : a->ca_inline;
 	/* both directions; the session selects the active one by role, and
-	 * a simultaneous-open role flip reselects it */
-	cfg->wrap_key_initiator = cr ? cr->initiator_key : ctx->initiator_key;
-	cfg->wrap_key_responder = cr ? cr->responder_key : ctx->responder_key;
+	 * a simultaneous-open role flip reselects it.  A responder's are
+	 * those of the <peer> key its first packet opens under. */
+	if (cr) {
+		cfg->wrap_key_initiator = cr->initiator_key;
+		cfg->wrap_key_responder = cr->responder_key;
+	}
 
 	/* A server by its own fingerprints or CA; a mesh peer by <peer> only:
 	 * the one it was dialed as, else any (counted live, as a reload
@@ -802,7 +838,8 @@ static void session_cfg_trust(const struct app_ctx *ctx, int remote,
 
 static int session_create(struct app_ctx *ctx, bool is_initiator,
 			  const struct sockaddr *peer, socklen_t plen,
-			  int remote, ldco_socket_t *tcp)
+			  int remote, ldco_socket_t *tcp,
+			  const struct peer_key *pk)
 {
 	int slot = find_free_slot(ctx);
 
@@ -852,6 +889,10 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.hook_arg = ctx,
 	};
 	session_cfg_trust(ctx, remote, &cfg);
+	if (pk) {
+		cfg.wrap_key_initiator = pk->initiator_key;
+		cfg.wrap_key_responder = pk->responder_key;
+	}
 	memcpy(&cfg.peer_addr, peer, plen);
 
 	if (session_init(sess, &cfg) < 0 || session_start(sess) < 0) {
@@ -865,6 +906,7 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 	ctx->tcp_socks[slot] = tcp; /* NULL for UDP */
 	ctx->tcp_dead[slot] = false;
 	ctx->was_active[slot] = false;
+	ctx->wrap_unbound[slot] = remote < 0 && !pk;
 	return slot;
 }
 
@@ -977,7 +1019,7 @@ static int remote_connect(struct app_ctx *ctx, int r)
 	}
 
 	int slot = session_create(ctx, true, (struct sockaddr *)&addr, addrlen,
-				  r, conn);
+				  r, conn, NULL);
 	if (slot < 0)
 		return -1; /* session_create closed conn on failure */
 
@@ -1075,6 +1117,36 @@ static bool peer_present(const struct peer_id *peers, int n,
 		    str_eq_null(peers[i].vpn_ip4, pe->vpn_ip4) &&
 		    str_eq_null(peers[i].vpn_ip6, pe->vpn_ip6))
 			return true;
+	return false;
+}
+
+/* Are @x and @y the same tls-crypt (v1) key? */
+static bool wrap_key_eq(const struct tls_wrap_key *x,
+			const struct tls_wrap_key *y)
+{
+	return !CRYPTO_memcmp(x, y, offsetof(struct tls_wrap_key, wkc_len));
+}
+
+/*
+ * Does mesh session @s run under the key config @a gives its peer, @keys
+ * being the <peer>s' keys?  Once it has authenticated, its own <peer>'s;
+ * before, any <peer>'s.
+ */
+static bool peer_key_current(const struct args *a,
+			     const struct peer_key *keys,
+			     const struct session *s)
+{
+	const char *name = s->matched_peer_name;
+
+	for (int i = 0; i < a->peer_count; i++) {
+		if (name[0] && strcmp(a->peers[i].name, name))
+			continue;
+		if (wrap_key_eq(&keys[i].responder_key,
+				&s->cfg.wrap_key_responder))
+			return true;
+		if (name[0])
+			return false;
+	}
 	return false;
 }
 
@@ -1270,8 +1342,7 @@ static void links_wipe(struct app_ctx *ctx)
 		OPENSSL_cleanse(&rs->initiator_key, sizeof(rs->initiator_key));
 		OPENSSL_cleanse(&rs->responder_key, sizeof(rs->responder_key));
 	}
-	OPENSSL_cleanse(&ctx->initiator_key, sizeof(ctx->initiator_key));
-	OPENSSL_cleanse(&ctx->responder_key, sizeof(ctx->responder_key));
+	OPENSSL_cleanse(ctx->peer_keys, sizeof(ctx->peer_keys));
 }
 
 /* Is every raw key of @a valid?  Logs the first that is not. */
@@ -1451,20 +1522,6 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 			reload_add_remote(ctx, &plan.link[d], keep);
 	plan_wipe(&plan);
 
-	/* inbound <peer>s use the new global tls-crypt key: those secured
-	 * by the old one go */
-	if (CRYPTO_memcmp(&ctx->initiator_key, &ng.initiator_key,
-			  sizeof(ng.initiator_key)) ||
-	    CRYPTO_memcmp(&ctx->responder_key, &ng.responder_key,
-			  sizeof(ng.responder_key)))
-		for (int s = 0; s < MAX_SESSIONS; s++)
-			if (ctx->slots[s] && slot_inbound(ctx, s))
-				revoke_session(ctx, s, "tls-crypt key changed");
-	ctx->initiator_key = ng.initiator_key;
-	ctx->responder_key = ng.responder_key;
-	ctx->have_global_tc = ng.have_tc;
-	OPENSSL_cleanse(&ng, sizeof(ng));
-
 	/* inbound sessions offer the global tls-groups: those on the old
 	 * list go (a dialed link compared its own with its settings) */
 	if (!str_eq_null(ctx->args->tls_groups, na.tls_groups))
@@ -1474,6 +1531,16 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 
 	/* Reconcile the trust set (add/revoke peers). */
 	reload_trust(ctx, &na);
+	memcpy(ctx->peer_keys, ng.peer_keys, sizeof(ctx->peer_keys));
+	OPENSSL_cleanse(&ng, sizeof(ng));
+
+	/* an inbound session runs under its <peer>'s key: if that changed,
+	 * it goes (a dialed link compared its own with its settings) */
+	for (int s = 0; s < MAX_SESSIONS; s++)
+		if (ctx->slots[s] && !ctx->slots[s]->cfg.pull &&
+		    !ctx->wrap_unbound[s] && slot_inbound(ctx, s) &&
+		    !peer_key_current(ctx->args, ctx->peer_keys, ctx->slots[s]))
+			revoke_session(ctx, s, "tls-crypt key changed");
 	reload_adopt_options((struct args *)ctx->args, &na);
 
 	/* added remotes copied their credentials; the rest never will */
@@ -1766,13 +1833,38 @@ static bool session_preauth(const struct session *s)
  *   tls-crypt key holder spraying resets).
  */
 /* Can an inbound peer be authenticated at all?  Only a <peer> may dial us,
- * under the global tls-crypt key (the live trust set: a reload may change
- * it).  Otherwise the config only ever dials out. */
+ * under its tls-crypt key (the live trust set: a reload may change it).
+ * Otherwise the config only ever dials out. */
 static bool inbound_enabled(const struct app_ctx *ctx)
 {
-	const struct args *a = ctx->args;
+	return ctx->args->peer_count > 0;
+}
 
-	return ctx->have_global_tc && a->peer_count > 0;
+/* The tls-crypt key an inbound reset @buf opens under: the index of the
+ * first <peer> holding it, or -1 */
+static int inbound_key(struct app_ctx *ctx, const uint8_t *buf,
+		       size_t len)
+{
+	uint8_t scratch[MAX_PKT_SIZE];
+	size_t scratch_len;
+	int found = -1;
+
+	if (len > sizeof(scratch) + TLS_CRYPT_OVERHEAD)
+		return -1;
+	for (int i = 0; found < 0 && i < ctx->args->peer_count; i++) {
+		bool tried = false;
+
+		/* each distinct key once: many <peer>s share the global one */
+		for (int j = 0; !tried && j < i; j++)
+			tried = wrap_key_eq(&ctx->peer_keys[j].responder_key,
+					    &ctx->peer_keys[i].responder_key);
+		if (!tried &&
+		    tls_crypt_unwrap(&ctx->peer_keys[i].responder_key, buf,
+				     len, scratch, &scratch_len) == 0)
+			found = i;
+	}
+	OPENSSL_cleanse(scratch, sizeof(scratch));
+	return found;
 }
 
 static bool admit_responder(const struct app_ctx *ctx,
@@ -1895,6 +1987,15 @@ static int on_pre_activate(struct session *sess, void *arg)
 	if (self < 0)
 		return 0;
 
+	/* a <peer> comes in under its own key, which no other peer opens */
+	if (!sess->cfg.pull &&
+	    !peer_key_current(ctx->args, ctx->peer_keys, sess)) {
+		plogmsg(sess->peer_name,
+			"peer %u not under its own tls-crypt key, rejected\n",
+			sess->cfg.dco_peer_id);
+		return -1;
+	}
+
 	for (int i = 0; on_shared_socket(ctx, self) && i < MAX_SESSIONS; i++) {
 		struct session *old = ctx->slots[i];
 
@@ -1989,21 +2090,16 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 	 * and only once it has fully authenticated does on_pre_activate()
 	 * retire the old one (the way stock promotes an untrusted session).
 	 */
-	uint8_t scratch[MAX_PKT_SIZE];
-	size_t scratch_len;
+	int k = inbound_enabled(ctx) ? inbound_key(ctx, buf, len) : -1;
 
-	if (!inbound_enabled(ctx) || len > sizeof(scratch) + TLS_CRYPT_OVERHEAD ||
-	    tls_crypt_unwrap(&ctx->responder_key, buf, len, scratch,
-			     &scratch_len) < 0)
-		return -1;
-
-	if (!admit_responder(ctx, src))
+	if (k < 0 || !admit_responder(ctx, src))
 		return -1;
 
 	/* UDP responder: rides the shared datagram socket (no conn).  TCP
 	 * responders are created from accept() instead, with their own conn.
 	 */
-	return session_create(ctx, false, src, srclen, -1, NULL);
+	return session_create(ctx, false, src, srclen, -1, NULL,
+			      &ctx->peer_keys[k]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2028,9 +2124,23 @@ static void on_control_rx(ldco_socket_t *sock, const uint8_t *pkt, size_t len,
 	for (int i = 0; i < MAX_SESSIONS; i++) {
 		if (ctx->tcp_socks[i] != sock)
 			continue;
-		if (ctx->slots[i])
-			session_recv_packet(ctx->slots[i], pkt, len, src,
-					    srclen);
+		if (!ctx->slots[i])
+			return;
+		if (ctx->wrap_unbound[i]) {
+			/* an accepted connection: its reset picks the
+			 * <peer> key, or no key opens it and it goes */
+			int k = inbound_key(ctx, pkt, len);
+
+			if (k < 0) {
+				ctx->tcp_dead[i] = true;
+				return;
+			}
+			session_set_wrap_keys(ctx->slots[i],
+					      &ctx->peer_keys[k].initiator_key,
+					      &ctx->peer_keys[k].responder_key);
+			ctx->wrap_unbound[i] = false;
+		}
+		session_recv_packet(ctx->slots[i], pkt, len, src, srclen);
 		return;
 	}
 
@@ -2080,8 +2190,9 @@ static void on_tcp_accept(ldco_socket_t *listener, ldco_socket_t *conn,
 		ldco_socket_close(ctx->dco, conn);
 		return;
 	}
-	/* session_create takes ownership of conn (closes it on failure) */
-	session_create(ctx, false, src, srclen, -1, conn);
+	/* session_create takes ownership of conn (closes it on failure); its
+	 * first packet picks the key */
+	session_create(ctx, false, src, srclen, -1, conn, NULL);
 }
 
 /* A TCP connection is gone (connect failure, EOF, error, bad framing).  The
@@ -2185,10 +2296,10 @@ int uvpn_main(int argc, char **argv)
 	ctx.tcp_listen = NULL;
 	/* This instance's listener transport (the global --proto, default UDP) */
 	ctx.proto = a.proto != UVPN_PROTO_UNSET ? a.proto : UVPN_PROTO_UDP;
-	/* Load the global tls-crypt key (both directional variants) and
-	 * auth-user-pass.  The key is the server's, the <peer>s' and the
-	 * default for <pull> blocks, which may carry their own, and secures
-	 * inbound handshakes.
+	/* Load the global tls-crypt key (both directional variants), each
+	 * <peer>'s (its own, else the global one) and auth-user-pass.  The
+	 * global key is the server's and the default for <pull> blocks,
+	 * which may carry their own; the <peer>s' secure inbound handshakes.
 	 */
 	static struct link_globals g;
 
@@ -2197,9 +2308,7 @@ int uvpn_main(int argc, char **argv)
 		config_release(&a);
 		return 1;
 	}
-	ctx.initiator_key = g.initiator_key;
-	ctx.responder_key = g.responder_key;
-	ctx.have_global_tc = g.have_tc;
+	memcpy(ctx.peer_keys, g.peer_keys, sizeof(ctx.peer_keys));
 	tun_addrs(&a, ctx.tun_addr4, sizeof(ctx.tun_addr4), ctx.tun_addr6,
 		  sizeof(ctx.tun_addr6));
 	if (!inbound_enabled(&ctx))

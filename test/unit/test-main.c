@@ -27,18 +27,36 @@ static int parse_into(struct args *a, const char *text)
 	return ret;
 }
 
-/* @g as loaded from @a, without reading files: a tls-crypt key file's
- * "key" is its name, an auth-user-pass only the inline one */
+/* A fake key pair standing for tls-crypt key @name, without reading it */
+static void fake_key(struct tls_wrap_key *ini, struct tls_wrap_key *resp,
+		     const char *name)
+{
+	strncpy((char *)ini->ka_enc, name, sizeof(ini->ka_enc));
+	strncpy((char *)resp->ka_dec, name, sizeof(resp->ka_dec));
+}
+
+/* @g as loaded from @a, without reading files: a tls-crypt key's "key" is
+ * its name (or inline text), an auth-user-pass only the inline one */
 static void globals(struct link_globals *g, const struct args *a)
 {
 	memset(g, 0, sizeof(*g));
 	g->a = a;
 	g->have_tc = a->tls_crypt_file || a->tls_crypt_inline;
-	if (a->tls_crypt_file) {
-		strncpy((char *)g->initiator_key.ka_enc, a->tls_crypt_file,
-			sizeof(g->initiator_key.ka_enc));
-		strncpy((char *)g->responder_key.ka_dec, a->tls_crypt_file,
-			sizeof(g->responder_key.ka_dec));
+	if (a->tls_crypt_file)
+		fake_key(&g->initiator_key, &g->responder_key,
+			 a->tls_crypt_file);
+	for (int i = 0; i < a->peer_count; i++) {
+		const struct peer_id *pe = &a->peers[i];
+		struct peer_key *pk = &g->peer_keys[i];
+
+		if (pe->tls_crypt_file || pe->tls_crypt_inline) {
+			fake_key(&pk->initiator_key, &pk->responder_key,
+				 pe->tls_crypt_inline ? pe->tls_crypt_inline :
+							pe->tls_crypt_file);
+		} else {
+			pk->initiator_key = g->initiator_key;
+			pk->responder_key = g->responder_key;
+		}
 	}
 	auth_creds_load(NULL, a->auth_user_pass_inline, g->auth_user,
 			g->auth_pass);
@@ -55,7 +73,7 @@ static void start(const char *text)
 	}
 	C.args = &A;
 	globals(&G, &A);
-	C.have_global_tc = G.have_tc;
+	memcpy(C.peer_keys, G.peer_keys, sizeof(C.peer_keys));
 	if (start_links(&C, &G) < 0) {
 		fprintf(stderr, "  setup failed:\n%s", unit_log);
 		exit(2);
@@ -523,9 +541,8 @@ static void test_session_trust_keys_and_addresses(void)
 				"<peer>\nname node-b\npubkey P\nremote h\n"
 				"</peer>\n");
 	b = find_link("node-b");
-	/* tell the link's tls-crypt keys from the global ones */
-	memset(&C.initiator_key, 0x11, sizeof(C.initiator_key));
-	memset(&C.responder_key, 0x22, sizeof(C.responder_key));
+	/* tell the link's tls-crypt keys from the <peer>s' */
+	memset(C.peer_keys, 0x11, sizeof(C.peer_keys));
 	memset(&C.remotes[b].initiator_key, 0x33,
 	       sizeof(C.remotes[b].initiator_key));
 	memset(&C.remotes[b].responder_key, 0x44,
@@ -540,12 +557,13 @@ static void test_session_trust_keys_and_addresses(void)
 	CHECK(!strcmp(cfg.static_peer_vpn4, "10.0.0.2"));
 	CHECK(!strcmp(cfg.static_peer_vpn6, "fd00::2"));
 
+	/* a responder's come from the key its first packet opens under */
+	struct tls_wrap_key zero = { 0 };
+
 	memset(&cfg, 0, sizeof(cfg));
 	session_cfg_trust(&C, -1, &cfg);
-	CHECK(!memcmp(&cfg.wrap_key_initiator, &C.initiator_key,
-		      sizeof(cfg.wrap_key_initiator)));
-	CHECK(!memcmp(&cfg.wrap_key_responder, &C.responder_key,
-		      sizeof(cfg.wrap_key_responder)));
+	CHECK(!memcmp(&cfg.wrap_key_initiator, &zero, sizeof(zero)));
+	CHECK(!memcmp(&cfg.wrap_key_responder, &zero, sizeof(zero)));
 	CHECK(!strcmp(cfg.key_file, "node.key") && !cfg.key_inline);
 	CHECK(!strcmp(cfg.static_peer_vpn4, "10.0.0.2"));
 }
@@ -619,8 +637,6 @@ static void test_inbound_enabled(void)
 {
 	start(TC RAWKEY "<peer>\nname n\npubkey P\n</peer>\n");
 	CHECK(inbound_enabled(&C));
-	C.have_global_tc = false; /* nothing to unwrap with */
-	CHECK(!inbound_enabled(&C));
 	start(TC X509_ID "<peer>\nname n\npubkey P\n</peer>\n");
 	CHECK(inbound_enabled(&C));
 
@@ -1063,8 +1079,9 @@ static void test_pull_remote_cert_tls_link(void)
 	CHECK(C.remotes[find_link("p")].remote_cert_tls);
 }
 
-/* A tls-crypt key in the stock static-key text format */
-static const char *tc_key_text(void)
+/* A tls-crypt key in the stock static-key text format, its bytes
+ * counting up from @seed */
+static const char *tc_key_seeded(int seed)
 {
 	static char key[1024];
 	size_t n = 0;
@@ -1074,12 +1091,17 @@ static const char *tc_key_text(void)
 	for (int l = 0; l < 16; l++) {
 		for (int i = 0; i < 16; i++)
 			n += snprintf(key + n, sizeof(key) - n, "%02x",
-				      (l * 16 + i) & 0xff);
+				      (seed + l * 16 + i) & 0xff);
 		n += snprintf(key + n, sizeof(key) - n, "\n");
 	}
 	snprintf(key + n, sizeof(key) - n,
 		 "-----END OpenVPN Static key V1-----\n");
 	return key;
+}
+
+static const char *tc_key_text(void)
+{
+	return tc_key_seeded(0);
 }
 
 /* A fresh self-signed P-256 cert and its key, as PEM files */
@@ -1206,6 +1228,188 @@ static void test_check_config(void)
 	unlink(key);
 }
 
+/* A mesh of three <peer>s, loaded for real: b with its own key file, c
+ * with its own inline key, d on the global key */
+static void peer_key_mesh(char *gk, char *bk, size_t n)
+{
+	char conf[4096], cpem[1024];
+
+	snprintf(gk, n, "%s", unit_write_file(tc_key_seeded(0)));
+	snprintf(bk, n, "%s", unit_write_file(tc_key_seeded(50)));
+	snprintf(cpem, sizeof(cpem), "%s", tc_key_seeded(100));
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\n" RAWKEY
+		 "<peer>\nname b\npubkey PB\ntls-crypt %s\n</peer>\n"
+		 "<peer>\nname c\npubkey PC\n<tls-crypt>\n%s</tls-crypt>\n"
+		 "</peer>\n"
+		 "<peer>\nname d\npubkey PD\n</peer>\n",
+		 gk, bk, cpem);
+	memset(&C, 0, sizeof(C));
+	CHECK(parse_into(&A, conf) == 0);
+	CHECK(link_globals_load(&G, &A) == 0);
+	C.args = &A;
+	memcpy(C.peer_keys, G.peer_keys, sizeof(C.peer_keys));
+}
+
+static void test_peer_keys_load(void)
+{
+	char gk[96], bk[96], conf[512];
+	struct tls_wrap_key ini, resp;
+
+	peer_key_mesh(gk, bk, sizeof(gk));
+	/* b: its own file, in both views */
+	CHECK(tls_wrap_key_load_both_auto(bk, &ini, &resp) == 0);
+	CHECK(wrap_key_eq(&G.peer_keys[0].initiator_key, &ini));
+	CHECK(wrap_key_eq(&G.peer_keys[0].responder_key, &resp));
+	CHECK(!wrap_key_eq(&G.peer_keys[0].responder_key, &G.responder_key));
+	/* c: its own inline one */
+	CHECK(tls_wrap_key_load_both_mem(tc_key_seeded(100), &ini, &resp) == 0);
+	CHECK(wrap_key_eq(&G.peer_keys[1].responder_key, &resp));
+	/* d: the global one */
+	CHECK(wrap_key_eq(&G.peer_keys[2].initiator_key, &G.initiator_key));
+	CHECK(wrap_key_eq(&G.peer_keys[2].responder_key, &G.responder_key));
+
+	/* an own key that cannot be read fails the config */
+	snprintf(conf, sizeof(conf),
+		 "tls-crypt %s\n" RAWKEY
+		 "<peer>\nname b\npubkey PB\ntls-crypt /nonexistent.key\n"
+		 "</peer>\n",
+		 gk);
+	CHECK(parse_into(&A, conf) == 0);
+	CHECK(link_globals_load(&G, &A) < 0);
+	CHECK_LOG("<peer> b: failed to load tls-crypt key");
+
+	/* no global key: every <peer> must have its own */
+	snprintf(conf, sizeof(conf),
+		 RAWKEY "<peer>\nname b\npubkey PB\ntls-crypt %s\n</peer>\n",
+		 bk);
+	CHECK(parse_into(&A, conf) == 0);
+	CHECK(link_globals_load(&G, &A) == 0 && !G.have_tc);
+	unlink(gk);
+	unlink(bk);
+}
+
+/* A HARD_RESET_CLIENT_V2 as a peer dialing us sends it under @key */
+static size_t reset_under(struct tls_wrap_key *key, uint8_t *out, size_t n)
+{
+	struct tls_crypt_pid pid = { 0 };
+	uint8_t plain[1 + SESSION_ID_SIZE + 12] = {
+		P_CONTROL_HARD_RESET_CLIENT_V2 << 3, 1, 2, 3, 4, 5, 6, 7, 8,
+	};
+	int len = tls_crypt_wrap(key, &pid, plain, sizeof(plain), out, n);
+
+	CHECK(len > 0);
+	return len > 0 ? (size_t)len : 0;
+}
+
+static void test_inbound_key(void)
+{
+	char gk[96], bk[96];
+	uint8_t pkt[256];
+	size_t len;
+	struct tls_wrap_key ini, resp;
+
+	peer_key_mesh(gk, bk, sizeof(gk));
+	/* each peer's own key picks that peer, the global one d */
+	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len) == 0);
+	len = reset_under(&C.peer_keys[1].initiator_key, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len) == 1);
+	len = reset_under(&G.initiator_key, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len) == 2);
+	/* a key no <peer> holds opens nothing, nor does a damaged packet */
+	CHECK(tls_wrap_key_load_both_mem(tc_key_seeded(7), &ini, &resp) == 0);
+	len = reset_under(&ini, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len) == -1);
+	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
+	pkt[len - 1] ^= 1;
+	CHECK(inbound_key(&C, pkt, len) == -1);
+	/* the responder view does not open what a responder sent */
+	len = reset_under(&C.peer_keys[0].responder_key, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len) == -1);
+	/* nothing to open with once the <peer>s are gone */
+	A.peer_count = 0;
+	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len) == -1);
+	unlink(gk);
+	unlink(bk);
+}
+
+static void test_peer_key_current(void)
+{
+	char gk[96], bk[96];
+	struct session *s = calloc(1, sizeof(*s));
+
+	peer_key_mesh(gk, bk, sizeof(gk));
+	/* before it authenticates: any <peer>'s key */
+	s->cfg.wrap_key_responder = C.peer_keys[0].responder_key;
+	CHECK(peer_key_current(&A, C.peer_keys, s));
+	s->cfg.wrap_key_responder = G.responder_key;
+	CHECK(peer_key_current(&A, C.peer_keys, s));
+	memset(&s->cfg.wrap_key_responder, 0x5a,
+	       sizeof(s->cfg.wrap_key_responder));
+	CHECK(!peer_key_current(&A, C.peer_keys, s));
+
+	/* once it has: its own <peer>'s only */
+	snprintf(s->matched_peer_name, sizeof(s->matched_peer_name), "b");
+	s->cfg.wrap_key_responder = C.peer_keys[0].responder_key;
+	CHECK(peer_key_current(&A, C.peer_keys, s));
+	/* b holds its own key: the global one admits only d */
+	s->cfg.wrap_key_responder = G.responder_key;
+	CHECK(!peer_key_current(&A, C.peer_keys, s));
+	snprintf(s->matched_peer_name, sizeof(s->matched_peer_name), "d");
+	CHECK(peer_key_current(&A, C.peer_keys, s));
+	/* nor does another peer's own key */
+	s->cfg.wrap_key_responder = C.peer_keys[1].responder_key;
+	CHECK(!peer_key_current(&A, C.peer_keys, s));
+	/* a <peer> no longer configured */
+	snprintf(s->matched_peer_name, sizeof(s->matched_peer_name), "gone");
+	CHECK(!peer_key_current(&A, C.peer_keys, s));
+	free(s);
+	unlink(gk);
+	unlink(bk);
+}
+
+static void test_peer_link_key(void)
+{
+	char bk[96], bk2[96], conf[1024];
+	struct tls_wrap_key ini, resp;
+	bool keep[MAX_REMOTES];
+	struct reload_plan p;
+	int b;
+
+	snprintf(bk, sizeof(bk), "%s", unit_write_file(tc_key_seeded(50)));
+	snprintf(bk2, sizeof(bk2), "%s", unit_write_file(tc_key_seeded(51)));
+	snprintf(conf, sizeof(conf),
+		 TC RAWKEY "<peer>\nname b\npubkey PB\nremote 192.0.2.7\n"
+			   "tls-crypt %s\n</peer>\n"
+			   "<peer>\nname c\npubkey PC\nremote 192.0.2.8\n"
+			   "</peer>\n",
+		 bk);
+	start(conf);
+	b = find_link("b");
+	/* a dialed <peer> wraps with its own key, the other the global */
+	CHECK(tls_wrap_key_load_both_auto(bk, &ini, &resp) == 0);
+	CHECK(wrap_key_eq(&C.remotes[b].initiator_key, &ini));
+	CHECK(wrap_key_eq(&C.remotes[b].responder_key, &resp));
+	CHECK(wrap_key_eq(&C.remotes[find_link("c")].initiator_key,
+			  &G.initiator_key));
+
+	/* a new key for b replaces its link alone */
+	snprintf(conf, sizeof(conf),
+		 TC RAWKEY "<peer>\nname b\npubkey PB\nremote 192.0.2.7\n"
+			   "tls-crypt %s\n</peer>\n"
+			   "<peer>\nname c\npubkey PC\nremote 192.0.2.8\n"
+			   "</peer>\n",
+		 bk2);
+	replan(&p, keep, conf);
+	CHECK(!keep[b] && keep[find_link("c")]);
+	CHECK(p.add[0] && !p.add[1]);
+	plan_wipe(&p);
+	unlink(bk);
+	unlink(bk2);
+}
+
 static void test_links_wipe(void)
 {
 	start(MIXED);
@@ -1258,5 +1462,9 @@ int main(void)
 	RUN(test_keep_config);
 	RUN(test_pull_remote_cert_tls_link);
 	RUN(test_check_config);
+	RUN(test_peer_keys_load);
+	RUN(test_inbound_key);
+	RUN(test_peer_key_current);
+	RUN(test_peer_link_key);
 	return unit_done();
 }

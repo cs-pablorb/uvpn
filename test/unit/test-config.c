@@ -691,14 +691,94 @@ static void test_servers_and_mesh_together(void)
 
 static void test_peer_tls_crypt_required(void)
 {
-	/* <peer>s use the global key: an X.509 node needs it too, even with
-	 * servers bringing their own */
-	REJECT(X509_ID PEER_PUB("node-b"), "tls-crypt is required");
+	/* a <peer> without its own key uses the global one: an X.509 node
+	 * needs it too, even with servers bringing their own */
+	REJECT(X509_ID PEER_PUB("node-b"),
+	       "<peer> node-b: tls-crypt is required, its own or a global one");
 	REJECT(X509_ID "<pull>\nremote h\nca c\ntls-crypt s.key\n</pull>\n"
 		       PEER_PUB("node-b"),
-	       "tls-crypt is required");
+	       "<peer> node-b: tls-crypt is required");
 	CHECK(parse(X509_ID "<pull>\nremote h\nca c\ntls-crypt s.key\n"
 			    "</pull>\n") == 0);
+	/* a tls-crypt-v2 key is the servers' alone */
+	REJECT(X509_ID "tls-crypt-v2 s.key\n" PEER_PUB("node-b"),
+	       "(tls-crypt-v2 is for servers only)");
+	/* the first <peer> lacking any key is named */
+	REJECT(RAWKEY "<peer>\nname b\npubkey P\ntls-crypt b.key\n</peer>\n"
+		      PEER_PUB("node-c"),
+	       "<peer> node-c: tls-crypt is required");
+}
+
+static void test_peer_own_tls_crypt(void)
+{
+	/* every <peer> with its own key: no global one needed, and a
+	 * tls-crypt-v2 one still serves the servers */
+	CHECK(parse(RAWKEY "<peer>\nname b\npubkey P\ntls-crypt b.key\n"
+			   "</peer>\n"
+			   "<peer>\nname c\npubkey Q\n<tls-crypt>\r\nPEM\r\n"
+			   "</tls-crypt>\r\nremote h\n</peer>\n") == 0);
+	CHECK(A.peer_count == 2);
+	CHECK(!strcmp(A.peers[0].tls_crypt_file, "b.key"));
+	CHECK(!A.peers[0].tls_crypt_inline);
+	CHECK(!A.peers[1].tls_crypt_file);
+	CHECK(!strncmp(A.peers[1].tls_crypt_inline, "PEM", 3));
+	/* the block does not end the <peer>: what follows still counts */
+	CHECK(A.peers[1].remote_count == 1);
+	CHECK(!A.tls_crypt_file && !A.tls_crypt_inline);
+	CHECK(parse(X509_ID "tls-crypt-v2 s.key\nca c\nremote h\n"
+			    "<peer>\nname b\npubkey P\ntls-crypt b.key\n"
+			    "</peer>\n") == 0);
+	/* with a global key, a <peer> may still bring its own */
+	CHECK(parse(TC RAWKEY "<peer>\nname b\npubkey P\ntls-crypt QUJD\n"
+			      "</peer>\n" PEER_PUB("node-c")) == 0);
+	CHECK(!strcmp(A.peers[0].tls_crypt_file, "QUJD"));
+	CHECK(!A.peers[1].tls_crypt_file && !A.peers[1].tls_crypt_inline);
+	/* the block may close the <peer> body */
+	CHECK(parse(TC RAWKEY "<peer>\nname b\npubkey P\n<tls-crypt>\nK\n"
+			      "</tls-crypt>\n</peer>\n") == 0);
+	CHECK(!strcmp(A.peers[0].tls_crypt_inline, "K\n"));
+}
+
+static void test_peer_same_identity(void)
+{
+	/* two <peer>s for one identity: the first would always match, so
+	 * the second's tls-crypt key could never be used */
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\n</peer>\n"
+			 "<peer>\nname c\npubkey P\ntls-crypt c.key\n</peer>\n",
+	       "<peer> b and c: the same identity");
+	REJECT(TC X509_ID "<peer>\nname b\npeer-fingerprint " FP_A "\n</peer>\n"
+			  "<peer>\nname c\npeer-fingerprint " FP_A "\n</peer>\n",
+	       "<peer> b and c: the same identity");
+	CHECK(parse(TC RAWKEY "<peer>\nname b\npeer-fingerprint " FP_A "\n"
+			      "</peer>\n<peer>\nname c\npubkey P\n</peer>\n") == 0);
+}
+
+static void test_peer_tls_crypt_errors(void)
+{
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\ntls-crypt\n</peer>\n",
+	       "<peer>: bad or duplicate tls-crypt");
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\ntls-crypt x\n"
+			 "tls-crypt y\n</peer>\n",
+	       "<peer>: bad or duplicate tls-crypt");
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\n<tls-crypt>\nA\n"
+			 "</tls-crypt>\ntls-crypt y\n</peer>\n",
+	       "<peer>: bad or duplicate tls-crypt");
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\ntls-crypt y\n"
+			 "<tls-crypt>\nA\n</tls-crypt>\n</peer>\n",
+	       "<peer>: duplicate tls-crypt");
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\n<tls-crypt>\nA\n"
+			 "</peer>\n",
+	       "<peer>: unterminated <tls-crypt> block");
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\n<tls-crypt>\nA\n"
+			 "</tls-crypt> x\n</peer>\n",
+	       "<peer>: text after the <tls-crypt> block");
+	/* only tls-crypt: a v2 client key is the servers' */
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\ntls-crypt-v2 s.key\n"
+			 "</peer>\n",
+	       "<peer>: unknown directive 'tls-crypt-v2'");
+	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\n<cert>\nA\n</cert>\n"
+			 "</peer>\n",
+	       "<peer>: unknown directive '<cert>'");
 }
 
 static void test_peer_identity_halves(void)
@@ -735,19 +815,6 @@ static void test_peer_table_full(void)
 		n += snprintf(conf + n, sizeof(conf) - n,
 			      "<peer>\nname p%d\npubkey P%d\n</peer>\n", i, i);
 	REJECT(conf, "too many <peer> blocks (max 16)");
-}
-
-static void test_peer_same_identity(void)
-{
-	/* two <peer>s for one identity: the first would always match */
-	REJECT(TC RAWKEY "<peer>\nname b\npubkey P\n</peer>\n"
-			 "<peer>\nname c\npubkey P\n</peer>\n",
-	       "<peer> b and c: the same identity");
-	REJECT(TC X509_ID "<peer>\nname b\npeer-fingerprint " FP_A "\n</peer>\n"
-			  "<peer>\nname c\npeer-fingerprint " FP_A "\n</peer>\n",
-	       "<peer> b and c: the same identity");
-	CHECK(parse(TC RAWKEY "<peer>\nname b\npeer-fingerprint " FP_A "\n"
-			      "</peer>\n<peer>\nname c\npubkey P\n</peer>\n") == 0);
 }
 
 /* Build a config with @pulls one-remote <pull> blocks and @dialed dialing
@@ -818,6 +885,8 @@ int main(void)
 	RUN(test_peer_identity_halves);
 	RUN(test_peer_body_whitespace);
 	RUN(test_peer_table_full);
+	RUN(test_peer_own_tls_crypt);
+	RUN(test_peer_tls_crypt_errors);
 	RUN(test_peer_same_identity);
 	return unit_done();
 }

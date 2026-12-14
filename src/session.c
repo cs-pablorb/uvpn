@@ -3025,6 +3025,14 @@ static bool simopen_resolve(struct session *sess, uint8_t opcode,
 /* Receive a UDP packet                                                  */
 /* ------------------------------------------------------------------ */
 
+void session_set_wrap_keys(struct session *sess, const struct tls_wrap_key *ini,
+			   const struct tls_wrap_key *resp)
+{
+	sess->cfg.wrap_key_initiator = *ini;
+	sess->cfg.wrap_key_responder = *resp;
+	sess->cfg.wrap_key = sess->cfg.is_initiator ? *ini : *resp;
+}
+
 int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 			const struct sockaddr *src, socklen_t srclen)
 {

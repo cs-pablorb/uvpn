@@ -144,8 +144,9 @@ void usage(const char *prog)
 		"(raw key) or 'peer-fingerprint' (certificate), optional 'remote'\n"
 		"lines to dial it at (else it dials us) and optional 'vpn-ip'\n"
 		"lines pinning the VPN IPs it may claim.  We present privkey/\n"
-		"pubkey to them if given, else cert/key; they use the global\n"
-		"tls-crypt key.\n"
+		"pubkey to them if given, else cert/key.  A peer uses its own\n"
+		"'tls-crypt' key (file or base64, or a nested <tls-crypt>\n"
+		"block) if it has one, else the global one.\n"
 		"\n"
 		"One-shot:\n"
 		"  --genkey                    print a fresh Ed25519 keypair as\n"
@@ -556,10 +557,11 @@ static int store_inline(struct args *a, const char *tag, char *content)
 	} else if (!strcmp(tag, "peer")) {
 		/* A trusted mesh peer.  The block body holds a 'name' and
 		 * either a 'pubkey' (raw-key) or a 'peer-fingerprint' (X.509),
-		 * plus optional 'vpn-ip' pins and failover 'remote's to dial
-		 * it at, one sub-directive per line; an unknown sub-directive
-		 * or a missing field is a hard error (silently dropping a peer
-		 * key is security-relevant).
+		 * plus optional 'vpn-ip' pins, failover 'remote's to dial it
+		 * at and its own tls-crypt key ('tls-crypt FILE|BASE64' or a
+		 * nested <tls-crypt> block), one sub-directive per line; an
+		 * unknown sub-directive or a missing field is a hard error
+		 * (silently dropping a peer key is security-relevant).
 		 */
 		if (a->peer_count >= MAX_PEERS) {
 			logmsg("config: too many <peer> blocks (max %d)\n",
@@ -568,18 +570,49 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		}
 
 		struct peer_id *pe = &a->peers[a->peer_count];
-		char *save = NULL;
+		char *p = content;
 
-		for (char *l = strtok_r(content, "\n", &save); l;
-		     l = strtok_r(NULL, "\n", &save)) {
+		/* line by line, as a nested block spans several */
+		while (*p) {
+			char *l = p;
+			char *nl = strchr(p, '\n');
+
+			if (nl) {
+				*nl = '\0';
+				p = nl + 1;
+			} else {
+				p += strlen(p);
+			}
 			while (isspace((unsigned char)*l))
 				l++;
 			/* and trailing whitespace, a CR included */
-			for (size_t ll = strlen(l);
-			     ll && isspace((unsigned char)l[ll - 1]);)
+			size_t ll = strlen(l);
+
+			while (ll && isspace((unsigned char)l[ll - 1]))
 				l[--ll] = '\0';
 			if (*l == '\0' || *l == '#' || *l == ';')
 				continue;
+
+			if (!strcmp(l, "<tls-crypt>")) {
+				char *bend = NULL;
+				char *bcontent = p;
+				int e = block_end(bcontent, "tls-crypt", &bend,
+						  &p);
+
+				if (e < 0) {
+					logmsg("config: <peer>: %s <tls-crypt> block\n",
+					       e == -2 ? "text after the" :
+							 "unterminated");
+					return -1;
+				}
+				*bend = '\0';
+				if (pe->tls_crypt_inline || pe->tls_crypt_file) {
+					logmsg("config: <peer>: duplicate tls-crypt\n");
+					return -1;
+				}
+				pe->tls_crypt_inline = bcontent;
+				continue;
+			}
 
 			/* split the first token (sub-directive) from its value */
 			char *val = l;
@@ -615,6 +648,13 @@ static int store_inline(struct args *a, const char *tag, char *content)
 					    tag) < 0)
 					return -1;
 				pe->remote_count++;
+			} else if (!strcmp(l, "tls-crypt")) {
+				if (!*val || pe->tls_crypt_inline ||
+				    pe->tls_crypt_file) {
+					logmsg("config: <peer>: bad or duplicate tls-crypt\n");
+					return -1;
+				}
+				pe->tls_crypt_file = val;
 			} else if (!strcmp(l, "vpn-ip")) {
 				/* pin the VPN IP this peer may claim (one per
 				 * family) */
@@ -1152,7 +1192,7 @@ int parse_args(int argc, char **argv, struct args *a)
 				return -1;
 			}
 			/* the same identity twice: the first would always
-			 * match */
+			 * match, and its tls-crypt key with it */
 			if ((x->pubkey_b64 && y->pubkey_b64 &&
 			     !strcmp(x->pubkey_b64, y->pubkey_b64)) ||
 			    (x->has_fp && y->has_fp &&
@@ -1203,11 +1243,15 @@ int parse_args(int argc, char **argv, struct args *a)
 		logmsg("uvpn: tls-crypt is required\n");
 		return -1;
 	}
-	if (a->peer_count && !tc) {
-		/* a tls-crypt-v2 client key only works toward a server:
-		 * uvpn cannot unwrap another client's key */
-		logmsg("uvpn: tls-crypt is required%s\n",
-		       tc_v2 ? " for <peer> blocks (tls-crypt-v2 is for servers only)" : "");
+	/* every <peer> needs a key: its own, else the global one.  A
+	 * tls-crypt-v2 client key only works toward a server: uvpn cannot
+	 * unwrap another client's key */
+	for (int i = 0; !tc && i < a->peer_count; i++) {
+		if (a->peers[i].tls_crypt_file || a->peers[i].tls_crypt_inline)
+			continue;
+		logmsg("uvpn: <peer> %s: tls-crypt is required, its own or a global one%s\n",
+		       a->peers[i].name,
+		       tc_v2 ? " (tls-crypt-v2 is for servers only)" : "");
 		return -1;
 	}
 	if (server) {

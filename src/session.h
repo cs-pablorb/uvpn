@@ -427,6 +427,13 @@ int session_start(struct session *sess);
 int session_rekey_start(struct session *sess);
 
 /*
+ * session_set_wrap_keys - give a session that has not exchanged a packet
+ * yet its tls-crypt keys: @ini and @resp, the initiator and responder views.
+ */
+void session_set_wrap_keys(struct session *sess, const struct tls_wrap_key *ini,
+			   const struct tls_wrap_key *resp);
+
+/*
  * session_recv_packet - process one incoming UDP payload.
  * @buf / @len: raw UDP payload (including tls-crypt header)
  * @src: source address of the UDP datagram

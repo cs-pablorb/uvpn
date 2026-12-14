@@ -59,6 +59,9 @@ struct peer_id {
 	 */
 	const char *vpn_ip4;
 	const char *vpn_ip6;
+	/* its own tls-crypt key, a file or base64 ('tls-crypt') or a nested
+	 * <tls-crypt> block; none = the global one */
+	const char *tls_crypt_file, *tls_crypt_inline;
 };
 
 /*

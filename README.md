@@ -134,6 +134,12 @@ auth-user-pass /etc/uvpn/office.pass
 
 A `<peer>` names X.509 nodes by `peer-fingerprint` instead of `pubkey`.
 
+A `<peer>` may carry its own tls-crypt key (`tls-crypt FILE|BASE64` or a
+nested `<tls-crypt>` block), which both ends of that link then share and
+no other node holds; a `<peer>` without one uses the global key. Every
+`<peer>` needs a key, its own or the global one. Rotating a peer's key on
+reload drops only that peer's sessions.
+
 Run it with `CAP_NET_ADMIN`, e.g. `sudo uvpn --config node-a.conf`. `SIGHUP`
 re-reads the config: servers and peers that were added, removed or changed
 in any way (addresses, credentials, inherited global options) are

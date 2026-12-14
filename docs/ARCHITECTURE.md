@@ -128,8 +128,17 @@ client's tls-crypt key. uvpn does not do early negotiation (stock resends the
 wrapped key in a P_CONTROL_WKC_V1), so a server with `tls-crypt-v2 ...
 force-cookie` drops its resets; the default, `allow-noncookie`, works.
 A client key is only for connecting to a server: it is loaded without a
-responder view, and inbound sessions are only ever unwrapped with the global
-tls-crypt key, which `<peer>` blocks require.
+responder view, so it never secures a `<peer>`.
+
+Each `<peer>` has a tls-crypt key: its own (`tls-crypt` or a nested
+`<tls-crypt>` in the block) or else the global one, and a config leaving any
+`<peer>` without one is refused. A dialed `<peer>` link wraps with its key.
+An inbound reset is tried against each `<peer>`'s key in turn and its session
+keeps the first that opens it (an accepted TCP connection's first packet
+picks it the same way, and a connection no key opens is closed). Trust stays
+with every `<peer>`, but before a session activates it must have come in
+under the key of the `<peer>` it authenticated as: a node holding only the
+global key cannot pose as a `<peer>` that has its own.
 
 The 8-byte packet-id (32-bit counter + 32-bit timestamp, stock's "long form")
 is authenticated by the tag and **replay-checked** on receive
@@ -258,9 +267,10 @@ bytes 1..8):
    kernel-reported mapped form), considering only *nascent* sessions on the
    shared socket whose peer session id is not known yet (an initiator awaiting
    `HARD_RESET_SERVER`, a simultaneous open);
-3. else, if the packet is a `HARD_RESET_CLIENT_V2`, verify it under the
-   responder tls-crypt key and, if it authenticates and the admission rules
-   below allow, **create a responder session**;
+3. else, if the packet is a `HARD_RESET_CLIENT_V2`, verify it under each
+   `<peer>`'s responder tls-crypt key and, if one authenticates it and the
+   admission rules below allow, **create a responder session** under that
+   key;
 4. else drop.
 
 `tls_crypt_unwrap` fails closed, so a packet that reaches the wrong session by
@@ -591,9 +601,11 @@ in place (no copies). Notable rules:
   auth-user-pass by content, re-read on every reload, so they must stay
   readable). Any other link is torn down and the new one dialed. A kept
   `<peer>` link adopts its reloaded `<peer>`, a session whose `<peer>` or
-  server fingerprint is gone is revoked, and a new global tls-crypt key drops
-  the inbound sessions. `keepalive`, `reneg-sec`, `redirect-gateway` and the
-  global cert/key apply to new sessions. `dev`, `port`, `proto`, `ifconfig`,
+  server fingerprint is gone is revoked, and an inbound session whose
+  `<peer>`'s tls-crypt key changed (its own, or the global one it uses) is
+  dropped, leaving the other peers' sessions alone. `keepalive`,
+  `reneg-sec`, `redirect-gateway` and the global cert/key apply to new
+  sessions. `dev`, `port`, `proto`, `ifconfig`,
   `ifconfig-ipv6` and `privkey`/`pubkey` need a restart: a reload changing one
   is refused, as is one that fails to parse or set up, changing nothing.
 - **Strictness differs by source.** The command line is strict: an unknown
