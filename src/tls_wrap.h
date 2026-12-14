@@ -108,6 +108,10 @@ int tls_wrap_key_load_v2(const char *param, struct tls_wrap_key *initiator_key);
  */
 int tls_wrap_genkey_main(void);
 
+/* Free the calling thread's cached crypto contexts (they are set up
+ * again on next use) */
+void tls_wrap_release(void);
+
 /* Wire bytes tls-crypt adds around a payload: opcode/key_id (1),
  * session id (8), packet-id (8), auth tag (32).
  */

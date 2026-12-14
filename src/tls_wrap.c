@@ -26,6 +26,10 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
+#ifndef UVPN_WOLFSSL
+#include <openssl/core_names.h>
+#include <openssl/params.h>
+#endif
 #include <openssl/ssl.h> /* OPENSSL_cleanse (OpenSSL and wolfSSL compat) */
 
 #include "log.h"
@@ -403,6 +407,49 @@ int tls_wrap_genkey_main(void)
 /* AES-256-CTR helper                                                   */
 /* ------------------------------------------------------------------ */
 
+#ifndef UVPN_WOLFSSL
+/*
+ * OpenSSL: setting a context up (provider lookup, allocation) costs more
+ * than running it over a control packet, so each thread keeps one per
+ * primitive, set up once and re-keyed per call.
+ */
+static _Thread_local EVP_CIPHER_CTX *ctr_ctx;
+static _Thread_local EVP_MAC_CTX *mac_ctx;
+
+void tls_wrap_release(void)
+{
+	EVP_CIPHER_CTX_free(ctr_ctx);
+	ctr_ctx = NULL;
+	EVP_MAC_CTX_free(mac_ctx);
+	mac_ctx = NULL;
+}
+
+static int aes256ctr(const uint8_t *key, const uint8_t *iv, const uint8_t *in,
+		     size_t len, uint8_t *out)
+{
+	int outl = 0;
+
+	if (!ctr_ctx) {
+		EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+
+		if (!c || !EVP_EncryptInit_ex(c, EVP_aes_256_ctr(), NULL, NULL,
+					      NULL)) {
+			EVP_CIPHER_CTX_free(c);
+			return -1;
+		}
+		ctr_ctx = c;
+	}
+	return EVP_EncryptInit_ex(ctr_ctx, NULL, NULL, key, iv) &&
+			       EVP_EncryptUpdate(ctr_ctx, out, &outl, in,
+						 (int)len) ?
+		       0 :
+		       -1;
+}
+#else
+void tls_wrap_release(void)
+{
+}
+
 static int aes256ctr(const uint8_t *key, const uint8_t *iv, const uint8_t *in,
 		     size_t len, uint8_t *out)
 {
@@ -421,11 +468,45 @@ static int aes256ctr(const uint8_t *key, const uint8_t *iv, const uint8_t *in,
 	EVP_CIPHER_CTX_free(ctx);
 	return ok ? 0 : -1;
 }
+#endif
 
 /* ------------------------------------------------------------------ */
-/* HMAC-SHA256 helper (one-shot HMAC(): OpenSSL + wolfSSL, no deprec.)  */
+/* HMAC-SHA256 helper                                                   */
 /* ------------------------------------------------------------------ */
 
+#ifndef UVPN_WOLFSSL
+/* HMAC over data1 ‖ data2 ‖ data3 (any may be NULL) */
+static int hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *data1,
+		       size_t dlen1, const uint8_t *data2, size_t dlen2,
+		       const uint8_t *data3, size_t dlen3, uint8_t *out)
+{
+	size_t outl = 0;
+
+	if (!mac_ctx) {
+		EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+		EVP_MAC_CTX *c = mac ? EVP_MAC_CTX_new(mac) : NULL;
+		OSSL_PARAM p[] = {
+			OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST,
+							 "SHA256", 0),
+			OSSL_PARAM_construct_end(),
+		};
+
+		EVP_MAC_free(mac); /* the context holds its own reference */
+		if (!c || !EVP_MAC_CTX_set_params(c, p)) {
+			EVP_MAC_CTX_free(c);
+			return -1;
+		}
+		mac_ctx = c;
+	}
+	if (!EVP_MAC_init(mac_ctx, key, klen, NULL) ||
+	    (data1 && !EVP_MAC_update(mac_ctx, data1, dlen1)) ||
+	    (data2 && !EVP_MAC_update(mac_ctx, data2, dlen2)) ||
+	    (data3 && !EVP_MAC_update(mac_ctx, data3, dlen3)) ||
+	    !EVP_MAC_final(mac_ctx, out, &outl, 32))
+		return -1;
+	return outl == 32 ? 0 : -1;
+}
+#else
 /*
  * HMAC over data1 ‖ data2 ‖ data3.  We use the one-shot HMAC() (which,
  * unlike the HMAC_CTX incremental API, is not deprecated in OpenSSL 3 and
@@ -460,6 +541,7 @@ static int hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *data1,
 	return HMAC(EVP_sha256(), key, (int)klen, buf, n, out, &outlen) ? 0 :
 									 -1;
 }
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Wrap / unwrap                                                        */

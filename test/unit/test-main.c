@@ -1505,6 +1505,49 @@ static void test_reset_key_budget(void)
 	unlink(bk);
 }
 
+/* tls-crypt output is fixed for a key, a packet id and a payload: bytes
+ * pinned from the one-shot primitives, which a reused context must match,
+ * key after key */
+static void test_tls_crypt_kat(void)
+{
+	static const char want[] = "00070e151c232a3138000000015f0000008fdb98bac014544b6d6d1ff92903bc23f8e553fde829b42b77d00fc18c9d35acc56300f981cdcb2f1646f620bbb671717702a6ce973800099e87365805c5e19fdb6f9309d0b45b6d";
+	struct tls_wrap_key ini[2], resp[2];
+	uint8_t plain[1 + SESSION_ID_SIZE + 40], pkt[128], back[128];
+	char hex[2 * sizeof(pkt) + 1];
+	size_t blen;
+	int len = 0;
+
+	for (size_t i = 0; i < sizeof(plain); i++)
+		plain[i] = (uint8_t)(i * 7);
+	CHECK(tls_wrap_key_load_both_mem(tc_key_seeded(3), &ini[0],
+					 &resp[0]) == 0);
+	CHECK(tls_wrap_key_load_both_mem(tc_key_seeded(4), &ini[1],
+					 &resp[1]) == 0);
+	for (int round = 0; round < 4; round++) {
+		struct tls_crypt_pid pid = { .time = 0x5f000000 };
+		int k = round & 1;
+
+		if (round == 2)
+			tls_wrap_release(); /* set up again on next use */
+
+		len = tls_crypt_wrap(&ini[k], &pid, plain, sizeof(plain), pkt,
+				     sizeof(pkt));
+		CHECK(len == (int)sizeof(plain) + TLS_CRYPT_OVERHEAD - 9);
+		CHECK(tls_crypt_unwrap(&resp[k], pkt, len, back, &blen) == 0);
+		CHECK(blen == sizeof(plain) - 9 &&
+		      !memcmp(back, plain + 9, blen));
+		CHECK(tls_crypt_unwrap(&resp[!k], pkt, len, back, &blen) != 0);
+		if (k)
+			continue;
+		for (int i = 0; i < len; i++)
+			snprintf(hex + 2 * i, 3, "%02x", pkt[i]);
+		if (strcmp(hex, want)) {
+			fprintf(stderr, "  kat: %s\n", hex);
+			CHECK(!strcmp(hex, want));
+		}
+	}
+}
+
 static void test_peer_key_current(void)
 {
 	char gk[96], bk[96];
@@ -1637,6 +1680,7 @@ int main(void)
 	RUN(test_hinted_peer);
 	RUN(test_key_tries_allowed);
 	RUN(test_reset_key_budget);
+	RUN(test_tls_crypt_kat);
 	RUN(test_peer_key_current);
 	RUN(test_peer_link_key);
 	return unit_done();

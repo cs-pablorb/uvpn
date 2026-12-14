@@ -2777,6 +2777,7 @@ err_udp:
 err_dco:
 	ldco_free(ctx.dco);
 	links_wipe(&ctx);
+	tls_wrap_release();
 	/* the config buffers, startup's and applied reloads' */
 	release_kept(&ctx);
 	config_release(&a);
