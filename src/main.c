@@ -306,6 +306,9 @@ struct app_ctx {
 	struct peer_key peer_keys[MAX_PEERS];
 	/* an accepted TCP session whose key its first packet picks */
 	bool wrap_unbound[MAX_SESSIONS];
+	/* the budget of extra unwraps for resets, in thousandths, as of
+	 * try_at */
+	int64_t try_credit, try_at, try_warn_at;
 	/* managed-tun: the tun's own address of each family (the static one,
 	 * else a placeholder), which servers' traffic is source-NAT'd from */
 	char tun_addr4[INET_ADDRSTRLEN], tun_addr6[INET6_ADDRSTRLEN];
@@ -1917,16 +1920,56 @@ static int inbound_key(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 }
 
 /*
+ * A reset is tried against every distinct <peer> key, an unwrap each.  The
+ * first try is what any responder pays; the others are rationed, so that a
+ * flood of keyless resets cannot take the thread: a budget of unwraps a
+ * second, under 1% of a core.  With one distinct key nothing is.
+ */
+#define KEY_TRY_RATE 32768 /* extra unwraps a second */
+#define KEY_TRY_BURST KEY_TRY_RATE
+
+/* Spend @cost extra unwraps, if the budget holds them */
+static bool key_tries_allowed(struct app_ctx *ctx, int64_t now, int cost)
+{
+	const int64_t max = (int64_t)KEY_TRY_BURST * 1000;
+	int64_t c;
+
+	if (cost <= 0)
+		return true;
+	if (now < ctx->try_at)
+		ctx->try_at = now; /* the clock went back */
+	c = ctx->try_credit + (now - ctx->try_at) * KEY_TRY_RATE;
+	ctx->try_at = now;
+	ctx->try_credit = c < max ? c : max;
+	if (ctx->try_credit >= (int64_t)cost * 1000) {
+		ctx->try_credit -= (int64_t)cost * 1000;
+		return true;
+	}
+	if (!ctx->try_warn_at || now - ctx->try_warn_at >= 60000) {
+		logmsg("uvpn: too many resets to try, dropping some\n");
+		ctx->try_warn_at = now;
+	}
+	return false;
+}
+
+/*
  * The <peer> key a reset with no session, from @src, opens under, or -1: a
- * peer we dial reconnecting is tried under its own key first.
+ * peer we dial reconnecting is tried under its own key first, then, as the
+ * budget allows, the others.
  */
 static int reset_key(struct app_ctx *ctx, const uint8_t *buf, size_t len,
-		     const struct sockaddr *src, socklen_t srclen)
+		     const struct sockaddr *src, socklen_t srclen, int64_t now)
 {
-	int h = hinted_peer(ctx, src, srclen);
+	int h = hinted_peer(ctx, src, srclen), keys = 0;
 
+	if (len > MAX_RESET_SIZE)
+		return -1;
 	if (h >= 0 && key_opens(ctx, h, buf, len))
 		return h;
+	for (int i = 0; i < ctx->args->peer_count; i++)
+		keys += ctx->peer_keys[i].first == i;
+	if (!key_tries_allowed(ctx, now, keys - 1))
+		return -1;
 	return inbound_key(ctx, buf, len, h);
 }
 
@@ -2153,8 +2196,9 @@ static int demux(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 	 * and only once it has fully authenticated does on_pre_activate()
 	 * retire the old one (the way stock promotes an untrusted session).
 	 */
-	int k = inbound_enabled(ctx) ? reset_key(ctx, buf, len, src, srclen) :
-				       -1;
+	int k = inbound_enabled(ctx) ?
+			reset_key(ctx, buf, len, src, srclen, now_ms()) :
+			-1;
 
 	if (k < 0 || !admit_responder(ctx, src))
 		return -1;

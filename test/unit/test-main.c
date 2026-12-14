@@ -1411,9 +1411,95 @@ static void test_hinted_peer(void)
 	C.remotes[3].has_peer = true;
 	set_v4(&src, &srclen, "192.0.2.8", 1194);
 	len = reset_under(&C.peer_keys[1].initiator_key, pkt, sizeof(pkt));
-	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&src, srclen) == 1);
+	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&src, srclen, 1000000) == 1);
 	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
-	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&src, srclen) == 0);
+	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&src, srclen, 1000000) == 0);
+	memset(&C.remotes[3], 0, sizeof(C.remotes[3]));
+	unlink(gk);
+	unlink(bk);
+}
+
+static void test_key_tries_allowed(void)
+{
+	static struct app_ctx c;
+	const int per_ms = KEY_TRY_RATE / 1000;
+	int64_t t = 1000000;
+	int n = 0;
+
+	/* a single key is never rationed */
+	for (int i = 0; i < 10 * KEY_TRY_BURST; i++)
+		n += key_tries_allowed(&c, t, 0);
+	CHECK(n == 10 * KEY_TRY_BURST);
+	/* a full burst first, then a warning */
+	n = 0;
+	while (n < 10 * KEY_TRY_BURST && key_tries_allowed(&c, t, 1))
+		n++;
+	CHECK(n == KEY_TRY_BURST);
+	CHECK(unit_log_has("too many resets to try"));
+	/* then KEY_TRY_RATE a second; a cost the budget cannot meet
+	 * spends nothing */
+	CHECK(key_tries_allowed(&c, t + 1, per_ms));
+	CHECK(!key_tries_allowed(&c, t + 1, 1));
+	CHECK(!key_tries_allowed(&c, t + 2, KEY_TRY_BURST));
+	CHECK(key_tries_allowed(&c, t + 2, per_ms));
+	n = 0;
+	while (n < 10 * KEY_TRY_BURST && key_tries_allowed(&c, t + 1002, 1))
+		n++;
+	CHECK(n == KEY_TRY_RATE);
+	/* no new warning within a minute of the last, one after */
+	unit_log_reset();
+	CHECK(!key_tries_allowed(&c, t + 1002, 1));
+	CHECK(!unit_log_has("too many resets to try"));
+	CHECK(!key_tries_allowed(&c, t + 61000, KEY_TRY_BURST + 1));
+	CHECK(unit_log_has("too many resets to try"));
+	CHECK(key_tries_allowed(&c, t + 61000, KEY_TRY_BURST));
+	/* a clock gone back starts from where it is, not in debt */
+	CHECK(!key_tries_allowed(&c, t, 1));
+	CHECK(key_tries_allowed(&c, t + 1, per_ms));
+	/* the first minute after boot warns too */
+	memset(&c, 0, sizeof(c));
+	unit_log_reset();
+	CHECK(!key_tries_allowed(&c, 5000, KEY_TRY_BURST + 1));
+	CHECK(unit_log_has("too many resets to try"));
+}
+
+static void test_reset_key_budget(void)
+{
+	char gk[96], bk[96];
+	struct sockaddr_storage src, other;
+	socklen_t srclen, otherlen;
+	uint8_t pkt[1024];
+	size_t len;
+	int64_t t = 1000000;
+
+	/* three distinct keys (b's, c's, the global one): two extra tries */
+	peer_key_mesh(gk, bk, sizeof(gk));
+	C.remotes[3].used = true;
+	C.remotes[3].has_peer = true;
+	C.remotes[3].peer.name = "c";
+	set_v4(&C.remotes[3].dial_addr, &C.remotes[3].dial_addrlen,
+	       "192.0.2.8", 1194);
+	set_v4(&src, &srclen, "192.0.2.8", 1194);
+	set_v4(&other, &otherlen, "198.51.100.1", 1194);
+	/* the budget spent */
+	C.try_at = t;
+	C.try_credit = 0;
+	/* c, from where its link dials, still gets in */
+	len = reset_under(&C.peer_keys[1].initiator_key, pkt, sizeof(pkt));
+	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&src, srclen, t) == 1);
+	/* b, from elsewhere, waits for the budget */
+	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
+	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&other, otherlen,
+			t) == -1);
+	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&other, otherlen,
+			t + 1) == 0);
+	CHECK(C.try_credit == KEY_TRY_RATE - 2000);
+	/* an oversized reset spends nothing */
+	len = reset_sized(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt),
+			  MAX_RESET_SIZE - TLS_CRYPT_OVERHEAD + 1);
+	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&other, otherlen,
+			t + 1) == -1);
+	CHECK(C.try_credit == KEY_TRY_RATE - 2000);
 	memset(&C.remotes[3], 0, sizeof(C.remotes[3]));
 	unlink(gk);
 	unlink(bk);
@@ -1549,6 +1635,8 @@ int main(void)
 	RUN(test_peer_keys_load);
 	RUN(test_inbound_key);
 	RUN(test_hinted_peer);
+	RUN(test_key_tries_allowed);
+	RUN(test_reset_key_budget);
 	RUN(test_peer_key_current);
 	RUN(test_peer_link_key);
 	return unit_done();
