@@ -1242,8 +1242,9 @@ static void peer_key_mesh(char *gk, char *bk, size_t n)
 		 "<peer>\nname b\npubkey PB\ntls-crypt %s\n</peer>\n"
 		 "<peer>\nname c\npubkey PC\n<tls-crypt>\n%s</tls-crypt>\n"
 		 "</peer>\n"
-		 "<peer>\nname d\npubkey PD\n</peer>\n",
-		 gk, bk, cpem);
+		 "<peer>\nname d\npubkey PD\n</peer>\n"
+		 "<peer>\nname e\npubkey PE\ntls-crypt %s\n</peer>\n",
+		 gk, bk, cpem, bk);
 	memset(&C, 0, sizeof(C));
 	CHECK(parse_into(&A, conf) == 0);
 	CHECK(link_globals_load(&G, &A) == 0);
@@ -1257,6 +1258,9 @@ static void test_peer_keys_load(void)
 	struct tls_wrap_key ini, resp;
 
 	peer_key_mesh(gk, bk, sizeof(gk));
+	/* each key is first held by: b, c, d (the global one), b again */
+	CHECK(G.peer_keys[0].first == 0 && G.peer_keys[1].first == 1 &&
+	      G.peer_keys[2].first == 2 && G.peer_keys[3].first == 0);
 	/* b: its own file, in both views */
 	CHECK(tls_wrap_key_load_both_auto(bk, &ini, &resp) == 0);
 	CHECK(wrap_key_eq(&G.peer_keys[0].initiator_key, &ini));
@@ -1389,6 +1393,10 @@ static void test_hinted_peer(void)
 	C.remotes[3].has_peer = false;
 	set_v4(&src, &srclen, "192.0.2.8", 1194);
 	CHECK(hinted_peer(&C, (struct sockaddr *)&src, srclen) == -1);
+	/* e shares b's key: skipping it skips b's */
+	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));
+	CHECK(inbound_key(&C, pkt, len, 3) == -1);
+	CHECK(inbound_key(&C, pkt, len, -1) == 0);
 	/* the hinted key, once tried, is not tried again: b still opens
 	 * under its own, c's does not */
 	len = reset_under(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt));

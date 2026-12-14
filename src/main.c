@@ -217,7 +217,11 @@ static int configure_local_tun(const struct args *a)
 /* A <peer>'s tls-crypt key, in both directional views */
 struct peer_key {
 	struct tls_wrap_key initiator_key, responder_key;
+	int first; /* the first <peer> with the same key, maybe this one */
 };
+
+static bool wrap_key_eq(const struct tls_wrap_key *x,
+			const struct tls_wrap_key *y);
 
 struct remote_slot {
 	bool used; /* slot occupied (runtime add/remove reuses free slots) */
@@ -461,6 +465,11 @@ static int link_globals_load(struct link_globals *g, const struct args *a)
 			       pe->name);
 			return -1;
 		}
+		pk->first = i;
+		for (int j = 0; j < i && pk->first == i; j++)
+			if (wrap_key_eq(&g->peer_keys[j].responder_key,
+					&pk->responder_key))
+				pk->first = j;
 	}
 	/* the global one; a <pull>'s own is checked with its link */
 	if (a->tls_groups && session_check_groups(a->tls_groups) < 0) {
@@ -1898,17 +1907,12 @@ static int hinted_peer(const struct app_ctx *ctx, const struct sockaddr *src,
 static int inbound_key(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 		       int skip)
 {
-	for (int i = 0; i < ctx->args->peer_count; i++) {
-		bool tried = skip >= 0 &&
-			     wrap_key_eq(&ctx->peer_keys[skip].responder_key,
-					 &ctx->peer_keys[i].responder_key);
+	const struct peer_key *pk = ctx->peer_keys;
 
-		for (int j = 0; !tried && j < i; j++)
-			tried = wrap_key_eq(&ctx->peer_keys[j].responder_key,
-					    &ctx->peer_keys[i].responder_key);
-		if (!tried && key_opens(ctx, i, buf, len))
+	for (int i = 0; i < ctx->args->peer_count; i++)
+		if (pk[i].first == i && (skip < 0 || pk[skip].first != i) &&
+		    key_opens(ctx, i, buf, len))
 			return i;
-	}
 	return -1;
 }
 
