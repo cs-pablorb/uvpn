@@ -49,6 +49,7 @@ uvpn_sources = [
     'src/resolve.c',
     'src/session.c',
     'src/log.c',
+    'src/netconf.c',
     'src/netset.c',
 ]
 
