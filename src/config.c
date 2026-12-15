@@ -152,9 +152,9 @@ void usage(const char *prog)
 		"  --genkey                    print a fresh Ed25519 keypair as\n"
 		"                              'privkey'/'pubkey' config directives\n"
 		"                              and exit\n"
-		"  --genkey-tls-crypt          print a fresh tls-crypt static key as\n"
-		"                              a 'tls-crypt BASE64' config directive\n"
-		"                              and exit\n",
+		"  --genkey-tls-crypt          print a fresh tls-crypt key, as a\n"
+		"                              32-byte seed in a 'tls-crypt BASE64'\n"
+		"                              config directive, and exit\n",
 		prog);
 }
 

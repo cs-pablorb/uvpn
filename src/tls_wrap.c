@@ -32,6 +32,7 @@
 #endif
 #include <openssl/ssl.h> /* OPENSSL_cleanse (OpenSSL and wolfSSL compat) */
 
+#include "cli.h"
 #include "log.h"
 #include "proto.h"
 #include "tls_wrap.h"
@@ -395,25 +396,24 @@ int tls_wrap_key_load_v2(const char *param, struct tls_wrap_key *initiator_key)
 
 int tls_wrap_genkey_main(void)
 {
-	/* tls-crypt only uses the two 128-byte key2 entries (the first 256
-	 * bytes of OpenVPN's 512-byte static key — see key_split); generating
-	 * just those and base64-encoding them is the shortest inline form
-	 * key_param_parse accepts (it zero-pads to 512). */
-	uint8_t raw[256];
+	/* a seed is the shortest form the loader accepts */
+	uint8_t seed[TLS_CRYPT_SEED_LEN];
 
-	if (RAND_bytes(raw, sizeof(raw)) != 1) {
+	if (cli_secret_bytes(seed, sizeof(seed)) != 1) {
 		logmsg("uvpn: --genkey-tls-crypt: random generation failed\n");
 		return 1;
 	}
 
 	/* 4 chars per 3 bytes + NUL, no embedded newlines. */
-	char b64[4 * ((sizeof(raw) + 2) / 3) + 1];
+	char b64[4 * ((sizeof(seed) + 2) / 3) + 1];
 
-	EVP_EncodeBlock((unsigned char *)b64, raw, (int)sizeof(raw));
+	EVP_EncodeBlock((unsigned char *)b64, seed, (int)sizeof(seed));
+	OPENSSL_cleanse(seed, sizeof(seed));
 
 	/* Ready-to-paste config directive on stdout (errors go to stderr via
 	 * logmsg, keeping stdout clean for piping). */
 	printf("tls-crypt %s\n", b64);
+	OPENSSL_cleanse(b64, sizeof(b64));
 	return 0;
 }
 

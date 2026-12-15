@@ -126,6 +126,21 @@ static void test_other_lengths_refused(void)
 	}
 }
 
+/* The generated line is a 44-character seed that loads */
+static void test_genkey(void)
+{
+	struct tls_wrap_key ini, resp;
+	char val[64];
+	int ret;
+	const char *out = unit_capture_stdout(tls_wrap_genkey_main, &ret);
+
+	CHECK(ret == 0);
+	CHECK(sscanf(out, "tls-crypt %63s", val) == 1);
+	CHECK(strlen(val) == 44);
+	CHECK(out[strlen("tls-crypt ") + 44] == '\n');
+	CHECK(tls_wrap_key_load_both_auto(val, &ini, &resp) == 0);
+}
+
 int main(void)
 {
 	unit_init();
@@ -133,5 +148,6 @@ int main(void)
 	RUN(test_seed_load);
 	RUN(test_full_key_not_expanded);
 	RUN(test_other_lengths_refused);
+	RUN(test_genkey);
 	return unit_done();
 }

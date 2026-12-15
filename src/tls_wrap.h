@@ -106,8 +106,8 @@ int tls_wrap_key_load_v2(const char *param, struct tls_wrap_key *initiator_key);
  *
  *   tls-crypt <base64>
  *
- * (256 random bytes — the two 128-byte key2 entries tls-crypt actually
- * uses — base64-encoded, ready to paste into a config file).
+ * (a random TLS_CRYPT_SEED_LEN-byte seed, base64-encoded: 44 characters,
+ * ready to paste into a config file).
  *
  * Returns 0 on success, non-zero on error.
  */

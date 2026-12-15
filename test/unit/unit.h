@@ -9,6 +9,7 @@
 #ifndef UVPN_UNIT_H
 #define UVPN_UNIT_H
 
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,6 +129,39 @@ static inline const char *unit_write_file(const char *text)
 		exit(2);
 	}
 	return path;
+}
+
+/*
+ * Run @fn with stdout sent to a temporary file and return what it printed
+ * (static storage: valid until the next call); *ret gets its result.
+ */
+static inline const char *unit_capture_stdout(int (*fn)(void), int *ret)
+{
+	static char out[8192];
+	const char *path = unit_write_file("");
+	int saved, fd;
+	FILE *f;
+	size_t n;
+
+	fflush(stdout);
+	saved = dup(STDOUT_FILENO);
+	fd = open(path, O_WRONLY | O_TRUNC);
+	if (saved < 0 || fd < 0 || dup2(fd, STDOUT_FILENO) < 0) {
+		perror("capture");
+		exit(2);
+	}
+	close(fd);
+	*ret = fn();
+	fflush(stdout);
+	dup2(saved, STDOUT_FILENO);
+	close(saved);
+	f = fopen(path, "r");
+	n = f ? fread(out, 1, sizeof(out) - 1, f) : 0;
+	if (f)
+		fclose(f);
+	out[n] = '\0';
+	unlink(path);
+	return out;
 }
 
 #endif /* UVPN_UNIT_H */
