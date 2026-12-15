@@ -25,6 +25,9 @@
 #      authenticated session ("superseded"), tunnel back up
 #   6. replaying the previous incarnation's HARD_RESET (authentic, but
 #      stale) does not affect the new session
+#   7. a holder of the tls-crypt key flooding B with authentic resets from
+#      many spoofed hosts gets the surplus refused, while the established
+#      tunnel keeps passing traffic and its session stays up
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
 #
@@ -282,3 +285,20 @@ ping_both "after stale replay"
 expect_count "$B_LOG" 'superseded' 1 "stale replay superseded the session"
 [ "$(ups "$B_LOG")" -eq 2 ] || { echo "[spoof] ERROR: B's session bounced"; exit 1; }
 echo "[spoof] Stale replay did not affect the live session."
+
+echo "[spoof] --- authentic resets from many spoofed hosts ---"
+if python3 -c 'import cryptography' 2>/dev/null; then
+    ip netns exec "$A_NS" ping -c20 -i0.2 -W2 "$B_VPN" > "$TMP/flood-ping" &
+    PING_PID=$!
+    ip netns exec "$A_NS" $SPOOF keyreset "$CERTS_DIR/tc.key" 10.0.0 \
+        "$B_TRANSPORT" "$VPN_PORT" 150
+    wait "$PING_PID" || { cat "$TMP/flood-ping"; echo "[spoof] ERROR: tunnel stalled during the flood"; exit 1; }
+    both_alive
+    ping_both "after the flood"
+    grep -q 'session table full' "$B_LOG" \
+        || { echo "[spoof] ERROR: the flood was not refused"; exit 1; }
+    [ "$(ups "$B_LOG")" -eq 2 ] || { echo "[spoof] ERROR: B's session bounced"; exit 1; }
+    echo "[spoof] Flood refused, tunnel unaffected."
+else
+    echo "[spoof] (python3 cryptography missing: flood check skipped)"
+fi
