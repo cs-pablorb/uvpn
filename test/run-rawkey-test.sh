@@ -30,6 +30,8 @@
 #      block).  Trusted node M, pinned to another address, announcing
 #      A's VPN IP is rejected; trusted unpinned node D announcing it is
 #      rejected too, the address being held by A.  A<->B stays up.
+#   7. reload: D comes back with an address of its own; B reloads with
+#      node-D pinned to another key, and drops D's session only
 #
 # Runs UNPRIVILEGED (unshare -r -m -n); backend-independent (run under
 # LIBDCO_BACKEND=userspace too).
@@ -189,9 +191,9 @@ echo "[rawkey] Namespaces ready."
 # Start a node.  trust_list: node names whose pubkey this node trusts #
 # ------------------------------------------------------------------ #
 
-# start_node <name> "<dialed nodes>" "<trusted nodes>"
+# write_conf <name> "<dialed nodes>" "<trusted nodes>"
 # (a dialed node must also be trusted: its <peer> carries the remote)
-start_node() {
+write_conf() {
     local n=$1 remotes=$2 trusted=$3
     local conf="/tmp/uvpn-rawkey-$n-$$.conf"
     {
@@ -220,6 +222,13 @@ start_node() {
         echo "tls-crypt $TC_GLOBAL"
     } > "$conf"
     chmod 600 "$conf"
+}
+
+# start_node <name> "<dialed nodes>" "<trusted nodes>"
+start_node() {
+    local n=$1 conf="/tmp/uvpn-rawkey-$1-$$.conf"
+
+    write_conf "$@"
     ip netns exec "uvpn-$n" "$UVPN" --config "$conf" >>"${LOG[$n]}" 2>&1 &
     PID[$n]=$!
 }
@@ -324,3 +333,36 @@ c=$(grep -Ec 'peer [0-9]+ .* is up' "${LOG[B]}" || true)
 [ "$c" -eq 1 ] || { echo "[rawkey] ERROR: B's session with A bounced"; exit 1; }
 ping_ab 1 2 || { echo "[rawkey] ERROR: A<->B degraded after D's claim"; exit 1; }
 echo "[rawkey] Duplicate VPN IP claim rejected; A <-> B unaffected."
+
+# ------------------------------------------------------------------ #
+# 7. Reload with a changed <peer> pubkey drops only that peer         #
+# ------------------------------------------------------------------ #
+
+VPN[D]=10.97.0.6
+echo "[rawkey] Restarting D with its own VPN IP ${VPN[D]}..."
+start_node D "B" "B"
+start=$SECONDS
+until grep -Eq "node-D: .*is up" "${LOG[B]}"; do
+    if [ $((SECONDS - start)) -ge "$CONNECT_TIMEOUT" ]; then
+        echo "[rawkey] ERROR: D did not come up"; exit 1
+    fi
+    sleep 1
+done
+echo "[rawkey] Reloading B with node-D pinned to R's key..."
+PUB[D]=${PUB[R]}
+write_conf B "" "A M D"
+kill -HUP "${PID[B]}"
+start=$SECONDS
+until grep -q "node-D: reload: <peer> revoked, dropping session" "${LOG[B]}"; do
+    if [ $((SECONDS - start)) -ge 10 ]; then
+        echo "[rawkey] ERROR: B kept node-D's session"; exit 1
+    fi
+    sleep 0.5
+done
+if grep -q "node-A: reload:" "${LOG[B]}"; then
+    echo "[rawkey] ERROR: the reload dropped node-A too"; exit 1
+fi
+c=$(grep -Ec 'node-A: .*is up' "${LOG[B]}" || true)
+[ "$c" -eq 1 ] || { echo "[rawkey] ERROR: B's session with A bounced"; exit 1; }
+ping_ab 1 2 || { echo "[rawkey] ERROR: A<->B degraded after the reload"; exit 1; }
+echo "[rawkey] Reload dropped node-D only; A <-> B unaffected."
