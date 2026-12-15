@@ -1437,6 +1437,25 @@ static size_t reset_under(struct tls_wrap_key *key, uint8_t *out, size_t n)
 	return reset_sized(key, out, n, 12);
 }
 
+static void test_bucket(void)
+{
+	struct bucket b = { 0 };
+
+	/* empty at first; refills at the rate, up to the burst */
+	CHECK(!bucket_take(&b, 0, 10, 20, 1));
+	CHECK(bucket_take(&b, 100, 10, 20, 1)); /* 100 ms = 1 token */
+	CHECK(!bucket_take(&b, 100, 10, 20, 1));
+	CHECK(bucket_take(&b, 100000, 10, 20, 20));
+	CHECK(!bucket_take(&b, 100000, 10, 20, 1));
+	/* a clock going back refills nothing */
+	CHECK(!bucket_take(&b, 50000, 10, 20, 1));
+	CHECK(bucket_take(&b, 50100, 10, 20, 1));
+	/* a refusal is logged at most once a minute */
+	CHECK(bucket_warn(&b, 1000));
+	CHECK(!bucket_warn(&b, 60999));
+	CHECK(bucket_warn(&b, 61000));
+}
+
 static void test_inbound_key(void)
 {
 	char gk[96], bk[96];
@@ -1605,8 +1624,8 @@ static void test_reset_key_budget(void)
 	set_v4(&src, &srclen, "192.0.2.8", 1194);
 	set_v4(&other, &otherlen, "198.51.100.1", 1194);
 	/* the budget spent */
-	C.try_at = t;
-	C.try_credit = 0;
+	C.key_tries.at = t;
+	C.key_tries.credit = 0;
 	/* c, from where its link dials, still gets in */
 	len = reset_under(&C.peer_keys[1].initiator_key, pkt, sizeof(pkt));
 	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&src, srclen, t) == 1);
@@ -1616,13 +1635,13 @@ static void test_reset_key_budget(void)
 			t) == -1);
 	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&other, otherlen,
 			t + 1) == 0);
-	CHECK(C.try_credit == KEY_TRY_RATE - 2000);
+	CHECK(C.key_tries.credit == KEY_TRY_RATE - 2000);
 	/* an oversized reset spends nothing */
 	len = reset_sized(&C.peer_keys[0].initiator_key, pkt, sizeof(pkt),
 			  MAX_RESET_SIZE - TLS_CRYPT_OVERHEAD + 1);
 	CHECK(reset_key(&C, pkt, len, (struct sockaddr *)&other, otherlen,
 			t + 1) == -1);
-	CHECK(C.try_credit == KEY_TRY_RATE - 2000);
+	CHECK(C.key_tries.credit == KEY_TRY_RATE - 2000);
 	memset(&C.remotes[3], 0, sizeof(C.remotes[3]));
 	unlink(gk);
 	unlink(bk);
@@ -1802,6 +1821,7 @@ int main(void)
 	RUN(test_pull_remote_cert_tls_link);
 	RUN(test_check_config);
 	RUN(test_peer_keys_load);
+	RUN(test_bucket);
 	RUN(test_inbound_key);
 	RUN(test_hinted_peer);
 	RUN(test_key_tries_allowed);

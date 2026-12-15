@@ -281,6 +281,39 @@ struct remote_slot {
 	char auth_pass[AUTH_PASS_MAX];
 };
 
+/* A token bucket: credit in thousandths of a token, as of @at (ms) */
+struct bucket {
+	int64_t credit, at, warn_at;
+};
+
+/* Take @cost tokens from @b, which refills at @rate a second up to @burst,
+ * as of @now (ms).  Returns whether it held them. */
+static bool bucket_take(struct bucket *b, int64_t now, int rate, int burst,
+			int cost)
+{
+	const int64_t max = (int64_t)burst * 1000;
+	int64_t c;
+
+	if (now < b->at)
+		b->at = now; /* the clock went back */
+	c = b->credit + (now - b->at) * rate;
+	b->at = now;
+	b->credit = c < max ? c : max;
+	if (b->credit < (int64_t)cost * 1000)
+		return false;
+	b->credit -= (int64_t)cost * 1000;
+	return true;
+}
+
+/* Is a refusal by @b due to be logged at @now?  At most once a minute. */
+static bool bucket_warn(struct bucket *b, int64_t now)
+{
+	if (b->warn_at && now - b->warn_at < 60000)
+		return false;
+	b->warn_at = now;
+	return true;
+}
+
 struct app_ctx {
 	struct session *slots[MAX_SESSIONS]; /* NULL = free */
 	bool was_active[MAX_SESSIONS];
@@ -306,9 +339,8 @@ struct app_ctx {
 	struct peer_key peer_keys[MAX_PEERS];
 	/* an accepted TCP session whose key its first packet picks */
 	bool wrap_unbound[MAX_SESSIONS];
-	/* the budget of extra unwraps for resets, in thousandths, as of
-	 * try_at */
-	int64_t try_credit, try_at, try_warn_at;
+	/* the budget of extra unwraps for resets */
+	struct bucket key_tries;
 	/* managed-tun: the tun's own address of each family (the static one,
 	 * else a placeholder), which servers' traffic is source-NAT'd from */
 	char tun_addr4[INET_ADDRSTRLEN], tun_addr6[INET6_ADDRSTRLEN];
@@ -2009,24 +2041,11 @@ static int inbound_key(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 /* Spend @cost extra unwraps, if the budget holds them */
 static bool key_tries_allowed(struct app_ctx *ctx, int64_t now, int cost)
 {
-	const int64_t max = (int64_t)KEY_TRY_BURST * 1000;
-	int64_t c;
-
-	if (cost <= 0)
+	if (cost <= 0 ||
+	    bucket_take(&ctx->key_tries, now, KEY_TRY_RATE, KEY_TRY_BURST, cost))
 		return true;
-	if (now < ctx->try_at)
-		ctx->try_at = now; /* the clock went back */
-	c = ctx->try_credit + (now - ctx->try_at) * KEY_TRY_RATE;
-	ctx->try_at = now;
-	ctx->try_credit = c < max ? c : max;
-	if (ctx->try_credit >= (int64_t)cost * 1000) {
-		ctx->try_credit -= (int64_t)cost * 1000;
-		return true;
-	}
-	if (!ctx->try_warn_at || now - ctx->try_warn_at >= 60000) {
+	if (bucket_warn(&ctx->key_tries, now))
 		logmsg("uvpn: too many resets to try, dropping some\n");
-		ctx->try_warn_at = now;
-	}
 	return false;
 }
 
