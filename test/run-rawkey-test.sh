@@ -37,6 +37,8 @@
 # LIBDCO_BACKEND=userspace too).
 #
 # Usage:  bash test/run-rawkey-test.sh
+#         RAWKEY_PROTO=tcp bash test/run-rawkey-test.sh   (all over TCP:
+#         the several-kilobyte ML-DSA-65 flights on a byte stream)
 
 set -euo pipefail
 
@@ -62,6 +64,7 @@ fi
 ALL_NS=(A B R M D)
 SW_NS="uvpn-sw"
 VPN_PORT=1194
+PROTO=${RAWKEY_PROTO:-udp}
 CONNECT_TIMEOUT=30
 RENEG_SEC=15
 REKEY_TIMEOUT=45
@@ -198,6 +201,7 @@ write_conf() {
     local conf="/tmp/uvpn-rawkey-$n-$$.conf"
     {
         echo "port $VPN_PORT"
+        echo "proto $PROTO"
         echo "dev tun0"
         echo "ifconfig ${VPN[$n]}"
         echo "keepalive 2 10"
