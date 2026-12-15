@@ -18,8 +18,33 @@
 #ifndef UVPN_RAWKEY_H
 #define UVPN_RAWKEY_H
 
+#include <stdint.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
+
+/*
+ * ML-DSA-65 raw keys.  A private key is the 32-byte FIPS 204 key-generation
+ * seed; a public key is referred to by the SHA-256 of its DER
+ * SubjectPublicKeyInfo.  Both are written as 44 base64 characters.
+ */
+#define RAWKEY_LEN 32
+#define RAWKEY_B64_LEN 44
+
+/* Decode the raw-key value @b64 (a privkey seed or a pubkey hash) into
+ * @out.  Only the canonical 44-character form is accepted; a refusal is
+ * logged against @where (e.g. "privkey").  Returns 0 or -1. */
+int rawkey_decode(const char *b64, uint8_t out[RAWKEY_LEN], const char *where);
+
+/* Encode @in as its 44-character value into @out (NUL-terminated) */
+void rawkey_encode(const uint8_t in[RAWKEY_LEN], char out[RAWKEY_B64_LEN + 1]);
+
+/* Rebuild the ML-DSA-65 key pair from @seed.  Returns a key the caller
+ * owns, or NULL on error (logged). */
+EVP_PKEY *rawkey_from_seed(const uint8_t seed[RAWKEY_LEN]);
+
+/* The value peers pin for @pkey: SHA-256 of its DER SubjectPublicKeyInfo.
+ * Returns 0 or -1. */
+int rawkey_pub_hash(EVP_PKEY *pkey, uint8_t out[RAWKEY_LEN]);
 
 /* Generate a fresh Ed25519 keypair.  Returns an owned EVP_PKEY (free with
  * EVP_PKEY_free), or NULL on error. */

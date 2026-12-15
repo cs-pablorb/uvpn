@@ -77,6 +77,7 @@ executable('uvpn',
 unit_tests = {
     'config'   : ['src/config.c', 'src/log.c'],
     'main'     : uvpn_sources,
+    'rawkey'   : ['src/rawkey.c', 'src/log.c'],
     'reliable' : ['src/reliable.c', 'src/log.c'],
     'session'  : uvpn_sources,
     'tls_wrap' : ['src/tls_wrap.c', 'src/log.c'],

@@ -10,12 +10,18 @@
  * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
+#ifndef UVPN_WOLFSSL
+#include <openssl/core_names.h>
+#include <openssl/params.h>
+#endif
 
 #include "log.h"
 #include "rawkey.h"
@@ -89,6 +95,116 @@ static int b64_decode(const char *b64, unsigned char **out, int *outlen)
 	*outlen = (int)(inlen / 4 * 3) - pad;
 	*out = buf;
 	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* ML-DSA-65 keys                                                       */
+/* ------------------------------------------------------------------ */
+
+/* Is @der (@len bytes) an Ed25519 key in the format older uvpn used? */
+static bool is_old_ed25519(const unsigned char *der, int len)
+{
+#if UVPN_HAVE_ED25519
+	const unsigned char *p = der;
+	EVP_PKEY *k = d2i_PUBKEY(NULL, &p, len);
+	bool old;
+
+	if (!k) {
+		p = der;
+		k = d2i_AutoPrivateKey(NULL, &p, len);
+	}
+	old = k && EVP_PKEY_base_id(k) == EVP_PKEY_ED25519;
+	EVP_PKEY_free(k);
+	return old;
+#else
+	(void)der;
+	(void)len;
+	return false;
+#endif
+}
+
+int rawkey_decode(const char *b64, uint8_t out[RAWKEY_LEN], const char *where)
+{
+	unsigned char *der = NULL;
+	char canon[RAWKEY_B64_LEN + 1];
+	int len = 0, ret = -1;
+
+	/* reserved for naming another algorithm: "<alg>:<base64>" */
+	if (strchr(b64, ':')) {
+		logmsg("uvpn: %s: algorithm tags are reserved for future use\n",
+		       where);
+		return -1;
+	}
+	if (b64_decode(b64, &der, &len) < 0)
+		goto bad;
+	if (len != RAWKEY_LEN) {
+		if (is_old_ed25519(der, len)) {
+			logmsg("uvpn: %s: an Ed25519 key from an older uvpn; generate an ML-DSA key with --genkey\n",
+			       where);
+			goto out;
+		}
+		goto bad;
+	}
+	/* one spelling per value, so equal keys compare equal as text */
+	rawkey_encode(der, canon);
+	if (strcmp(canon, b64))
+		goto bad;
+	memcpy(out, der, RAWKEY_LEN);
+	ret = 0;
+	goto out;
+bad:
+	logmsg("uvpn: %s: not a 44-character base64 key\n", where);
+out:
+	if (der) {
+		OPENSSL_cleanse(der, (size_t)len);
+		free(der);
+	}
+	OPENSSL_cleanse(canon, sizeof(canon));
+	return ret;
+}
+
+void rawkey_encode(const uint8_t in[RAWKEY_LEN], char out[RAWKEY_B64_LEN + 1])
+{
+	EVP_EncodeBlock((unsigned char *)out, in, RAWKEY_LEN);
+}
+
+EVP_PKEY *rawkey_from_seed(const uint8_t seed[RAWKEY_LEN])
+{
+#ifndef UVPN_WOLFSSL
+	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-65", NULL);
+	OSSL_PARAM params[] = {
+		OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_ML_DSA_SEED,
+						  (void *)seed, RAWKEY_LEN),
+		OSSL_PARAM_construct_end(),
+	};
+	EVP_PKEY *pkey = NULL;
+
+	if (!ctx || EVP_PKEY_keygen_init(ctx) <= 0 ||
+	    EVP_PKEY_CTX_set_params(ctx, params) <= 0 ||
+	    EVP_PKEY_generate(ctx, &pkey) <= 0) {
+		logmsg("rawkey: cannot build an ML-DSA-65 key\n");
+		pkey = NULL;
+	}
+	EVP_PKEY_CTX_free(ctx);
+	return pkey;
+#else
+	(void)seed;
+	logmsg("rawkey: raw keys need a build with OpenSSL\n");
+	return NULL;
+#endif
+}
+
+int rawkey_pub_hash(EVP_PKEY *pkey, uint8_t out[RAWKEY_LEN])
+{
+	unsigned char *der = NULL;
+	unsigned int n = 0;
+	int len = i2d_PUBKEY(pkey, &der);
+	int ok = len > 0 &&
+		 EVP_Digest(der, (size_t)len, out, &n, EVP_sha256(), NULL) &&
+		 n == RAWKEY_LEN;
+
+	OPENSSL_free(der);
+	return ok ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------ */
