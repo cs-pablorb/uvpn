@@ -5,7 +5,9 @@
 # Two uvpn nodes authenticate each other with raw ML-DSA-65 keys (no
 # X.509 files): each carries its own privkey/pubkey and trusts the other
 # by a <peer> block (name + pubkey).  A third node R presents a keypair
-# neither side trusts and must be rejected.
+# neither side trusts and must be rejected.  Every tls-crypt key is a seed
+# from --genkey-tls-crypt: a global one, and A and B share their own in
+# their <peer> blocks.
 #
 # Topology: A, B and the rogue R share an L2 segment (bridge in a "switch"
 # netns).  A initiates to B; B listens; R initiates to B.
@@ -15,7 +17,8 @@
 #   [uvpn-R] vethR --+
 #
 # Checks:
-#   1. --genkey produces a usable privkey/pubkey pair (used for the keys)
+#   1. --genkey produces a usable privkey/pubkey pair (used for the keys),
+#      --genkey-tls-crypt a usable tls-crypt seed
 #   2. A <-> B VPN connectivity both ways
 #   3. identity adoption: each side logs the session under the configured
 #      <peer> name (the CN-equivalent), not the transport address
@@ -46,7 +49,6 @@ mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 UVPN="${UVPN_BIN:-$SCRIPT_DIR/../build/uvpn}"
-CERTS_DIR="$SCRIPT_DIR/certs"
 
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
 if [ -d "$LIBDCO_BUILD" ]; then
@@ -101,8 +103,6 @@ trap cleanup EXIT
 
 [ -x "$UVPN" ] || { echo "[rawkey] ERROR: $UVPN not found — run ninja first"; exit 1; }
 [ -c /dev/net/tun ] || { echo "[rawkey] ERROR: /dev/net/tun missing"; exit 1; }
-# tls-crypt stays mandatory; reuse the suite's static key
-[ -f "$CERTS_DIR/tc.key" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 
 # ------------------------------------------------------------------ #
 # 1. Generate a raw keypair per node via the binary's own --genkey    #
@@ -128,6 +128,16 @@ for n in "${ALL_NS[@]}"; do
     fi
 done
 echo "[rawkey] --genkey OK (${#ALL_NS[@]} keypairs)."
+
+# tls_crypt_seed: a fresh seed from the binary's own --genkey-tls-crypt
+tls_crypt_seed() {
+    local seed
+    seed=$("$UVPN" --genkey-tls-crypt | awk '/^tls-crypt /{print $2}')
+    [ "${#seed}" -eq 44 ] || { echo "[rawkey] ERROR: --genkey-tls-crypt printed no seed" >&2; exit 1; }
+    echo "$seed"
+}
+TC_GLOBAL=$(tls_crypt_seed)
+TC_AB=$(tls_crypt_seed)
 
 # ------------------------------------------------------------------ #
 # Namespace setup: A, B, R on a shared bridge                         #
@@ -177,11 +187,12 @@ start_node() {
             if [ "$n" = B ] && [ -n "${PIN[$t]:-}" ]; then
                 echo "vpn-ip ${PIN[$t]}"
             fi
+            case "$n$t" in
+                AB|BA) echo "tls-crypt $TC_AB" ;;
+            esac
             echo "</peer>"
         done
-        echo "<tls-crypt>"
-        cat "$CERTS_DIR/tc.key"
-        echo "</tls-crypt>"
+        echo "tls-crypt $TC_GLOBAL"
     } > "$conf"
     chmod 600 "$conf"
     ip netns exec "uvpn-$n" "$UVPN" --config "$conf" >>"${LOG[$n]}" 2>&1 &
