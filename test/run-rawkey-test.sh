@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
-# run-rawkey-test.sh — WireGuard-style raw Ed25519 key authentication
+# run-rawkey-test.sh — WireGuard-style raw ML-DSA-65 key authentication
 #
-# Two uvpn nodes authenticate each other with raw Ed25519 keypairs (no
+# Two uvpn nodes authenticate each other with raw ML-DSA-65 keys (no
 # X.509 files): each carries its own privkey/pubkey and trusts the other
 # by a <peer> block (name + pubkey).  A third node R presents a keypair
 # neither side trusts and must be rejected.
@@ -108,16 +108,16 @@ trap cleanup EXIT
 # 1. Generate a raw keypair per node via the binary's own --genkey    #
 # ------------------------------------------------------------------ #
 
-# Raw-key mode needs Ed25519, which the OpenSSL backend has but wolfSSL's
-# OpenSSL-compat EVP layer does not (no Ed25519 keygen — see CLAUDE.md).
+# Raw-key mode needs ML-DSA-65, which the OpenSSL backend has but wolfSSL's
+# OpenSSL-compat EVP layer does not.
 # Probe via --genkey; if the backend cannot generate a key, SKIP (exit 0)
 # rather than fail, so the whole-matrix run stays green on such a build.
 if ! "$UVPN" --genkey | grep -q '^privkey '; then
-    echo "[rawkey] SKIP: crypto backend has no Ed25519 keygen (OpenSSL-only)"
+    echo "[rawkey] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi
 
-echo "[rawkey] Generating Ed25519 keypairs with 'uvpn --genkey'..."
+echo "[rawkey] Generating ML-DSA-65 keys with 'uvpn --genkey'..."
 for n in "${ALL_NS[@]}"; do
     out=$("$UVPN" --genkey)
     PRIV[$n]=$(awk '/^privkey /{print $2}' <<<"$out")

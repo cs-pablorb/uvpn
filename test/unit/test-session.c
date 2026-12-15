@@ -12,10 +12,32 @@
 
 #include "unit.h"
 
+/* A fresh ML-DSA-65 key */
+static EVP_PKEY *new_key(void)
+{
+	uint8_t seed[RAWKEY_LEN];
+
+	if (RAND_bytes(seed, sizeof(seed)) != 1)
+		exit(2);
+	return rawkey_from_seed(seed);
+}
+
+/* The pubkey value pinning @k, malloc'd */
+static char *pin_of(EVP_PKEY *k)
+{
+	uint8_t h[RAWKEY_LEN];
+	char *b64 = malloc(RAWKEY_B64_LEN + 1);
+
+	if (!b64 || rawkey_pub_hash(k, h) < 0)
+		exit(2);
+	rawkey_encode(h, b64);
+	return b64;
+}
+
 /* A self-signed certificate of a fresh key (in @key, if not NULL) */
 static X509 *new_cert(const char *cn, EVP_PKEY **key)
 {
-	EVP_PKEY *k = rawkey_generate();
+	EVP_PKEY *k = new_key();
 	X509 *x = k ? rawkey_self_signed_cert(k, cn) : NULL;
 
 	if (!x)
@@ -52,12 +74,12 @@ static void test_peer_entry_accept(void)
 {
 	EVP_PKEY *k;
 	X509 *raw = new_cert("raw", &k);
-	char *raw_pub = rawkey_pubkey_b64(k);
+	char *raw_pub = pin_of(k);
 	/* certificate nodes, trusted by fingerprint (a), by public key (b),
 	 * or not at all (c) */
 	X509 *ca = new_cert("a", NULL), *cb = new_cert("b", NULL),
 	     *cc = new_cert("c", NULL);
-	char *b_pub = rawkey_pubkey_b64(X509_get0_pubkey(cb));
+	char *b_pub = pin_of(X509_get0_pubkey(cb));
 	struct peer_id peers[3] = {
 		{ .name = "raw", .pubkey_b64 = raw_pub },
 		{ .name = "node-a", .has_fp = true },
@@ -251,15 +273,16 @@ static void test_rekey_identity(void)
 int main(void)
 {
 	unit_init();
-	/* raw keys are Ed25519, which not every crypto backend offers */
-	EVP_PKEY *probe = rawkey_generate();
+	/* the tests making keys need ML-DSA-65, which only OpenSSL builds
+	 * have */
+	EVP_PKEY *probe = new_key();
 
-	if (!probe) {
-		printf("SKIP: no Ed25519 in this crypto backend\n");
-		return 77;
+	if (probe) {
+		RUN(test_peer_entry_accept);
+	} else {
+		printf("SKIP: the tests making keys (no ML-DSA-65)\n");
 	}
 	EVP_PKEY_free(probe);
-	RUN(test_peer_entry_accept);
 	RUN(test_vpn_claim_unacceptable);
 	RUN(test_vpn_claim_pins);
 	RUN(test_vpn_claim_live_count);

@@ -122,9 +122,9 @@ command -v python3 >/dev/null || fail "no python3"
 [ -c /dev/net/tun ] || fail "/dev/net/tun missing"
 [ -f "$CERTS_DIR/tc.key" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 
-# Raw-key mode needs Ed25519 (OpenSSL backend only): SKIP like run-rawkey-test
+# Raw-key mode needs ML-DSA-65 (OpenSSL backend only): SKIP like run-rawkey-test
 if ! "$UVPN" --genkey | grep -q '^privkey '; then
-    echo "[managed-mesh] SKIP: crypto backend has no Ed25519 keygen (OpenSSL-only)"
+    echo "[managed-mesh] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi
 

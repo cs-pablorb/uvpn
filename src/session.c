@@ -2068,19 +2068,17 @@ static int use_ca_inline(SSL_CTX *ctx, const char *pem)
 	return 0;
 }
 
-/* Raw-key mode: wrap our Ed25519 keypair in an in-memory self-signed
+/* Raw-key mode: wrap our ML-DSA-65 key pair in an in-memory self-signed
  * certificate and load it as this context's TLS credentials.  The cert's
  * CN is cosmetic — the peer identifies us by our public key, under its own
  * local <peer> name — so a fixed label is used.
  */
 static int use_rawkey(SSL_CTX *ctx, const struct session_cfg *cfg)
 {
-	EVP_PKEY *pkey = rawkey_privkey_from_b64(cfg->privkey_b64);
+	EVP_PKEY *pkey = rawkey_privkey_load(cfg->privkey_b64);
 
-	if (!pkey) {
-		logmsg("rawkey: invalid privkey\n");
+	if (!pkey)
 		return -1;
-	}
 
 	X509 *cert = rawkey_self_signed_cert(pkey, "uvpn");
 	int ok = cert && SSL_CTX_use_certificate(ctx, cert) == 1 &&
@@ -2224,7 +2222,7 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 	SSL_CTX_set_num_tickets(sess->ssl_ctx, 0);
 	SSL_CTX_set_options(sess->ssl_ctx, SSL_OP_NO_TICKET);
 
-	/* Our identity: a raw Ed25519 key (WireGuard-style), or a certificate
+	/* Our identity: a raw ML-DSA-65 key (WireGuard-style), or a certificate
 	 * and key (inline PEM wins over a path) */
 	if (cfg->privkey_b64) {
 		sess->rawkey_mode = true;

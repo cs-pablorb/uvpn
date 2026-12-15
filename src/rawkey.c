@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uvpn — raw Ed25519 key authentication (WireGuard-style)
+ * uvpn — raw ML-DSA-65 key authentication (WireGuard-style)
  *
  * See rawkey.h for the contract.  This module is the only place that
  * touches the X.509/PKCS#8 OpenSSL surface beyond what session.c needs for
@@ -17,20 +17,20 @@
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/x509.h>
 #ifndef UVPN_WOLFSSL
 #include <openssl/core_names.h>
 #include <openssl/params.h>
 #endif
 
+#include "cli.h"
 #include "log.h"
 #include "rawkey.h"
 
-/* Ed25519 may be absent from a wolfSSL built without --enable-ed25519
- * (its EVP_PKEY_ED25519 constant is then undeclared).  OpenSSL always has
- * it.  When absent, uvpn still builds — only key generation is stubbed
- * out, so raw-key mode reports cleanly as unavailable at runtime (the
- * other helpers use generic EVP/X509 APIs and compile regardless).
+/* Ed25519 is only needed to recognise keys from an older uvpn.  It may
+ * be absent from a wolfSSL built without --enable-ed25519 (its
+ * EVP_PKEY_ED25519 constant is then undeclared); OpenSSL always has it.
  */
 #if defined(UVPN_WOLFSSL) && !defined(HAVE_ED25519)
 #define UVPN_HAVE_ED25519 0
@@ -41,22 +41,6 @@
 /* ------------------------------------------------------------------ */
 /* base64 (single line, no newlines)                                    */
 /* ------------------------------------------------------------------ */
-
-static char *b64_encode(const unsigned char *data, int len)
-{
-	if (len < 0)
-		return NULL;
-
-	/* EVP_EncodeBlock: 4 output chars per 3 input bytes, plus NUL, no
-	 * embedded newlines. */
-	size_t outlen = 4 * (((size_t)len + 2) / 3) + 1;
-	char *out = malloc(outlen);
-
-	if (!out)
-		return NULL;
-	EVP_EncodeBlock((unsigned char *)out, data, len);
-	return out;
-}
 
 /* Decode @b64 into a malloc'd buffer (*out, freed with free()); *outlen
  * gets the true decoded length.  Returns 0 on success, -1 on error.
@@ -207,93 +191,14 @@ int rawkey_pub_hash(EVP_PKEY *pkey, uint8_t out[RAWKEY_LEN])
 	return ok ? 0 : -1;
 }
 
-/* ------------------------------------------------------------------ */
-/* Key generation and (de)serialisation                                 */
-/* ------------------------------------------------------------------ */
-
-EVP_PKEY *rawkey_generate(void)
+EVP_PKEY *rawkey_privkey_load(const char *b64)
 {
-#if UVPN_HAVE_ED25519
-	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
+	uint8_t seed[RAWKEY_LEN];
 	EVP_PKEY *pkey = NULL;
 
-	if (!ctx)
-		return NULL;
-	if (EVP_PKEY_keygen_init(ctx) <= 0 || EVP_PKEY_keygen(ctx, &pkey) <= 0)
-		pkey = NULL;
-	EVP_PKEY_CTX_free(ctx);
-	return pkey;
-#else
-	logmsg("rawkey: built without Ed25519 support (raw-key auth unavailable)\n");
-	return NULL;
-#endif
-}
-
-char *rawkey_pubkey_b64(EVP_PKEY *pkey)
-{
-	unsigned char *der = NULL;
-	int len = i2d_PUBKEY(pkey, &der);
-
-	if (len <= 0)
-		return NULL;
-
-	char *b64 = b64_encode(der, len);
-
-	OPENSSL_free(der);
-	return b64;
-}
-
-char *rawkey_privkey_b64(EVP_PKEY *pkey)
-{
-	PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(pkey);
-	unsigned char *der = NULL;
-
-	if (!p8)
-		return NULL;
-
-	int len = i2d_PKCS8_PRIV_KEY_INFO(p8, &der);
-
-	PKCS8_PRIV_KEY_INFO_free(p8);
-	if (len <= 0)
-		return NULL;
-
-	char *b64 = b64_encode(der, len);
-
-	OPENSSL_free(der);
-	return b64;
-}
-
-EVP_PKEY *rawkey_pubkey_from_b64(const char *b64)
-{
-	unsigned char *der = NULL;
-	int len = 0;
-
-	if (b64_decode(b64, &der, &len) < 0)
-		return NULL;
-
-	const unsigned char *p = der;
-	EVP_PKEY *pkey = d2i_PUBKEY(NULL, &p, len);
-
-	free(der);
-	return pkey;
-}
-
-EVP_PKEY *rawkey_privkey_from_b64(const char *b64)
-{
-	unsigned char *der = NULL;
-	int len = 0;
-
-	if (b64_decode(b64, &der, &len) < 0)
-		return NULL;
-
-	/* The encoding is unencrypted PKCS#8 PrivateKeyInfo; d2i_AutoPrivateKey
-	 * detects it.  (Going via d2i_PKCS8_PRIV_KEY_INFO + EVP_PKCS82PKEY is
-	 * not portable: on wolfSSL it strips the key to its inner octet string,
-	 * leaving a private key that cannot be re-loaded.) */
-	const unsigned char *p = der;
-	EVP_PKEY *pkey = d2i_AutoPrivateKey(NULL, &p, len);
-
-	free(der);
+	if (rawkey_decode(b64, seed, "privkey") == 0)
+		pkey = rawkey_from_seed(seed);
+	OPENSSL_cleanse(seed, sizeof(seed));
 	return pkey;
 }
 
@@ -319,7 +224,7 @@ X509 *rawkey_self_signed_cert(EVP_PKEY *pkey, const char *cn)
 				   (const unsigned char *)cn, -1, -1, 0);
 	X509_set_issuer_name(x, name); /* self-signed: issuer == subject */
 
-	/* Ed25519 carries its own hash: X509_sign must be given a NULL md. */
+	/* ML-DSA signs the message itself: X509_sign takes no digest */
 	if (!X509_sign(x, pkey, NULL)) {
 		X509_free(x);
 		return NULL;
@@ -329,24 +234,12 @@ X509 *rawkey_self_signed_cert(EVP_PKEY *pkey, const char *cn)
 
 int rawkey_cert_pubkey_matches(X509 *cert, const char *peer_pubkey_b64)
 {
-	EVP_PKEY *want = rawkey_pubkey_from_b64(peer_pubkey_b64);
+	uint8_t want[RAWKEY_LEN], got[RAWKEY_LEN];
 
-	if (!want)
+	if (rawkey_decode(peer_pubkey_b64, want, "pubkey") < 0)
 		return -1;
-
-	/* Canonicalise both sides through i2d_PUBKEY so the comparison does
-	 * not depend on the input encoding's framing.  X509_get0_pubkey
-	 * returns a borrowed reference (no free). */
-	unsigned char *want_der = NULL, *got_der = NULL;
-	int want_len = i2d_PUBKEY(want, &want_der);
-	int got_len = i2d_PUBKEY(X509_get0_pubkey(cert), &got_der);
-	int match = want_len > 0 && want_len == got_len &&
-		    CRYPTO_memcmp(want_der, got_der, want_len) == 0;
-
-	OPENSSL_free(want_der);
-	OPENSSL_free(got_der);
-	EVP_PKEY_free(want);
-	return match ? 1 : 0;
+	return rawkey_pub_hash(X509_get0_pubkey(cert), got) == 0 &&
+	       CRYPTO_memcmp(want, got, RAWKEY_LEN) == 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -355,16 +248,18 @@ int rawkey_cert_pubkey_matches(X509 *cert, const char *peer_pubkey_b64)
 
 int rawkey_genkey_main(void)
 {
-	EVP_PKEY *pkey = rawkey_generate();
-	char *priv = NULL, *pub = NULL;
+	uint8_t seed[RAWKEY_LEN], hash[RAWKEY_LEN];
+	char priv[RAWKEY_B64_LEN + 1], pub[RAWKEY_B64_LEN + 1];
+	EVP_PKEY *pkey = NULL;
 	int rc = 1;
 
-	if (!pkey)
+	if (cli_secret_bytes(seed, sizeof(seed)) != 1)
 		goto out;
-	priv = rawkey_privkey_b64(pkey);
-	pub = rawkey_pubkey_b64(pkey);
-	if (!priv || !pub)
+	pkey = rawkey_from_seed(seed);
+	if (!pkey || rawkey_pub_hash(pkey, hash) < 0)
 		goto out;
+	rawkey_encode(seed, priv);
+	rawkey_encode(hash, pub);
 
 	/* Ready-to-paste config directives, on stdout (the banner and any
 	 * error go to stderr via logmsg, so stdout stays clean for piping). */
@@ -375,8 +270,8 @@ int rawkey_genkey_main(void)
 out:
 	if (rc)
 		logmsg("uvpn: --genkey: key generation failed\n");
-	free(priv);
-	free(pub);
+	OPENSSL_cleanse(seed, sizeof(seed));
+	OPENSSL_cleanse(priv, sizeof(priv));
 	EVP_PKEY_free(pkey);
 	return rc;
 }

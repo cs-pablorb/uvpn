@@ -77,8 +77,9 @@ struct session_cfg {
 	bool remote_cert_tls_server;
 
 	/* Raw-key (WireGuard-style) identity.  When privkey_b64 is set our
-	 * Ed25519 keypair, wrapped in an in-memory self-signed cert, is
-	 * presented instead of the cert/key fields above.  All base64 DER.
+	 * ML-DSA-65 key pair, wrapped in an in-memory self-signed cert, is
+	 * presented instead of the cert/key fields above.  Both are 44
+	 * base64 characters: the seed and the hash of the public key.
 	 */
 	const char *privkey_b64;
 	const char *pubkey_b64;

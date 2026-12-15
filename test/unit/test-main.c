@@ -1032,14 +1032,14 @@ static void test_keys_valid(void)
 	a.privkey_b64 = "not base64!";
 	unit_log_reset();
 	CHECK(!keys_valid(&a));
-	CHECK_LOG("privkey is not a valid base64 key");
+	CHECK_LOG("privkey: not a 44-character base64 key");
 	a.privkey_b64 = NULL;
 	a.peer_count = 2;
 	a.peers[0] = (struct peer_id){ .name = "f", .has_fp = true };
 	a.peers[1] = (struct peer_id){ .name = "k", .pubkey_b64 = "bogus!" };
 	unit_log_reset();
 	CHECK(!keys_valid(&a));
-	CHECK_LOG("<peer> 'k': invalid base64 pubkey");
+	CHECK_LOG("<peer> 'k': not a 44-character base64 key");
 }
 
 static void test_tun_addrs(void)
@@ -1212,7 +1212,7 @@ static void test_check_config(void)
 		 "tls-crypt %s\n" RAWKEY "ifconfig 10.0.0.1\n"
 		 "<peer>\nname n\npubkey P\n</peer>\n", tc);
 	CHECK(uvpn_check_config(unit_write_file(conf), out, sizeof(out)) < 0);
-	CHECK(strstr(out, "privkey is not a valid base64 key"));
+	CHECK(strstr(out, "privkey: not a 44-character base64 key"));
 	CHECK(uvpn_check_config(unit_write_file("bogus-line\n<pull>\n"), out,
 				sizeof(out)) < 0);
 	CHECK(strstr(out, "unterminated <pull> block"));

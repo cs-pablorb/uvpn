@@ -1367,26 +1367,21 @@ static void links_wipe(struct app_ctx *ctx)
 static bool keys_valid(const struct args *a)
 {
 	if (a->privkey_b64) {
-		EVP_PKEY *k = rawkey_privkey_from_b64(a->privkey_b64);
+		EVP_PKEY *k = rawkey_privkey_load(a->privkey_b64);
 
-		if (!k) {
-			logmsg("uvpn: privkey is not a valid base64 key\n");
+		if (!k)
 			return false;
-		}
 		EVP_PKEY_free(k);
 	}
 	for (int i = 0; i < a->peer_count; i++) {
-		EVP_PKEY *p;
+		uint8_t pin[RAWKEY_LEN];
+		char where[96];
 
 		if (a->peers[i].has_fp)
 			continue;
-		p = rawkey_pubkey_from_b64(a->peers[i].pubkey_b64);
-		if (!p) {
-			logmsg("uvpn: <peer> '%s': invalid base64 pubkey\n",
-			       a->peers[i].name);
+		snprintf(where, sizeof(where), "<peer> '%s'", a->peers[i].name);
+		if (rawkey_decode(a->peers[i].pubkey_b64, pin, where) < 0)
 			return false;
-		}
-		EVP_PKEY_free(p);
 	}
 	return true;
 }
@@ -2353,7 +2348,7 @@ int uvpn_main(int argc, char **argv)
 	g_stop = 0;
 	g_reload = 0;
 
-	/* One-shot: generate a raw Ed25519 keypair and exit.  Handled before
+	/* One-shot: generate a raw ML-DSA-65 key and exit.  Handled before
 	 * parse_args (which is strict and would reject the bare option) and
 	 * before any device/socket setup. */
 	if (argc == 2 && !strcmp(argv[1], "--genkey"))

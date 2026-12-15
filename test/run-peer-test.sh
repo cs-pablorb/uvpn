@@ -87,15 +87,16 @@ trap cleanup EXIT
 [ -f "$CERTS_DIR/nodeA.crt" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 
 if ! "$UVPN" --genkey | grep -q '^privkey '; then
-    echo "[peer] SKIP: crypto backend has no Ed25519 keygen (OpenSSL-only)"
+    echo "[peer] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi
 keys=$("$UVPN" --genkey)
 PRIV_B=$(awk '/^privkey /{print $2}' <<<"$keys")
 PUB_B=$(awk '/^pubkey /{print $2}' <<<"$keys")
-# A presents its certificate; B pins that certificate's public key
+# A presents its certificate; B pins the hash of its public key
 PUB_A=$(openssl x509 -in "$CERTS_DIR/nodeA.crt" -pubkey -noout |
-        openssl pkey -pubin -outform DER | base64 -w0)
+        openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary |
+        base64 -w0)
 FP_A=$(cat "$CERTS_DIR/nodeA.fp")
 FP_C=$(cat "$CERTS_DIR/nodeC.fp")
 

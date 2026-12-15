@@ -153,7 +153,7 @@ struct args {
 	const char *ca_file, *ca_inline;
 	uint8_t fps[MAX_FPS][32];
 	int fp_count;
-	/* Mesh: our raw Ed25519 keypair (base64; presented to mesh peers in
+	/* Mesh: our raw ML-DSA-65 key (base64; presented to mesh peers in
 	 * place of cert/key, which then serve only the servers) and the table
 	 * of trusted <peer>s.
 	 */

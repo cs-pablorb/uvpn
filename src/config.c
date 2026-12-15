@@ -110,11 +110,9 @@ void usage(const char *prog)
 		"  ca FILE                     CA bundle to verify servers by\n"
 		"  peer-fingerprint SHA256:..  acceptable server cert\n"
 		"                              (repeatable)\n"
-		"  privkey BASE64              own Ed25519 private key (raw-key\n"
-		"                              auth; base64 DER PKCS#8, see\n"
-		"                              --genkey)\n"
-		"  pubkey BASE64               own Ed25519 public key (base64\n"
-		"                              DER SPKI)\n"
+		"  privkey BASE64              own ML-DSA-65 key (raw-key auth;\n"
+		"                              the 32-byte seed, see --genkey)\n"
+		"  pubkey BASE64               hash of own public key\n"
 		"  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n"
 		"                              optional peer VPN IPv4 for peers\n"
 		"                              that announce none (OpenVPN p2p)\n"
@@ -149,7 +147,7 @@ void usage(const char *prog)
 		"block) if it has one, else the global one.\n"
 		"\n"
 		"One-shot:\n"
-		"  --genkey                    print a fresh Ed25519 keypair as\n"
+		"  --genkey                    print a fresh ML-DSA-65 key as\n"
 		"                              'privkey'/'pubkey' config directives\n"
 		"                              and exit\n"
 		"  --genkey-tls-crypt          print a fresh tls-crypt key, as a\n"
@@ -387,13 +385,13 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		NEED(1);
 		return add_fingerprint(a, rest[0]) < 0 ? -1 : 1;
 	} else if (!strcmp(opt, "privkey")) {
-		/* our own Ed25519 private key (base64 DER PKCS#8) — selects
+		/* our own ML-DSA-65 key, as its 32-byte seed — selects
 		 * raw-key authentication (see <peer> blocks) */
 		NEED(1);
 		a->privkey_b64 = rest[0];
 		return 1;
 	} else if (!strcmp(opt, "pubkey")) {
-		/* our own Ed25519 public key (base64 DER SPKI) */
+		/* the hash of our own public key */
 		NEED(1);
 		a->pubkey_b64 = rest[0];
 		return 1;
