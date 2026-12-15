@@ -214,6 +214,9 @@ struct session {
 	uint8_t session_id[SESSION_ID_SIZE];
 	uint8_t peer_session_id[SESSION_ID_SIZE];
 	bool peer_session_id_known;
+	/* Responder: the initiator has acknowledged our reset under our
+	 * session id, so it sees what we send to its address */
+	bool peer_echoed_sid;
 
 	/* Remote's IP/hostname, prefixed to this session's log messages.
 	 * In raw-key mode it is replaced, once the handshake completes, by

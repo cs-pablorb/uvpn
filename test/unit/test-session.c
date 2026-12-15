@@ -506,6 +506,41 @@ static void test_vpn_claim_live_count(void)
 	CHECK(claim("pinned", "10.0.0.9", NULL, &c) < 0);
 }
 
+static void test_ack_names_session(void)
+{
+	const uint8_t sid[SESSION_ID_SIZE] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	uint8_t p[1 + 2 * 4 + SESSION_ID_SIZE] = { 2 };
+
+	memcpy(p + 1 + 2 * 4, sid, SESSION_ID_SIZE);
+	CHECK(ack_names_session(p, sizeof(p), sid) == 1);
+	/* another session acknowledged */
+	p[sizeof(p) - 1] ^= 1;
+	CHECK(ack_names_session(p, sizeof(p), sid) == -1);
+	/* cut short */
+	CHECK(ack_names_session(p, sizeof(p) - 1, sid) == -1);
+	CHECK(ack_names_session(p, 0, sid) == -1);
+	/* no ACKs */
+	p[0] = 0;
+	CHECK(ack_names_session(p, 1, sid) == 0);
+}
+
+/* A responder takes no TLS data before its session id is echoed */
+static void test_control_payload_allowed(void)
+{
+	struct session s = { 0 };
+
+	CHECK(!control_payload_allowed(&s, P_CONTROL_V1));
+	/* resets and ACKs still flow, so the echo can arrive */
+	CHECK(control_payload_allowed(&s, P_CONTROL_HARD_RESET_CLIENT_V2));
+	CHECK(control_payload_allowed(&s, P_ACK_V1));
+	s.peer_echoed_sid = true;
+	CHECK(control_payload_allowed(&s, P_CONTROL_V1));
+	/* an initiator learned the responder's id from its reply */
+	s.peer_echoed_sid = false;
+	s.cfg.is_initiator = true;
+	CHECK(control_payload_allowed(&s, P_CONTROL_V1));
+}
+
 static void test_rekey_identity(void)
 {
 	struct session *s = new_session(NULL, NULL);
@@ -578,6 +613,8 @@ int main(void)
 	RUN(test_vpn_claim_unacceptable);
 	RUN(test_vpn_claim_pins);
 	RUN(test_vpn_claim_live_count);
+	RUN(test_ack_names_session);
+	RUN(test_control_payload_allowed);
 	RUN(test_rekey_identity);
 	RUN(test_rekey_identity_rawkey);
 	return unit_done();

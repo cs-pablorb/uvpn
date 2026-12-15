@@ -3020,6 +3020,7 @@ static void session_become_responder(struct session *sess)
 	 * decrypt for us as a fellow initiator).
 	 */
 	memset(&sess->wrap_replay, 0, sizeof(sess->wrap_replay));
+	sess->peer_echoed_sid = false;
 
 	reliable_restart(&sess->rel_send);
 	reliable_restart(&sess->rel_recv);
@@ -3103,6 +3104,40 @@ void session_set_wrap_keys(struct session *sess, const struct tls_wrap_key *ini,
 	sess->cfg.wrap_key_initiator = *ini;
 	sess->cfg.wrap_key_responder = *resp;
 	sess->cfg.wrap_key = sess->cfg.is_initiator ? *ini : *resp;
+}
+
+/*
+ * Does the ACK block opening @plain (@len bytes) acknowledge packets of
+ * session @sid?  1 if so, 0 if it carries no ACKs, -1 if it names another
+ * session or is cut short.
+ */
+static int ack_names_session(const uint8_t *plain, size_t len,
+			     const uint8_t *sid)
+{
+	size_t off;
+
+	if (len < 1)
+		return -1;
+	if (!plain[0])
+		return 0;
+	off = 1 + (size_t)plain[0] * 4;
+	if (len < off + SESSION_ID_SIZE)
+		return -1;
+	return memcmp(plain + off, sid, SESSION_ID_SIZE) ? -1 : 1;
+}
+
+/*
+ * May control payload @opcode reach the TLS stream?  A responder feeds
+ * none until the initiator has acknowledged our reset under our session
+ * id: an initiator that cannot see our replies, behind a spoofed source
+ * address, must not draw our first flight, many times its own size and
+ * signed at some cost, to that address.
+ */
+static bool control_payload_allowed(const struct session *sess,
+				    uint8_t opcode)
+{
+	return sess->cfg.is_initiator || sess->peer_echoed_sid ||
+	       opcode != P_CONTROL_V1;
 }
 
 int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
@@ -3207,6 +3242,15 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 	const uint8_t *p = plain;
 	size_t remaining = plain_len;
 
+	switch (ack_names_session(plain, plain_len, sess->session_id)) {
+	case -1:
+		trace("RX DROP: ACK for another session");
+		return 0;
+	case 1:
+		sess->peer_echoed_sid = true;
+		break;
+	}
+
 	/* Parse ACK block (may free slots in the send window) */
 	if (!reliable_parse_ack_block(&sess->rel_send, &p, &remaining))
 		return 0;
@@ -3241,6 +3285,13 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 	 */
 	if (opcode == P_CONTROL_SOFT_RESET_V1) {
 		handle_soft_reset(sess, key_id, pkt_id);
+		return 0;
+	}
+
+	/* Unacknowledged too, so that it is sent again once allowed */
+	if (!control_payload_allowed(sess, opcode)) {
+		trace("RX DROP: op=%u before our session id was echoed",
+		      opcode);
 		return 0;
 	}
 
