@@ -1368,10 +1368,21 @@ static bool keys_valid(const struct args *a)
 {
 	if (a->privkey_b64) {
 		EVP_PKEY *k = rawkey_privkey_load(a->privkey_b64);
+		uint8_t want[RAWKEY_LEN], got[RAWKEY_LEN];
+		bool ok;
 
 		if (!k)
 			return false;
+		/* a stated pubkey catches a privkey pasted from another node */
+		ok = !a->pubkey_b64 ||
+		     (rawkey_decode(a->pubkey_b64, want, "pubkey") == 0 &&
+		      rawkey_pub_hash(k, got) == 0 &&
+		      !memcmp(want, got, RAWKEY_LEN));
 		EVP_PKEY_free(k);
+		if (!ok) {
+			logmsg("uvpn: pubkey does not match privkey\n");
+			return false;
+		}
 	}
 	for (int i = 0; i < a->peer_count; i++) {
 		uint8_t pin[RAWKEY_LEN];
@@ -1405,8 +1416,8 @@ static const char *reload_restart_option(const struct args *o,
 	if (!str_eq_null(o->local_vpn6, n->local_vpn6) ||
 	    !str_eq_null(o->peer_vpn6, n->peer_vpn6))
 		return "ifconfig-ipv6";
-	if (!str_eq_null(o->privkey_b64, n->privkey_b64) ||
-	    !str_eq_null(o->pubkey_b64, n->pubkey_b64))
+	/* our pubkey follows from it */
+	if (!str_eq_null(o->privkey_b64, n->privkey_b64))
 		return "privkey";
 	return NULL;
 }

@@ -112,7 +112,8 @@ void usage(const char *prog)
 		"                              (repeatable)\n"
 		"  privkey BASE64              own ML-DSA-65 key (raw-key auth;\n"
 		"                              the 32-byte seed, see --genkey)\n"
-		"  pubkey BASE64               hash of own public key\n"
+		"  pubkey BASE64               hash of own public key (optional;\n"
+		"                              checked against privkey)\n"
 		"  ifconfig VPN_IPV4 [PEER]    local VPN IPv4 (announced in-band);\n"
 		"                              optional peer VPN IPv4 for peers\n"
 		"                              that announce none (OpenVPN p2p)\n"
@@ -393,7 +394,8 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		a->privkey_b64 = rest[0];
 		return 1;
 	} else if (!strcmp(opt, "pubkey")) {
-		/* the hash of our own public key */
+		/* the hash of our own public key: optional, checked against
+		 * privkey */
 		NEED(1);
 		a->pubkey_b64 = rest[0];
 		return 1;
@@ -1269,14 +1271,11 @@ int parse_args(int argc, char **argv, struct args *a)
 		}
 	}
 	if (a->privkey_b64) {
-		/* Raw-key (WireGuard-style) mesh identity: needs our pubkey
-		 * plus at least one trusted <peer>.  Any X.509 credentials are
-		 * for the servers, which never see the raw key.
+		/* Raw-key (WireGuard-style) mesh identity: needs at least one
+		 * trusted <peer>.  Our pubkey is derived from privkey, so it is
+		 * optional.  Any X.509 credentials are for the servers, which
+		 * never see the raw key.
 		 */
-		if (!a->pubkey_b64) {
-			logmsg("uvpn: privkey requires pubkey\n");
-			return -1;
-		}
 		if (a->peer_count == 0) {
 			logmsg("uvpn: raw-key mode requires at least one <peer> block\n");
 			return -1;

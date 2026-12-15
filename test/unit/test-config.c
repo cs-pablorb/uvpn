@@ -186,8 +186,10 @@ static void test_mesh_identity_required(void)
 	       "<peer> blocks need privkey/pubkey or cert/key");
 	REJECT(TC "cert node.crt\n" PEER_PUB("node-b"),
 	       "<peer> blocks need privkey/pubkey or cert/key");
-	REJECT(TC "privkey PRIV\n" PEER_PUB("node-b"),
-	       "privkey requires pubkey");
+	/* our pubkey is derived, so it may be left out */
+	CHECK(parse(TC "privkey PRIV\n" PEER_PUB("node-b")) == 0);
+	CHECK(A.privkey_b64 && !A.pubkey_b64);
+	config_release(&A);
 	REJECT(TC RAWKEY X509_ID "ca c\nremote h\n",
 	       "requires at least one <peer> block");
 	REJECT(RAWKEY PEER_PUB("node-b"), "tls-crypt is required");

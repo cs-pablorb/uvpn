@@ -961,6 +961,8 @@ static void test_reload_restart_option(void)
 		{ "ifconfig 10.0.0.1 10.0.0.2\n", "ifconfig" },
 		{ "ifconfig-ipv6 fd00::1/64\n", "ifconfig-ipv6" },
 		{ "privkey OTHER\n", "privkey" },
+		/* derived from privkey: no identity change */
+		{ "pubkey OTHER\n", NULL },
 	};
 	char conf[512];
 
@@ -1040,6 +1042,29 @@ static void test_keys_valid(void)
 	unit_log_reset();
 	CHECK(!keys_valid(&a));
 	CHECK_LOG("<peer> 'k': not a 44-character base64 key");
+}
+
+/* A real key (seed 00..1f) and its pin, and another node's pin */
+#define SEED_00 "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+#define PIN_00 "uLYhMb++hEM++yJz1/W4f3oihUos/TZvwq6thtg3xS0="
+#define PIN_OTHER "vNYWfk25I0s3H9xDFDf85W8nt7yB3JcT0Wf55JzSc4Q="
+
+/* Our own pubkey is optional; when stated it must be privkey's */
+static void test_keys_valid_own_pubkey(void)
+{
+	struct args a = { .privkey_b64 = SEED_00 };
+
+	CHECK(keys_valid(&a));
+	a.pubkey_b64 = PIN_00;
+	CHECK(keys_valid(&a));
+	a.pubkey_b64 = PIN_OTHER;
+	unit_log_reset();
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("pubkey does not match privkey");
+	a.pubkey_b64 = "short";
+	unit_log_reset();
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("pubkey: not a 44-character base64 key");
 }
 
 static void test_tun_addrs(void)
@@ -1670,6 +1695,7 @@ int main(void)
 	RUN(test_reload_adopt_options);
 	RUN(test_slot_inbound);
 	RUN(test_keys_valid);
+	RUN(test_keys_valid_own_pubkey);
 	RUN(test_links_wipe);
 	RUN(test_tun_addrs);
 	RUN(test_keep_config);
