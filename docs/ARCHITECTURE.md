@@ -67,7 +67,7 @@ device carries every session, mesh peer and pulled server alike.
 | `src/reliable.c/.h` | ARQ windows + exponential retransmission for control packets; piggybacked ACKs |
 | `src/tls_wrap.c/.h` | tls-crypt (AES-256-CTR + HMAC-SHA256 SIV) wrapping of every control packet; directional keys |
 | `src/crypto.c/.h` | data-key split of the exported key material (AES-256-GCM keys + nonce tails) |
-| `src/rawkey.c/.h` | WireGuard-style raw Ed25519 authentication (in-memory self-signed certs) |
+| `src/rawkey.c/.h` | raw ML-DSA-65 keys: seed decoding, key rebuild, public-key hash, `--genkey` / `--pubkey` |
 | `src/platform.c/.h` | `struct platform_ops`: tun/route/DNS effects, shelled to `ip(8)` by default, delegated to an embedder in managed-tun mode |
 | `src/proto.h` | opcodes and packet-header helpers |
 | `src/log.c/.h` | timestamped stderr logger; `plogmsg(peer, ...)` prefixes the remote |
@@ -117,8 +117,11 @@ control packet, including the first HARD_RESET, in an SIV construction:
 `tag = HMAC-SHA256(Ka, header || packet-id || plaintext)`, the first 16 bytes
 of the tag are the AES-256-CTR IV, and the payload is encrypted under `Ke`.
 Unwrap decrypts with the received tag as IV, recomputes the HMAC, and
-`CRYPTO_memcmp`s. Both `Ke`/`Ka` come from the 512-byte static key, split by
-direction. This means a mis-delivered packet (wrong peer, wrong direction)
+`CRYPTO_memcmp`s. Both `Ke`/`Ka` come from the 256-byte static key, split by
+direction. A key may also be given as a 32-byte seed (`--genkey-tls-crypt`
+prints one), which stands for the static key
+`HKDF-SHA256(seed, salt = empty, info = "uvpn tls-crypt v1 key", 256 bytes)`;
+`--tls-crypt-export` prints that key for stock peers. This means a mis-delivered packet (wrong peer, wrong direction)
 fails authentication and is dropped, which is what makes the crypto-free demux
 safe.
 
@@ -553,18 +556,49 @@ key (its mesh identity) and a certificate (for servers, and for X.509 `<peer>`s)
   in the verify callback, so a fellow client of the same CA cannot pose as the
   server. uvpn never connects to clients, so only the `server` variant exists,
   and it does not apply to mesh peers.
-- **Raw key (WireGuard-style)** a node authenticates with a raw **Ed25519**
-  keypair given as base64 (`rawkey.c`). It sets its own `privkey`/`pubkey` and
-  lists each trusted peer as a `<peer>` block (`name` + `pubkey`, optional
-  `remote` lines to dial it, and optional `vpn-ip` lines pinning the VPN
-  addresses that peer may claim). The control channel is still the same TLS, so the keypair is wrapped in an **in-memory
-  self-signed certificate** (never on disk, never a trust anchor);
-  `verify_peer_rawkey_cb` pins the peer's presented public key (its canonical
-  SPKI) against the `<peer>` list, the same any-of model as fingerprints but
-  keyed on the key, and the session adopts the matched peer's `name` as its
-  identity. Ed25519 certificate signatures need TLS 1.3, which every session
-  requires anyway. `uvpn --genkey` prints a fresh keypair as
-  ready-to-paste directives. tls-crypt stays mandatory.
+- **Raw key (WireGuard-style)** a node authenticates with a post-quantum
+  **ML-DSA-65** key (FIPS 204; `rawkey.c`). Its `privkey` is the key's
+  32-byte seed, from which the key pair is rebuilt at load. Peers pin a
+  `pubkey`: the SHA-256 hash of the DER SubjectPublicKeyInfo, which names the
+  algorithm too. A node lists each trusted peer as a `<peer>` block (`name` +
+  `pubkey`, optional `remote` lines to dial it, and optional `vpn-ip` lines
+  pinning the VPN addresses that peer may claim). Its own top-level `pubkey`
+  is optional, and checked against `privkey` when given. In TLS the key is an
+  **RFC 7250 raw public key**: no certificate is made. A mesh session sends a
+  raw key if the node has one, else its certificate, and accepts either, so
+  raw-key and certificate nodes mix in one mesh, among uvpn nodes built with
+  OpenSSL. A peer without RFC 7250 support (a stock OpenVPN-compatible peer,
+  a wolfSSL build) cannot complete a handshake with a raw-key node: it needs
+  a node that authenticates by certificate. `verify_peer_entry_cb`
+  matches what the peer presented against the `<peer>` list, the same any-of
+  model as fingerprints. A raw key must be ML-DSA-65, and matches only a
+  `pubkey`; a certificate matches only a `peer-fingerprint`. Each match is
+  recorded with its kind (`SESSION_ID_RAWKEY` or `SESSION_ID_CERT`), and a
+  rekey must present the same kind and bytes. The session adopts the matched
+  peer's `name` as its identity. `uvpn --genkey` prints a fresh key as
+  ready-to-paste directives. tls-crypt stays mandatory. Raw keys need
+  OpenSSL: a wolfSSL build refuses them.
+
+  The three 44-character values a raw-key config holds (`privkey`,
+  `pubkey`, a tls-crypt seed) are all base64 of 32 bytes, so the loader
+  refuses a tls-crypt seed equal to a `<peer> pubkey`, our own `pubkey` or
+  our `privkey`, and a `<peer> pubkey` equal to our `privkey`.
+
+  **Reserved algorithm tags.** An untagged `privkey` or `pubkey` means
+  ML-DSA-65, permanently. A future algorithm will be written
+  `<alg>:<base64>` (for example `privkey mldsa87:<base64>`). Base64 never
+  contains `:`, so the forms cannot be confused, and today any value
+  containing `:` is refused. An Ed25519 key from an older uvpn is recognised
+  and refused with a pointer to `--genkey`.
+
+  **Responder cost.** A responder signs its first flight, with ML-DSA about
+  half a millisecond, before it knows who is calling, and that flight is
+  several kilobytes. So the responder feeds TLS nothing until the initiator
+  has acknowledged its reset under its session id, which a spoofed source
+  cannot do. It also starts at most 64 inbound handshakes a second
+  (`RESPONDER_START_RATE`), on top of the per-host cap on unauthenticated
+  sessions. A handshake counts when its first TLS data arrives, after that
+  echo, so replayed or spoofed resets cannot use up the budget.
 
 ## Configuration
 

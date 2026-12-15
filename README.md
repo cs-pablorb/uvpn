@@ -13,6 +13,11 @@
 > and uvpn's log then suggests `tls-groups X25519MLKEM768:X25519`. Data-channel keys always
 > come from the TLS keying-material exporter (EKM); peers without EKM are
 > refused as well.
+>
+> Mesh **identities are post-quantum too** when nodes use raw keys: each is
+> an ML-DSA-65 key, presented as an RFC 7250 raw public key. Certificates,
+> for servers and for `<peer>`s named by fingerprint, stay classical, and a
+> raw-key node still accepts such `<peer>`s.
 
 uvpn is a minimal, mesh-capable OpenVPN-compatible VPN daemon. It runs the
 control channel (TLS handshake, key exchange, renegotiation) in userspace and
@@ -39,8 +44,8 @@ elsewhere.
   credentials, leaving every unchanged connection untouched.
 - UDP and TCP transports; IPv4, IPv6, dual stack and IPv6-only.
 - **Authentication**: X.509 certificates verified against a CA or pinned
-  fingerprints, raw Ed25519 keys, tls-crypt (tls-crypt-v2 client keys toward
-  a server), username/password with
+  fingerprints, post-quantum raw keys (ML-DSA-65), tls-crypt (tls-crypt-v2
+  client keys toward a server), username/password with
   auth-token renewal, and deferred (web / challenge-response) authentication.
 - Pushed addresses and routes, per-family `redirect-gateway`.
 - Managed-tun mode (`tun-fd`) for embedders that create the tun device
@@ -49,6 +54,9 @@ elsewhere.
   groups `X25519MLKEM768` or `SecP384r1MLKEM1024`; a classical group only when
   `tls-groups` lists it, per server, with a warning.
   Data keys always come from the TLS keying-material exporter (EKM).
+- **Post-quantum mesh identities**: raw keys are ML-DSA-65, and a node's whole
+  identity, its tls-crypt key and each peer's pin are 44-character values,
+  so a two-node config is about 300 bytes and fits a QR code.
 - OpenSSL 3.5 or later (default) or wolfSSL 5.9.4 or later as the TLS and
   crypto backend.
 
@@ -67,7 +75,6 @@ Dependencies: meson, ninja, libdco and OpenSSL 3.5 or later (`libssl`,
 
 To use wolfSSL (5.9.4 or later) instead, configure it with
 `--enable-openvpn --enable-aesctr --enable-curve25519 --enable-mlkem`, plus
-`--enable-ed25519 --enable-certgen` for raw-key authentication and
 `--enable-aesni --enable-intelasm` (or `--enable-armasm`) for hardware AES,
 then:
 
@@ -75,12 +82,15 @@ then:
 meson setup build-wolf -Dcrypto=wolfssl
 ```
 
+Raw keys need OpenSSL for now: a wolfSSL build refuses a config with raw
+keys and authenticates by certificate only, so it cannot be a peer of a
+raw-key node (see [certificate peers](#certificate-peers)).
+
 ## Quick start
 
 uvpn takes options on the command line (`--opt args`) or one per line in a
-config file (`--config FILE`). A tls-crypt key is always required. Generate
-keys with `uvpn --genkey` (an Ed25519 keypair) and `uvpn --genkey-tls-crypt`
-(a tls-crypt key).
+config file (`--config FILE`). A tls-crypt key is always required. For a
+mesh of uvpn nodes, see [mesh peers and keys](#mesh-peers-and-keys) below.
 
 A client of an OpenVPN-compatible server is a stock client config. Its
 `remote` lines (or `<connection>` blocks) are the server's failover
@@ -96,28 +106,10 @@ remote vpn2.example.com 443 tcp
 <tls-crypt> ... </tls-crypt>
 ```
 
-A two-node mesh with raw keys, node A (node B mirrors it, without the
-`remote`, as A dials it). Mesh peers are only ever `<peer>` blocks:
-
-```
-dev uvpn0
-port 1194
-ifconfig 10.10.0.1
-keepalive 10 60
-privkey <A's privkey>
-pubkey <A's pubkey>
-<peer>
-name node-B
-pubkey <B's pubkey>
-remote 192.0.2.2 1194
-</peer>
-tls-crypt <tls-crypt key>
-```
-
-Both at once: add the client's `remote` lines and `<ca>`, `<cert>` and
-`<key>` to the mesh config. The server and the mesh share the tls-crypt
-key; a server with credentials of its own, and any further server, goes in
-a `<pull>` block. A block takes the global options it omits, except
+Client and mesh node at once: add the client's `remote` lines and `<ca>`,
+`<cert>` and `<key>` to a mesh config. The server and the mesh share the
+tls-crypt key; a server with credentials of its own, and any further server,
+goes in a `<pull>` block. A block takes the global options it omits, except
 `auth-user-pass`, which a `<pull>` sends only when it has its own:
 
 ```
@@ -132,24 +124,154 @@ auth-user-pass /etc/uvpn/office.pass
 </pull>
 ```
 
-A `<peer>` names X.509 nodes by `peer-fingerprint` instead of `pubkey`.
-
-A `<peer>` may carry its own tls-crypt key (`tls-crypt FILE|BASE64` or a
-nested `<tls-crypt>` block), which both ends of that link then share and
-no other node holds; a `<peer>` without one uses the global key. Every
-`<peer>` needs a key, its own or the global one. Rotating a peer's key on
-reload drops only that peer's sessions.
-
 Run it with `CAP_NET_ADMIN`, e.g. `sudo uvpn --config node-a.conf`. `SIGHUP`
 re-reads the config: servers and peers that were added, removed or changed
 in any way (addresses, credentials, inherited global options) are
 reconnected, the others are left untouched, and a config that fails to load
 keeps everything running as it was. The interface, listening port and
-protocol, static addresses and raw key need a restart. `SIGTERM` shuts down cleanly. Started
-without a valid configuration, `uvpn` prints the full option list.
+protocol, static addresses and raw key need a restart. `SIGTERM` shuts down
+cleanly. Started without a valid configuration, `uvpn` prints the full
+option list.
 
 Set `LIBDCO_BACKEND=userspace` to run the data plane in userspace instead of
 the kernel module.
+
+## Mesh peers and keys
+
+Mesh nodes authenticate each other with raw keys, the way WireGuard does:
+each node has a key pair, and lists the nodes it trusts by their public key.
+No certificates or CA are involved. The keys are post-quantum (ML-DSA-65).
+
+### The values in a config
+
+A raw-key mesh config holds three kinds of key, each written as 44
+characters of base64 (32 bytes):
+
+| Directive | What it is | Secret? | Where it goes |
+| --- | --- | --- | --- |
+| `privkey` | the node's identity: a 32-byte ML-DSA-65 seed, from which the key pair is rebuilt | **yes**, it never leaves the node | the node's own config |
+| `pubkey` | the SHA-256 hash of the node's public key | no, hand it out freely | the `<peer>` block for this node in **other** nodes' configs |
+| `tls-crypt` | a 32-byte seed for the tls-crypt key, which wraps every control packet | **yes**, shared only by the nodes that use it | every node of the mesh (global), or both ends of one link (in a `<peer>`) |
+
+Generate them with uvpn itself:
+
+```
+$ uvpn --genkey
+privkey d0k/eioFj47whrlVQvLLAuMJsIqOEfJheOGJlgiwDao=
+pubkey LJp0RoT4MTU4MEl8fJ3KpN5t5RWxB8/McacJJisLxi0=
+$ uvpn --genkey-tls-crypt
+tls-crypt XVodLy6N7IDa8+1kFAiAP1BoCHyKtFCcb0Cl4ap4iaA=
+```
+
+The output lines are config directives, ready to paste. (The values in this
+README are examples: never use them.) `uvpn --pubkey` reads a `privkey` line
+or value on stdin and prints the matching `pubkey`, should you lose it.
+
+uvpn checks the values at start: a malformed one, a key in the old Ed25519
+format, or one value pasted where another belongs (a `pubkey` used as the
+tls-crypt key, say) stops it with a message naming the line.
+
+### Setting up two nodes
+
+1. On each node, run `uvpn --genkey`. Keep the `privkey` line for that
+   node's config; send its `pubkey` to the other node's administrator.
+2. On one node, run `uvpn --genkey-tls-crypt`, and give the `tls-crypt`
+   line to the other over a secure channel.
+3. Write each node's config: its own `privkey`, the shared `tls-crypt`, and
+   one `<peer>` block per node it trusts, holding that node's `name` (any
+   label: it appears in the logs) and `pubkey`. A `<peer>` with a `remote`
+   is dialed; one without waits for that node to dial in. Every node
+   listens on `port`.
+
+Node A, at 192.0.2.1, dials B:
+
+```
+dev uvpn0
+port 1194
+ifconfig 10.10.0.1
+keepalive 10 60
+privkey d0k/eioFj47whrlVQvLLAuMJsIqOEfJheOGJlgiwDao=
+tls-crypt XVodLy6N7IDa8+1kFAiAP1BoCHyKtFCcb0Cl4ap4iaA=
+<peer>
+name node-B
+pubkey eRxg3bq3eZsyq8xDgQFLpb2XDpRRUABt3vyj+LdN2b0=
+remote 192.0.2.2 1194
+</peer>
+```
+
+Node B, at 192.0.2.2, waits for A:
+
+```
+dev uvpn0
+port 1194
+ifconfig 10.10.0.2
+keepalive 10 60
+privkey Fxykl7zJLr/4Aes6353lq+K6cQKZ3kESHHvb1gATh3A=
+tls-crypt XVodLy6N7IDa8+1kFAiAP1BoCHyKtFCcb0Cl4ap4iaA=
+<peer>
+name node-A
+pubkey LJp0RoT4MTU4MEl8fJ3KpN5t5RWxB8/McacJJisLxi0=
+</peer>
+```
+
+Each node announces its `ifconfig` address to the other in-band, so no
+routes are configured. A further node is one more `<peer>` block on each
+side. Within a `<peer>`, `vpn-ip ADDR` (one per family) limits the VPN
+addresses that node may claim. A top-level `pubkey` line is optional: if
+present, it must match `privkey`.
+
+### tls-crypt key forms
+
+A `tls-crypt` value may be:
+
+- **a seed**, the 44-character value `--genkey-tls-crypt` prints. It stands
+  for a full static key, derived with HKDF-SHA256.
+- **a full static key**, as stock OpenVPN-compatible implementations use:
+  the path to a file holding a `-----BEGIN OpenVPN Static key V1-----`
+  block, or the base64 of its 256 bytes.
+- **a nested `<tls-crypt>` block** holding the static key itself (PEM only).
+
+A `<peer>` may carry its own `tls-crypt` line or block: then both ends of
+that link share that key and no other node holds it. A `<peer>` without one
+uses the global key, and every `<peer>` needs one or the other. Rotating a
+peer's key on reload drops only that peer's sessions.
+
+A stock OpenVPN-compatible peer cannot read a seed. Give it the full key
+the seed stands for, which `uvpn --tls-crypt-export` prints from a seed on
+stdin:
+
+```
+$ uvpn --genkey-tls-crypt > tc.seed
+$ uvpn --tls-crypt-export < tc.seed > tc.key
+```
+
+The key tools read secrets on stdin, never from their command line, so
+they stay out of the process list. For the same reason, keep keys in the
+config file (readable by root only) rather than in `--privkey` or
+`--tls-crypt` options on the command line.
+
+### Certificate peers
+
+A node may also trust a peer by certificate: its `<peer>` block names it by
+`peer-fingerprint SHA256:...` instead of `pubkey`. Raw-key and certificate
+uvpn nodes built with OpenSSL mix in one mesh: a node presents its raw key
+if it has a `privkey`, else its `cert` and `key`, and accepts either kind
+from its peers. Only raw-key identities are post-quantum; certificates stay
+classical.
+
+A raw-key node talks only to peers that support raw public keys (RFC 7250).
+A stock OpenVPN-compatible peer, or a uvpn built with wolfSSL, does not: it
+can only be the peer of a node that authenticates by certificate, one with
+`cert` and `key` and no `privkey`.
+
+### Upgrading from earlier versions
+
+Raw keys changed from Ed25519 to ML-DSA-65, and their format changed with
+them: uvpn refuses an old `privkey` or `pubkey` and says so. Generate a new
+key on every raw-key node with `uvpn --genkey`, and pin each node's new
+`pubkey` in its peers' `<peer>` blocks. An X.509 node is now pinned only by
+`peer-fingerprint`, no longer by a `<peer> pubkey`. tls-crypt keys in the old
+static-key form keep working.
 
 ## Testing
 
