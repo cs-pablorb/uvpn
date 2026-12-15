@@ -1363,9 +1363,51 @@ static void links_wipe(struct app_ctx *ctx)
 	OPENSSL_cleanse(ctx->peer_keys, sizeof(ctx->peer_keys));
 }
 
-/* Is every raw key of @a valid?  Logs the first that is not. */
+/*
+ * Is the one-line tls-crypt value @tc (of @where) one of the raw-key values
+ * of @a?  All are 32 bytes in base64 and parse wherever pasted, so a mix-up
+ * would go unnoticed: a public tls-crypt key, or a privkey given away with
+ * the tls-crypt key.  Raw-key values have one spelling, so text compares.
+ * @own_pub is our derived pubkey, or NULL.  Logs a match.
+ */
+static bool tc_mixed_up(const struct args *a, const char *tc,
+			const char *own_pub, const char *where)
+{
+	char canon[RAWKEY_B64_LEN + 1];
+	bool mixed = false;
+
+	if (!tc)
+		return false;
+	/* raw-key values have one spelling; a tls-crypt one may have two */
+	if (rawkey_canonical(tc, canon) == 0)
+		tc = canon;
+	if (a->privkey_b64 && !strcmp(tc, a->privkey_b64)) {
+		logmsg("uvpn: %s: the tls-crypt key is our privkey\n", where);
+		mixed = true;
+	} else if (own_pub && !strcmp(tc, own_pub)) {
+		logmsg("uvpn: %s: the tls-crypt key is our pubkey\n", where);
+		mixed = true;
+	}
+	for (int i = 0; !mixed && i < a->peer_count; i++) {
+		const char *pub = a->peers[i].pubkey_b64;
+
+		if (pub && !strcmp(tc, pub)) {
+			logmsg("uvpn: %s: the tls-crypt key is the pubkey of <peer> '%s'\n",
+			       where, a->peers[i].name);
+			mixed = true;
+		}
+	}
+	OPENSSL_cleanse(canon, sizeof(canon));
+	return mixed;
+}
+
+/* Is every raw key of @a valid, and kept apart from the tls-crypt keys?
+ * Logs the first that is not. */
 static bool keys_valid(const struct args *a)
 {
+	char own_pub[RAWKEY_B64_LEN + 1], where[96];
+	bool have_pub = false;
+
 	if (a->privkey_b64) {
 		EVP_PKEY *k = rawkey_privkey_load(a->privkey_b64);
 		uint8_t want[RAWKEY_LEN], got[RAWKEY_LEN];
@@ -1373,25 +1415,50 @@ static bool keys_valid(const struct args *a)
 
 		if (!k)
 			return false;
+		have_pub = rawkey_pub_hash(k, got) == 0;
+		EVP_PKEY_free(k);
+		if (!have_pub)
+			return false;
+		rawkey_encode(got, own_pub);
 		/* a stated pubkey catches a privkey pasted from another node */
 		ok = !a->pubkey_b64 ||
 		     (rawkey_decode(a->pubkey_b64, want, "pubkey") == 0 &&
-		      rawkey_pub_hash(k, got) == 0 &&
 		      !memcmp(want, got, RAWKEY_LEN));
-		EVP_PKEY_free(k);
 		if (!ok) {
 			logmsg("uvpn: pubkey does not match privkey\n");
 			return false;
 		}
 	}
 	for (int i = 0; i < a->peer_count; i++) {
+		const struct peer_id *pe = &a->peers[i];
 		uint8_t pin[RAWKEY_LEN];
-		char where[96];
 
-		if (a->peers[i].has_fp)
-			continue;
-		snprintf(where, sizeof(where), "<peer> '%s'", a->peers[i].name);
-		if (rawkey_decode(a->peers[i].pubkey_b64, pin, where) < 0)
+		snprintf(where, sizeof(where), "<peer> '%s'", pe->name);
+		if (!pe->has_fp) {
+			if (rawkey_decode(pe->pubkey_b64, pin, where) < 0)
+				return false;
+			/* our privkey handed out as our pubkey */
+			if (a->privkey_b64 &&
+			    !strcmp(pe->pubkey_b64, a->privkey_b64)) {
+				logmsg("uvpn: %s: the pubkey is our privkey\n",
+				       where);
+				return false;
+			}
+		}
+		if (tc_mixed_up(a, pe->tls_crypt_file, have_pub ? own_pub : NULL,
+				where))
+			return false;
+	}
+	if (tc_mixed_up(a, a->tls_crypt_file, have_pub ? own_pub : NULL,
+			"tls-crypt"))
+		return false;
+	for (int i = 0; i < a->pull_count; i++) {
+		const struct conn_creds *cc = &a->pulls[i];
+
+		snprintf(where, sizeof(where), "<pull> '%s'",
+			 cc->name ? cc->name : cc->remotes[0].host);
+		if (tc_mixed_up(a, cc->tls_crypt, have_pub ? own_pub : NULL,
+				where))
 			return false;
 	}
 	return true;

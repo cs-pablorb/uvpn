@@ -36,6 +36,11 @@ int rawkey_decode(const char *b64, uint8_t out[RAWKEY_LEN], const char *where);
 /* Encode @in as its 44-character value into @out (NUL-terminated) */
 void rawkey_encode(const uint8_t in[RAWKEY_LEN], char out[RAWKEY_B64_LEN + 1]);
 
+/* If @b64 is base64 of RAWKEY_LEN bytes in any spelling, write the one
+ * spelling those bytes encode to into @out.  Returns 0, or -1 (silently)
+ * if it is not. */
+int rawkey_canonical(const char *b64, char out[RAWKEY_B64_LEN + 1]);
+
 /* Rebuild the ML-DSA-65 key pair from @seed.  Returns a key the caller
  * owns, or NULL on error (logged). */
 EVP_PKEY *rawkey_from_seed(const uint8_t seed[RAWKEY_LEN]);

@@ -1067,6 +1067,77 @@ static void test_keys_valid_own_pubkey(void)
 	CHECK_LOG("pubkey: not a 44-character base64 key");
 }
 
+/* The 44-character values may not stand in for one another */
+static void test_keys_valid_mixups(void)
+{
+	struct args a;
+	const char *seed2 = "AQECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+#define BASE()                                                            \
+	do {                                                              \
+		a = (struct args){ .privkey_b64 = SEED_00,                \
+				   .tls_crypt_file = seed2,               \
+				   .peer_count = 1, .pull_count = 1 };    \
+		a.peers[0] = (struct peer_id){ .name = "b",               \
+					       .pubkey_b64 = PIN_OTHER }; \
+		a.pulls[0] = (struct conn_creds){ .name = "srv" };        \
+		unit_log_reset();                                         \
+	} while (0)
+
+	BASE();
+	CHECK(keys_valid(&a));
+
+	BASE();
+	a.tls_crypt_file = SEED_00;
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("tls-crypt: the tls-crypt key is our privkey");
+
+	/* the same bytes spelled another way (spare low bits set) */
+	BASE();
+	a.tls_crypt_file = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=";
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("tls-crypt: the tls-crypt key is our privkey");
+
+	/* our pubkey, derived even when not stated */
+	BASE();
+	a.tls_crypt_file = PIN_00;
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("tls-crypt: the tls-crypt key is our pubkey");
+
+	BASE();
+	a.tls_crypt_file = PIN_OTHER;
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("tls-crypt: the tls-crypt key is the pubkey of <peer> 'b'");
+
+	BASE();
+	a.peers[0].tls_crypt_file = SEED_00;
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("<peer> 'b': the tls-crypt key is our privkey");
+
+	BASE();
+	a.peers[0].tls_crypt_file = PIN_OTHER;
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("<peer> 'b': the tls-crypt key is the pubkey of <peer> 'b'");
+
+	BASE();
+	a.pulls[0].tls_crypt = PIN_00;
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("<pull> 'srv': the tls-crypt key is our pubkey");
+
+	BASE();
+	a.peers[0].pubkey_b64 = SEED_00;
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("<peer> 'b': the pubkey is our privkey");
+
+	/* without raw keys, a tls-crypt key may still not be a pin */
+	BASE();
+	a.privkey_b64 = NULL;
+	a.tls_crypt_file = PIN_OTHER;
+	CHECK(!keys_valid(&a));
+	CHECK_LOG("the tls-crypt key is the pubkey of <peer> 'b'");
+#undef BASE
+}
+
 static void test_tun_addrs(void)
 {
 	struct args a = { 0 };
@@ -1696,6 +1767,7 @@ int main(void)
 	RUN(test_slot_inbound);
 	RUN(test_keys_valid);
 	RUN(test_keys_valid_own_pubkey);
+	RUN(test_keys_valid_mixups);
 	RUN(test_links_wipe);
 	RUN(test_tun_addrs);
 	RUN(test_keep_config);

@@ -152,6 +152,23 @@ void rawkey_encode(const uint8_t in[RAWKEY_LEN], char out[RAWKEY_B64_LEN + 1])
 	EVP_EncodeBlock((unsigned char *)out, in, RAWKEY_LEN);
 }
 
+int rawkey_canonical(const char *b64, char out[RAWKEY_B64_LEN + 1])
+{
+	unsigned char *der = NULL;
+	int len = 0, ret = -1;
+
+	if (strlen(b64) == RAWKEY_B64_LEN && b64_decode(b64, &der, &len) == 0 &&
+	    len == RAWKEY_LEN) {
+		rawkey_encode(der, out);
+		ret = 0;
+	}
+	if (der) {
+		OPENSSL_cleanse(der, (size_t)len);
+		free(der);
+	}
+	return ret;
+}
+
 EVP_PKEY *rawkey_from_seed(const uint8_t seed[RAWKEY_LEN])
 {
 #ifndef UVPN_WOLFSSL

@@ -53,6 +53,25 @@ static void test_decode_refused(void)
 	}
 }
 
+static void test_canonical(void)
+{
+	char out[RAWKEY_B64_LEN + 1];
+
+	CHECK(rawkey_canonical(KAT_SEED, out) == 0 && !strcmp(out, KAT_SEED));
+	/* spare low bits set: the same bytes */
+	CHECK(rawkey_canonical("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=",
+			       out) == 0 &&
+	      !strcmp(out, KAT_SEED));
+	/* not 32 bytes, or not base64: refused without a word */
+	unit_log_reset();
+	CHECK(rawkey_canonical("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg==",
+			       out) < 0);
+	CHECK(rawkey_canonical("not base64 at all, but forty-four chars!!!!",
+			       out) < 0);
+	CHECK(rawkey_canonical("/etc/uvpn/tc.key", out) < 0);
+	CHECK(!unit_log_has("uvpn"));
+}
+
 static void test_reserved_tag(void)
 {
 	uint8_t out[RAWKEY_LEN];
@@ -183,6 +202,7 @@ int main(void)
 	RUN(test_encode_roundtrip);
 	RUN(test_decode_refused);
 	RUN(test_reserved_tag);
+	RUN(test_canonical);
 	/* the rest needs ML-DSA-65, which only OpenSSL builds have */
 #ifndef UVPN_WOLFSSL
 	RUN(test_kat);
