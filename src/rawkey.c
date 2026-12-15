@@ -275,3 +275,30 @@ out:
 	EVP_PKEY_free(pkey);
 	return rc;
 }
+
+/* ------------------------------------------------------------------ */
+/* --pubkey                                                             */
+/* ------------------------------------------------------------------ */
+
+int rawkey_pubkey_main(void)
+{
+	char priv[RAWKEY_B64_LEN + 2], pub[RAWKEY_B64_LEN + 1];
+	uint8_t hash[RAWKEY_LEN];
+	EVP_PKEY *pkey = NULL;
+	int rc = 1;
+
+	if (cli_read_value("privkey", priv, sizeof(priv)) < 0) {
+		logmsg("uvpn: --pubkey: expected a privkey (44 base64 characters) on stdin\n");
+		goto out;
+	}
+	pkey = rawkey_privkey_load(priv);
+	if (!pkey || rawkey_pub_hash(pkey, hash) < 0)
+		goto out;
+	rawkey_encode(hash, pub);
+	printf("%s\n", pub);
+	rc = 0;
+out:
+	OPENSSL_cleanse(priv, sizeof(priv));
+	EVP_PKEY_free(pkey);
+	return rc;
+}

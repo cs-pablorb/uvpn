@@ -2353,6 +2353,8 @@ int uvpn_main(int argc, char **argv)
 	 * before any device/socket setup. */
 	if (argc == 2 && !strcmp(argv[1], "--genkey"))
 		return rawkey_genkey_main();
+	if (argc == 2 && !strcmp(argv[1], "--pubkey"))
+		return rawkey_pubkey_main();
 	if (argc == 2 && !strcmp(argv[1], "--genkey-tls-crypt"))
 		return tls_wrap_genkey_main();
 	if (argc == 2 && !strcmp(argv[1], "--tls-crypt-export"))

@@ -131,6 +131,50 @@ static void test_old_ed25519(void)
 	EVP_PKEY_CTX_free(ctx);
 }
 
+/* --pubkey prints the pin of the key on stdin, given alone or as the
+ * line --genkey prints */
+static void test_pubkey(void)
+{
+	int ret;
+	const char *out;
+
+	unit_set_stdin(KAT_SEED "\n");
+	out = unit_capture_stdout(rawkey_pubkey_main, &ret);
+	CHECK(ret == 0 && !strcmp(out, KAT_PUB "\n"));
+
+	unit_set_stdin("privkey " KAT_SEED "\npubkey whatever\n");
+	out = unit_capture_stdout(rawkey_pubkey_main, &ret);
+	CHECK(ret == 0 && !strcmp(out, KAT_PUB "\n"));
+
+	unit_set_stdin("pubkey " KAT_SEED "\n");
+	unit_log_reset();
+	out = unit_capture_stdout(rawkey_pubkey_main, &ret);
+	CHECK(ret != 0 && !out[0]);
+	CHECK_LOG("expected a privkey");
+
+	unit_set_stdin("privkey AAAA\n");
+	unit_log_reset();
+	out = unit_capture_stdout(rawkey_pubkey_main, &ret);
+	CHECK(ret != 0 && !out[0]);
+	CHECK_LOG("privkey: not a 44-character base64 key");
+}
+
+/* --genkey prints a seed and the pin --pubkey derives from it */
+static void test_genkey(void)
+{
+	char priv[64], pub[64], line[128];
+	int ret;
+	const char *out = unit_capture_stdout(rawkey_genkey_main, &ret);
+
+	CHECK(ret == 0);
+	CHECK(sscanf(out, "privkey %63s\npubkey %63s", priv, pub) == 2);
+	CHECK(strlen(priv) == RAWKEY_B64_LEN && strlen(pub) == RAWKEY_B64_LEN);
+	snprintf(line, sizeof(line), "privkey %s\n", priv);
+	unit_set_stdin(line);
+	out = unit_capture_stdout(rawkey_pubkey_main, &ret);
+	CHECK(ret == 0 && !strncmp(out, pub, RAWKEY_B64_LEN));
+}
+
 #endif
 
 int main(void)
@@ -144,6 +188,8 @@ int main(void)
 	RUN(test_kat);
 	RUN(test_seed_deterministic);
 	RUN(test_old_ed25519);
+	RUN(test_pubkey);
+	RUN(test_genkey);
 #endif
 	return unit_done();
 }

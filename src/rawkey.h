@@ -61,4 +61,9 @@ int rawkey_cert_pubkey_matches(X509 *cert, const char *peer_pubkey_b64);
  * Returns 0 on success, 1 on error. */
 int rawkey_genkey_main(void);
 
+/* One-shot --pubkey: read a privkey from stdin (alone or as a "privkey
+ * <value>" line) and print the pubkey value peers pin for it.
+ * Returns 0 on success, 1 on error. */
+int rawkey_pubkey_main(void);
+
 #endif /* UVPN_RAWKEY_H */

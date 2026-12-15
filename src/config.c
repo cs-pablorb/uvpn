@@ -150,6 +150,8 @@ void usage(const char *prog)
 		"  --genkey                    print a fresh ML-DSA-65 key as\n"
 		"                              'privkey'/'pubkey' config directives\n"
 		"                              and exit\n"
+		"  --pubkey                    read a privkey on stdin and print\n"
+		"                              the pubkey peers pin for it\n"
 		"  --genkey-tls-crypt          print a fresh tls-crypt key, as a\n"
 		"                              32-byte seed in a 'tls-crypt BASE64'\n"
 		"                              config directive, and exit\n"
