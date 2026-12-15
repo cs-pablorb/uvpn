@@ -28,6 +28,10 @@
  */
 #define TLS_CRYPT_V2_MAX_WKC_LEN 1024
 
+/* A tls-crypt key may be given as a seed of this many bytes, from which
+ * the static key is derived */
+#define TLS_CRYPT_SEED_LEN 32
+
 struct tls_wrap_key {
 	uint8_t ka_enc[32]; /* HMAC key for outgoing (wrapping)   */
 	uint8_t ke_enc[32]; /* cipher key for outgoing            */
@@ -77,7 +81,8 @@ int tls_wrap_key_load_both_mem(const char *data,
  * tls_wrap_key_load_both_auto - load from the "tls-crypt PARAM" argument.
  *
  * Tries to open PARAM as a key file; if that open fails, parses PARAM as a
- * base64-encoded key (either the static-key file text or the raw key bytes).
+ * base64-encoded key: the static-key file text, the raw key bytes, or a
+ * TLS_CRYPT_SEED_LEN-byte seed expanded into the key with HKDF-SHA256.
  * Fills both directional views like tls_wrap_key_load_both.
  *
  * Returns 0 on success, -1 on error.

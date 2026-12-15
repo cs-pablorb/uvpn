@@ -79,6 +79,7 @@ unit_tests = {
     'main'     : uvpn_sources,
     'reliable' : ['src/reliable.c', 'src/log.c'],
     'session'  : uvpn_sources,
+    'tls_wrap' : ['src/tls_wrap.c', 'src/log.c'],
 }
 foreach name, srcs : unit_tests
     covered = name == 'config' ? [] : ['src/@0@.c'.format(name)]

@@ -166,11 +166,15 @@ static int b64_decode(const char *b64, uint8_t *out, size_t outcap,
 	return 0;
 }
 
+static int seed_expand(const uint8_t seed[TLS_CRYPT_SEED_LEN],
+		       uint8_t out[256]);
+
 /*
  * Parse a tls-crypt key given as the "tls-crypt PARAM" argument: try to open
  * PARAM as a file first, and only if that open fails treat PARAM as a
- * base64-encoded key.  The base64 may encode either the static-key file text
- * (e.g. "base64 ta.key") or the raw key bytes; both are accepted.
+ * base64-encoded key.  The base64 may encode the static-key file text
+ * (e.g. "base64 ta.key"), the raw key bytes, or a 32-byte seed the key is
+ * derived from.
  * Returns 0 on success, -1 on error.
  */
 static int key_param_parse(const char *param, uint8_t raw[512])
@@ -199,6 +203,16 @@ static int key_param_parse(const char *param, uint8_t raw[512])
 	/* base64 of the static-key file text (PEM/hex wrapper). */
 	if (strstr((const char *)dec, "-----BEGIN OpenVPN Static key"))
 		return key_data_parse((const char *)dec, raw);
+
+	/* a seed, expanded into the first 256 bytes of a static key */
+	if (declen == TLS_CRYPT_SEED_LEN) {
+		int ret;
+
+		memset(raw, 0, 512);
+		ret = seed_expand(dec, raw);
+		OPENSSL_cleanse(dec, declen);
+		return ret;
+	}
 
 	/* base64 of the raw key bytes (key_split uses the first 256). */
 	if (declen >= 256 && declen <= 512) {
@@ -537,11 +551,50 @@ static int hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *data1,
 	}
 
 	unsigned int outlen = 32;
+	int ret = HMAC(EVP_sha256(), key, (int)klen, buf, n, out, &outlen) ?
+			  0 :
+			  -1;
 
-	return HMAC(EVP_sha256(), key, (int)klen, buf, n, out, &outlen) ? 0 :
-									 -1;
+	/* the input may be key material (a tls-crypt seed being expanded) */
+	OPENSSL_cleanse(buf, n);
+	return ret;
 }
 #endif
+
+/* ------------------------------------------------------------------ */
+/* tls-crypt seed                                                       */
+/* ------------------------------------------------------------------ */
+
+#define SEED_INFO "uvpn tls-crypt v1 key"
+
+/*
+ * Expand a seed into a 256-byte static key with HKDF-SHA256 (RFC 5869):
+ * empty salt, info SEED_INFO.  Returns 0 or -1.
+ */
+static int seed_expand(const uint8_t seed[TLS_CRYPT_SEED_LEN],
+		       uint8_t out[256])
+{
+	static const uint8_t zero_salt[32];
+	uint8_t prk[32], t[32];
+	int ret = -1;
+
+	if (hmac_sha256(zero_salt, sizeof(zero_salt), seed, TLS_CRYPT_SEED_LEN,
+			NULL, 0, NULL, 0, prk) < 0)
+		goto out;
+	for (uint8_t i = 1; i <= 256 / 32; i++) {
+		if (hmac_sha256(prk, sizeof(prk), i > 1 ? t : NULL,
+				i > 1 ? sizeof(t) : 0,
+				(const uint8_t *)SEED_INFO, strlen(SEED_INFO),
+				&i, 1, t) < 0)
+			goto out;
+		memcpy(out + (i - 1) * 32, t, 32);
+	}
+	ret = 0;
+out:
+	OPENSSL_cleanse(prk, sizeof(prk));
+	OPENSSL_cleanse(t, sizeof(t));
+	return ret;
+}
 
 /* ------------------------------------------------------------------ */
 /* Wrap / unwrap                                                        */
