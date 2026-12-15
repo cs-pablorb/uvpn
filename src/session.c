@@ -1951,6 +1951,47 @@ static int verify_peer_ca_cb(int preverify_ok, X509_STORE_CTX *ctx)
 /* TLS peer raw public-key verification callback (WireGuard-style)       */
 /* ------------------------------------------------------------------ */
 
+/* Adopt <peer> @pe as this session's identity */
+static void peer_entry_adopt(struct session *sess, const struct peer_id *pe)
+{
+	snprintf(sess->matched_peer_name, sizeof(sess->matched_peer_name),
+		 "%s", pe->name);
+}
+
+#ifndef UVPN_WOLFSSL /* RFC 7250 raw public keys: OpenSSL only */
+/*
+ * Accept the peer's raw public key @rpk if it is ML-DSA-65 and its hash is
+ * pinned by a configured <peer>, and adopt that peer.  The algorithm is
+ * checked first: a pin alone does not show which algorithm is behind it.
+ * Returns 1 if accepted, else 0 (logged).
+ */
+static int peer_entry_accept_rpk(struct session *sess, EVP_PKEY *rpk)
+{
+	uint8_t hash[RAWKEY_LEN];
+
+	if (!EVP_PKEY_is_a(rpk, "ML-DSA-65")) {
+		plogmsg(sess->peer_name, "peer presented a raw key that is not ML-DSA-65\n");
+		return 0;
+	}
+	if (rawkey_pub_hash(rpk, hash) < 0)
+		return 0;
+	for (int i = 0; sess->cfg.peer_count && i < *sess->cfg.peer_count;
+	     i++) {
+		const struct peer_id *pe = &sess->cfg.peers[i];
+		uint8_t pin[RAWKEY_LEN];
+
+		if (pe->has_fp ||
+		    rawkey_decode(pe->pubkey_b64, pin, pe->name) < 0 ||
+		    CRYPTO_memcmp(hash, pin, RAWKEY_LEN))
+			continue;
+		peer_entry_adopt(sess, pe);
+		return 1;
+	}
+	plogmsg(sess->peer_name, "peer matches no configured <peer>\n");
+	return 0;
+}
+#endif
+
 /*
  * Accept the peer's leaf @cert if it matches ANY configured <peer> — by its
  * public key or its certificate fingerprint — and adopt that peer's name as
@@ -1975,8 +2016,7 @@ static int peer_entry_accept(struct session *sess, X509 *cert)
 
 		if (!ok)
 			continue;
-		snprintf(sess->matched_peer_name,
-			 sizeof(sess->matched_peer_name), "%s", pe->name);
+		peer_entry_adopt(sess, pe);
 		if (pe->has_fp) {
 			memcpy(sess->matched_fp, digest, 32);
 			sess->matched_fp_set = true;
@@ -1988,13 +2028,14 @@ static int peer_entry_accept(struct session *sess, X509 *cert)
 	return 0;
 }
 
+/*
+ * The verdict is ours alone: OpenSSL reports a raw key as untrusted
+ * (@preverify_ok is 0), so accept only on a <peer> match, and refuse a
+ * peer that presented neither a raw key nor a certificate.
+ */
 static int verify_peer_entry_cb(int preverify_ok __attribute__((unused)),
 				X509_STORE_CTX *ctx)
 {
-	/* We only care about the leaf certificate (depth 0) */
-	if (X509_STORE_CTX_get_error_depth(ctx) != 0)
-		return 1;
-
 	SSL *ssl = X509_STORE_CTX_get_ex_data(
 		ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
 	SSL_CTX *ssl_ctx = SSL_get_SSL_CTX(ssl);
@@ -2002,6 +2043,15 @@ static int verify_peer_entry_cb(int preverify_ok __attribute__((unused)),
 
 	if (!sess)
 		return 0;
+#ifndef UVPN_WOLFSSL
+	EVP_PKEY *rpk = X509_STORE_CTX_get0_rpk(ctx);
+
+	if (rpk)
+		return peer_entry_accept_rpk(sess, rpk);
+#endif
+	/* We only care about the leaf certificate (depth 0) */
+	if (X509_STORE_CTX_get_error_depth(ctx) != 0)
+		return 1;
 
 	return peer_entry_accept(sess, X509_STORE_CTX_get_current_cert(ctx));
 }
@@ -2068,26 +2118,17 @@ static int use_ca_inline(SSL_CTX *ctx, const char *pem)
 	return 0;
 }
 
-/* Raw-key mode: wrap our ML-DSA-65 key pair in an in-memory self-signed
- * certificate and load it as this context's TLS credentials.  The cert's
- * CN is cosmetic — the peer identifies us by our public key, under its own
- * local <peer> name — so a fixed label is used.
+/* Raw-key mode: load our ML-DSA-65 key alone; it is presented as an
+ * RFC 7250 raw public key, with no certificate around it.
  */
 static int use_rawkey(SSL_CTX *ctx, const struct session_cfg *cfg)
 {
 	EVP_PKEY *pkey = rawkey_privkey_load(cfg->privkey_b64);
+	int ok = pkey && SSL_CTX_use_PrivateKey(ctx, pkey) == 1;
 
-	if (!pkey)
-		return -1;
-
-	X509 *cert = rawkey_self_signed_cert(pkey, "uvpn");
-	int ok = cert && SSL_CTX_use_certificate(ctx, cert) == 1 &&
-		 SSL_CTX_use_PrivateKey(ctx, pkey) == 1;
-
-	X509_free(cert);
-	EVP_PKEY_free(pkey); /* SSL_CTX_use_* took their own references */
+	EVP_PKEY_free(pkey); /* the context took its own reference */
 	if (!ok) {
-		logmsg("rawkey: failed to install in-memory certificate\n");
+		logmsg("rawkey: failed to load the private key\n");
 		ERR_print_errors_fp(stderr);
 		return -1;
 	}
@@ -2105,6 +2146,38 @@ static int use_rawkey(SSL_CTX *ctx, const struct session_cfg *cfg)
  * to both BIOs: SSL_free releases them (sess->bio_* are only valid
  * while sess->ssl is alive).
  */
+/*
+ * A mesh session presents a raw public key when we have one, else our
+ * certificate, and takes either from the peer: its <peer> decides.  The
+ * two extensions name what the client sends and what the server sends,
+ * so which one carries our own type depends on the role: set per SSL,
+ * as a simultaneous open may swap it.
+ */
+static int set_mesh_cert_types(SSL *ssl, bool rawkey, bool initiator)
+{
+#ifndef UVPN_WOLFSSL
+	static const unsigned char either[] = { TLSEXT_cert_type_rpk,
+						TLSEXT_cert_type_x509 };
+	const unsigned char ours[] = { rawkey ? TLSEXT_cert_type_rpk :
+						TLSEXT_cert_type_x509 };
+	const unsigned char *client = initiator ? ours : either;
+	const unsigned char *server = initiator ? either : ours;
+	size_t client_len = initiator ? sizeof(ours) : sizeof(either);
+	size_t server_len = initiator ? sizeof(either) : sizeof(ours);
+
+	if (SSL_set1_client_cert_type(ssl, client, client_len) != 1 ||
+	    SSL_set1_server_cert_type(ssl, server, server_len) != 1) {
+		ERR_print_errors_fp(stderr);
+		return -1;
+	}
+#else
+	(void)ssl;
+	(void)rawkey;
+	(void)initiator;
+#endif
+	return 0;
+}
+
 static int session_ssl_new(struct session *sess)
 {
 	if (sess->ssl) {
@@ -2131,6 +2204,10 @@ static int session_ssl_new(struct session *sess)
 	else
 		SSL_set_accept_state(sess->ssl);
 
+	if (sess->cfg.peer_count && *sess->cfg.peer_count > 0 &&
+	    set_mesh_cert_types(sess->ssl, sess->rawkey_mode,
+				sess->cfg.is_initiator) < 0)
+		return -1;
 	return 0;
 }
 

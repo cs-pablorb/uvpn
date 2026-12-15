@@ -34,11 +34,29 @@ static char *pin_of(EVP_PKEY *k)
 	return b64;
 }
 
+/* A self-signed certificate of @k, CN @cn */
+static X509 *self_signed(EVP_PKEY *k, const char *cn)
+{
+	X509 *x = X509_new();
+	X509_NAME *name = x ? X509_get_subject_name(x) : NULL;
+
+	if (!name || !X509_set_version(x, 2) ||
+	    !ASN1_INTEGER_set(X509_get_serialNumber(x), 1) ||
+	    !X509_gmtime_adj(X509_getm_notBefore(x), 0) ||
+	    !X509_gmtime_adj(X509_getm_notAfter(x), 3600) ||
+	    !X509_set_pubkey(x, k) ||
+	    !X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+					(const unsigned char *)cn, -1, -1, 0) ||
+	    !X509_set_issuer_name(x, name) || !X509_sign(x, k, NULL))
+		exit(2);
+	return x;
+}
+
 /* A self-signed certificate of a fresh key (in @key, if not NULL) */
 static X509 *new_cert(const char *cn, EVP_PKEY **key)
 {
 	EVP_PKEY *k = new_key();
-	X509 *x = k ? rawkey_self_signed_cert(k, cn) : NULL;
+	X509 *x = k ? self_signed(k, cn) : NULL;
 
 	if (!x)
 		exit(2);
@@ -155,6 +173,246 @@ static void test_peer_entry_accept(void)
 	free(raw_pub);
 	free(b_pub);
 }
+
+#ifndef UVPN_WOLFSSL /* RFC 7250 raw public keys: OpenSSL only */
+/* A fresh Ed25519 key, the algorithm of older uvpn raw keys */
+static EVP_PKEY *new_ed25519(void)
+{
+	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
+	EVP_PKEY *k = NULL;
+
+	if (!ctx || EVP_PKEY_keygen_init(ctx) <= 0 ||
+	    EVP_PKEY_keygen(ctx, &k) <= 0)
+		exit(2);
+	EVP_PKEY_CTX_free(ctx);
+	return k;
+}
+
+static void test_peer_entry_accept_rpk(void)
+{
+	EVP_PKEY *k = new_key(), *other = new_key(), *ed = new_ed25519();
+	char *k_pub = pin_of(k), *ed_pub = pin_of(ed);
+	struct peer_id peers[3] = {
+		{ .name = "by-fp", .has_fp = true },
+		{ .name = "raw", .pubkey_b64 = k_pub },
+		{ .name = "old", .pubkey_b64 = ed_pub },
+	};
+	int count = 3;
+	struct session *s = new_session(peers, &count);
+
+	CHECK(peer_entry_accept_rpk(s, k) == 1);
+	CHECK(!strcmp(s->matched_peer_name, "raw"));
+	free(s);
+
+	s = new_session(peers, &count);
+	unit_log_reset();
+	CHECK(peer_entry_accept_rpk(s, other) == 0);
+	CHECK(!s->matched_peer_name[0]);
+	CHECK_LOG("test: peer matches no configured <peer>");
+	free(s);
+
+	/* pinned, but not ML-DSA-65 */
+	s = new_session(peers, &count);
+	unit_log_reset();
+	CHECK(peer_entry_accept_rpk(s, ed) == 0);
+	CHECK(!s->matched_peer_name[0]);
+	CHECK_LOG("test: peer presented a raw key that is not ML-DSA-65");
+	free(s);
+
+	EVP_PKEY_free(k);
+	EVP_PKEY_free(other);
+	EVP_PKEY_free(ed);
+	free(k_pub);
+	free(ed_pub);
+}
+
+/* One end of an in-memory mesh handshake */
+struct hs_end {
+	struct session *sess;
+	SSL_CTX *ctx;
+	SSL *ssl;
+};
+
+/*
+ * Set up @e as a mesh node trusting @peers: presenting @key as a raw key
+ * when @cert is NULL, else @cert with @key.
+ */
+static void hs_end_init(struct hs_end *e, const char *name, EVP_PKEY *key,
+			X509 *cert, const struct peer_id *peers,
+			const int *count, bool initiator)
+{
+	e->sess = new_session(peers, count);
+	snprintf(e->sess->peer_name, sizeof(e->sess->peer_name), "%s", name);
+	e->sess->rawkey_mode = !cert;
+	e->sess->cfg.is_initiator = initiator;
+	e->ctx = SSL_CTX_new(TLS_method());
+	if (!e->ctx || !SSL_CTX_set_min_proto_version(e->ctx, TLS1_3_VERSION) ||
+	    (cert && SSL_CTX_use_certificate(e->ctx, cert) != 1) ||
+	    SSL_CTX_use_PrivateKey(e->ctx, key) != 1)
+		exit(2);
+	if (g_ssl_ctx_idx < 0)
+		g_ssl_ctx_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL,
+							 NULL);
+	SSL_CTX_set_ex_data(e->ctx, g_ssl_ctx_idx, e->sess);
+	SSL_CTX_set_verify(e->ctx,
+			   SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+			   verify_peer_entry_cb);
+	e->ssl = SSL_new(e->ctx);
+	if (!e->ssl)
+		exit(2);
+	if (initiator)
+		SSL_set_connect_state(e->ssl);
+	else
+		SSL_set_accept_state(e->ssl);
+	if (set_mesh_cert_types(e->ssl, !cert, initiator) < 0)
+		exit(2);
+}
+
+static void hs_end_free(struct hs_end *e)
+{
+	SSL_free(e->ssl);
+	SSL_CTX_free(e->ctx);
+	free(e->sess);
+}
+
+/* Run the handshake between @a and @b over memory BIOs: 1 if both ends
+ * complete it, else 0 */
+static int hs_run(struct hs_end *a, struct hs_end *b)
+{
+	BIO *a_to_b = BIO_new(BIO_s_mem()), *b_to_a = BIO_new(BIO_s_mem());
+	int done_a = 0, done_b = 0;
+
+	BIO_up_ref(a_to_b);
+	BIO_up_ref(b_to_a);
+	SSL_set_bio(a->ssl, b_to_a, a_to_b);
+	SSL_set_bio(b->ssl, a_to_b, b_to_a);
+	for (int i = 0; i < 20 && !(done_a && done_b); i++) {
+		int ra = done_a ? 1 : SSL_do_handshake(a->ssl);
+		int rb = done_b ? 1 : SSL_do_handshake(b->ssl);
+
+		done_a = ra == 1;
+		done_b = rb == 1;
+		if ((ra <= 0 && SSL_get_error(a->ssl, ra) == SSL_ERROR_SSL) ||
+		    (rb <= 0 && SSL_get_error(b->ssl, rb) == SSL_ERROR_SSL))
+			break;
+	}
+	ERR_clear_error();
+	return done_a && done_b;
+}
+
+/* Did @e's peer sign its handshake with ML-DSA-65? */
+static bool peer_signed_mldsa65(const struct hs_end *e)
+{
+	const char *name = NULL;
+
+	return SSL_get0_peer_signature_name(e->ssl, &name) == 1 && name &&
+	       !strcmp(name, "mldsa65");
+}
+
+static void test_rawkey_handshake(void)
+{
+	EVP_PKEY *ka = new_key(), *kb = new_key(), *kx = new_key();
+	X509 *cx = self_signed(kx, "x509-node");
+	char *pa = pin_of(ka), *pb = pin_of(kb), *px = pin_of(kx);
+	struct peer_id a_peers[2] = {
+		{ .name = "node-b", .pubkey_b64 = pb },
+		{ .name = "node-x", .has_fp = true },
+	};
+	struct peer_id b_peers[1] = { { .name = "node-a", .pubkey_b64 = pa } };
+	struct peer_id x_peers[1] = { { .name = "node-a", .pubkey_b64 = pa } };
+	int two = 2, one = 1;
+	struct hs_end a, b;
+
+	fingerprint(cx, a_peers[1].fp);
+
+	/* raw key both ways: RFC 7250 in both directions */
+	hs_end_init(&a, "a", ka, NULL, a_peers, &two, false);
+	hs_end_init(&b, "b", kb, NULL, b_peers, &one, true);
+	CHECK(hs_run(&b, &a));
+	CHECK(SSL_get_negotiated_client_cert_type(a.ssl) == TLSEXT_cert_type_rpk);
+	CHECK(SSL_get_negotiated_server_cert_type(a.ssl) == TLSEXT_cert_type_rpk);
+	CHECK(peer_signed_mldsa65(&a) && peer_signed_mldsa65(&b));
+	CHECK(!strcmp(a.sess->matched_peer_name, "node-b"));
+	CHECK(!strcmp(b.sess->matched_peer_name, "node-a"));
+	hs_end_free(&a);
+	hs_end_free(&b);
+
+	/* the same with the roles swapped */
+	hs_end_init(&a, "a", ka, NULL, a_peers, &two, true);
+	hs_end_init(&b, "b", kb, NULL, b_peers, &one, false);
+	CHECK(hs_run(&a, &b));
+	CHECK(SSL_get_negotiated_client_cert_type(b.ssl) == TLSEXT_cert_type_rpk);
+	CHECK(SSL_get_negotiated_server_cert_type(b.ssl) == TLSEXT_cert_type_rpk);
+	hs_end_free(&a);
+	hs_end_free(&b);
+
+	/* a certificate node and a raw-key node, each in its own form */
+	hs_end_init(&a, "a", ka, NULL, a_peers, &two, false);
+	hs_end_init(&b, "x", kx, cx, x_peers, &one, true);
+	CHECK(hs_run(&b, &a));
+	CHECK(SSL_get_negotiated_client_cert_type(a.ssl) == TLSEXT_cert_type_x509);
+	CHECK(SSL_get_negotiated_server_cert_type(a.ssl) == TLSEXT_cert_type_rpk);
+	CHECK(!strcmp(a.sess->matched_peer_name, "node-x"));
+	CHECK(!strcmp(b.sess->matched_peer_name, "node-a"));
+	hs_end_free(&a);
+	hs_end_free(&b);
+
+	/* the same with the raw-key node initiating */
+	hs_end_init(&a, "a", ka, NULL, a_peers, &two, true);
+	hs_end_init(&b, "x", kx, cx, x_peers, &one, false);
+	CHECK(hs_run(&a, &b));
+	CHECK(SSL_get_negotiated_client_cert_type(b.ssl) == TLSEXT_cert_type_rpk);
+	CHECK(SSL_get_negotiated_server_cert_type(b.ssl) == TLSEXT_cert_type_x509);
+	CHECK(!strcmp(a.sess->matched_peer_name, "node-x"));
+	CHECK(!strcmp(b.sess->matched_peer_name, "node-a"));
+	hs_end_free(&a);
+	hs_end_free(&b);
+
+	/* an unpinned raw key is refused */
+	b_peers[0].pubkey_b64 = px;
+	hs_end_init(&a, "a", ka, NULL, a_peers, &two, false);
+	hs_end_init(&b, "b", kb, NULL, b_peers, &one, true);
+	unit_log_reset();
+	CHECK(!hs_run(&b, &a));
+	CHECK_LOG("b: peer matches no configured <peer>");
+	hs_end_free(&a);
+	hs_end_free(&b);
+	b_peers[0].pubkey_b64 = pa;
+
+	X509_free(cx);
+	EVP_PKEY_free(ka);
+	EVP_PKEY_free(kb);
+	EVP_PKEY_free(kx);
+	free(pa);
+	free(pb);
+	free(px);
+}
+
+/* A raw key whose hash is pinned is still refused unless ML-DSA-65 */
+static void test_rawkey_handshake_algorithm(void)
+{
+	EVP_PKEY *ka = new_key(), *ed = new_ed25519();
+	char *pa = pin_of(ka), *ped = pin_of(ed);
+	struct peer_id a_peers[1] = { { .name = "old", .pubkey_b64 = ped } };
+	struct peer_id e_peers[1] = { { .name = "node-a", .pubkey_b64 = pa } };
+	int one = 1;
+	struct hs_end a, e;
+
+	hs_end_init(&a, "a", ka, NULL, a_peers, &one, false);
+	hs_end_init(&e, "e", ed, NULL, e_peers, &one, true);
+	unit_log_reset();
+	CHECK(!hs_run(&e, &a));
+	CHECK_LOG("a: peer presented a raw key that is not ML-DSA-65");
+	CHECK(!a.sess->matched_peer_name[0]);
+	hs_end_free(&a);
+	hs_end_free(&e);
+	EVP_PKEY_free(ka);
+	EVP_PKEY_free(ed);
+	free(pa);
+	free(ped);
+}
+
+#endif
 
 static struct peer_id pin_peers[3] = {
 	{ .name = "pinned", .vpn_ip4 = "10.0.0.2", .vpn_ip6 = "fd00::2" },
@@ -279,6 +537,11 @@ int main(void)
 
 	if (probe) {
 		RUN(test_peer_entry_accept);
+#ifndef UVPN_WOLFSSL
+		RUN(test_peer_entry_accept_rpk);
+		RUN(test_rawkey_handshake);
+		RUN(test_rawkey_handshake_algorithm);
+#endif
 	} else {
 		printf("SKIP: the tests making keys (no ML-DSA-65)\n");
 	}

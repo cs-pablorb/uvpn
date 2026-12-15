@@ -220,34 +220,8 @@ EVP_PKEY *rawkey_privkey_load(const char *b64)
 }
 
 /* ------------------------------------------------------------------ */
-/* In-memory self-signed certificate                                    */
+/* Certificate keys                                                     */
 /* ------------------------------------------------------------------ */
-
-X509 *rawkey_self_signed_cert(EVP_PKEY *pkey, const char *cn)
-{
-	X509 *x = X509_new();
-
-	if (!x)
-		return NULL;
-
-	X509_NAME *name = X509_get_subject_name(x);
-
-	X509_set_version(x, 2); /* v3 */
-	ASN1_INTEGER_set(X509_get_serialNumber(x), 1);
-	X509_gmtime_adj(X509_getm_notBefore(x), 0);
-	X509_gmtime_adj(X509_getm_notAfter(x), (long)60 * 60 * 24 * 3650);
-	X509_set_pubkey(x, pkey);
-	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-				   (const unsigned char *)cn, -1, -1, 0);
-	X509_set_issuer_name(x, name); /* self-signed: issuer == subject */
-
-	/* ML-DSA signs the message itself: X509_sign takes no digest */
-	if (!X509_sign(x, pkey, NULL)) {
-		X509_free(x);
-		return NULL;
-	}
-	return x;
-}
 
 int rawkey_cert_pubkey_matches(X509 *cert, const char *peer_pubkey_b64)
 {

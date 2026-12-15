@@ -1435,6 +1435,11 @@ static bool keys_valid(const struct args *a)
 
 		snprintf(where, sizeof(where), "<peer> '%s'", pe->name);
 		if (!pe->has_fp) {
+#ifdef UVPN_WOLFSSL
+			logmsg("uvpn: %s: raw keys need a build with OpenSSL\n",
+			       where);
+			return false;
+#endif
 			if (rawkey_decode(pe->pubkey_b64, pin, where) < 0)
 				return false;
 			/* our privkey handed out as our pubkey */

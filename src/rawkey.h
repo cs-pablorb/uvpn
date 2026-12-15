@@ -5,10 +5,9 @@
  * Instead of X.509 certificate files, a node may authenticate with a raw
  * ML-DSA-65 key given in the config (privkey), and trust peers by the
  * hash of their public key (<peer> blocks).  The OpenVPN-compatible
- * control channel is still TLS, so each node wraps its key pair in an
- * in-memory self-signed certificate; trust is decided by pinning the
- * peer's presented public key rather than validating a chain.  See
- * session.c.
+ * control channel is still TLS: the key is presented as an RFC 7250 raw
+ * public key, and trust is decided by pinning it rather than validating
+ * a chain.  See session.c.
  *
  * A private key is the 32-byte FIPS 204 key-generation seed; a public
  * key is referred to by the SHA-256 of its DER SubjectPublicKeyInfo.
@@ -52,10 +51,6 @@ EVP_PKEY *rawkey_privkey_load(const char *b64);
 /* The value peers pin for @pkey: SHA-256 of its DER SubjectPublicKeyInfo.
  * Returns 0 or -1. */
 int rawkey_pub_hash(EVP_PKEY *pkey, uint8_t out[RAWKEY_LEN]);
-
-/* Build an in-memory self-signed X.509 carrying @pkey, with subject and
- * issuer CN = @cn.  Returns an owned X509 (X509_free), or NULL on error. */
-X509 *rawkey_self_signed_cert(EVP_PKEY *pkey, const char *cn);
 
 /* Is @cert's public key the one pinned by @peer_pubkey_b64?  Returns 1 on
  * match, 0 on mismatch, -1 if @peer_pubkey_b64 is not a valid value. */
