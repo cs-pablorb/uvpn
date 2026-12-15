@@ -32,6 +32,10 @@
 #      rejected too, the address being held by A.  A<->B stays up.
 #   7. reload: D comes back with an address of its own; B reloads with
 #      node-D pinned to another key, and drops D's session only
+#   8. handshake burst: rogue nodes with unknown keys on six more hosts
+#      keep starting full handshakes with B, each one an ML-DSA-65
+#      signature for B; B rejects them all while A<->B keeps passing
+#      traffic and stays up
 #
 # Runs UNPRIVILEGED (unshare -r -m -n); backend-independent (run under
 # LIBDCO_BACKEND=userspace too).
@@ -79,6 +83,9 @@ declare -A NAME=(      [A]=node-A       [B]=node-B       [R]=node-R
 # VPN IP pins B holds for its peers ('vpn-ip' in the <peer> block)
 declare -A PIN=(       [A]=10.97.0.1    [M]=10.97.0.8 )
 declare -A PRIV=() PUB=() PID=() LOG=()
+# check 8: the rogue hosts, and their restart loops
+BURST_HOSTS=6 BURST_PER_HOST=3 BURST_SECS=12
+BURST_PIDS=()
 for n in "${ALL_NS[@]}"; do
     LOG[$n]="/tmp/uvpn-rawkey-$n-$$.log"
 done
@@ -88,10 +95,18 @@ cleanup() {
     for n in "${ALL_NS[@]}"; do
         [ -n "${PID[$n]:-}" ] && kill "${PID[$n]}" 2>/dev/null || true
     done
+    for p in "${BURST_PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+    for i in $(seq 1 "$BURST_HOSTS"); do
+        ip netns pids "uvpn-X$i" 2>/dev/null | xargs -r kill 2>/dev/null || true
+    done
     sleep 0.3
     for n in "${ALL_NS[@]}"; do
         ip netns del "uvpn-$n" 2>/dev/null || true
     done
+    for i in $(seq 1 "$BURST_HOSTS"); do
+        ip netns del "uvpn-X$i" 2>/dev/null || true
+    done
+    rm -f /tmp/uvpn-rawkey-X*-$$.*
     ip netns del "$SW_NS" 2>/dev/null || true
     rm -f /tmp/uvpn-rawkey-*-$$.conf
     if [ $rc -eq 0 ]; then
@@ -370,3 +385,75 @@ c=$(grep -Ec 'node-A: .*is up' "${LOG[B]}" || true)
 [ "$c" -eq 1 ] || { echo "[rawkey] ERROR: B's session with A bounced"; exit 1; }
 ping_ab 1 2 || { echo "[rawkey] ERROR: A<->B degraded after the reload"; exit 1; }
 echo "[rawkey] Reload dropped node-D only; A <-> B unaffected."
+
+# ------------------------------------------------------------------ #
+# 8. A burst of handshakes with unknown keys                          #
+# ------------------------------------------------------------------ #
+
+kill "${PID[D]}" 2>/dev/null || true; PID[D]=""
+echo "[rawkey] Rogue burst: $BURST_HOSTS hosts x $BURST_PER_HOST nodes, unknown keys, ${BURST_SECS}s..."
+for i in $(seq 1 "$BURST_HOSTS"); do
+    ns="uvpn-X$i"
+    ip netns add "$ns"
+    ip link add "vethX$i" type veth peer name "vethX$i-br"
+    ip link set "vethX$i" netns "$ns"
+    ip link set "vethX$i-br" netns "$SW_NS"
+    ip netns exec "$ns" ip addr add "192.168.97.$((30 + i))/24" dev "vethX$i"
+    ip netns exec "$ns" ip link set "vethX$i" up
+    ip netns exec "$ns" ip link set lo up
+    ip netns exec "$SW_NS" ip link set "vethX$i-br" master br0
+    ip netns exec "$SW_NS" ip link set "vethX$i-br" up
+    for j in $(seq 1 "$BURST_PER_HOST"); do
+        conf="/tmp/uvpn-rawkey-X$i-$j-$$.conf"
+        {
+            echo "port $((2000 + j))"
+            echo "proto $PROTO"
+            echo "dev tun$j"
+            echo "ifconfig 10.97.1.$((10 * i + j))"
+            echo "privkey $("$UVPN" --genkey | awk '/^privkey /{print $2}')"
+            echo "<peer>"
+            echo "name ${NAME[B]}"
+            echo "pubkey ${PUB[B]}"
+            echo "remote ${TRANSPORT[B]} $VPN_PORT"
+            echo "</peer>"
+            echo "tls-crypt $TC_GLOBAL"
+        } > "$conf"
+        chmod 600 "$conf"
+    done
+done
+
+rejected0=$(grep -c "matches no configured <peer>" "${LOG[B]}" || true)
+ups0=$(grep -Ec 'peer [0-9]+ .* is up' "${LOG[B]}" || true)
+for i in $(seq 1 "$BURST_HOSTS"); do
+    for j in $(seq 1 "$BURST_PER_HOST"); do
+        (
+            end=$((SECONDS + BURST_SECS))
+            while [ "$SECONDS" -lt "$end" ]; do
+                ip netns exec "uvpn-X$i" "$UVPN" \
+                    --config "/tmp/uvpn-rawkey-X$i-$j-$$.conf" \
+                    >>"/tmp/uvpn-rawkey-X$i-$j-$$.log" 2>&1 &
+                p=$!
+                sleep 2
+                kill "$p" 2>/dev/null || true
+                wait "$p" 2>/dev/null || true
+            done
+        ) &
+        BURST_PIDS+=($!)
+    done
+done
+ping_out=$(ip netns exec uvpn-A ping -c 60 -i 0.2 -W 1 "${VPN[B]}" 2>&1 || true)
+for p in "${BURST_PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
+BURST_PIDS=()
+
+loss=$(sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' <<<"$ping_out")
+rejected=$(( $(grep -c "matches no configured <peer>" "${LOG[B]}" || true) - rejected0 ))
+ups=$(( $(grep -Ec 'peer [0-9]+ .* is up' "${LOG[B]}" || true) - ups0 ))
+echo "[rawkey] Burst: B rejected $rejected handshakes, A->B ping loss ${loss:-?}%."
+[ "$rejected" -ge 20 ] || { echo "[rawkey] ERROR: too few rogue handshakes reached B ($rejected)"; exit 1; }
+[ "$ups" -eq 0 ] || { echo "[rawkey] ERROR: a rogue node came up"; exit 1; }
+[ -n "$loss" ] && awk -v l="$loss" 'BEGIN { exit !(l <= 5) }' \
+    || { echo "[rawkey] ERROR: the tunnel stalled during the burst: $ping_out"; exit 1; }
+c=$(grep -Ec 'node-A: .*is up' "${LOG[B]}" || true)
+[ "$c" -eq 1 ] || { echo "[rawkey] ERROR: B's session with A bounced"; exit 1; }
+ping_ab 1 2 || { echo "[rawkey] ERROR: A<->B degraded after the burst"; exit 1; }
+echo "[rawkey] Burst rejected; A <-> B kept passing traffic."
