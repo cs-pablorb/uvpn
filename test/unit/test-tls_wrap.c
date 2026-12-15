@@ -141,6 +141,64 @@ static void test_genkey(void)
 	CHECK(tls_wrap_key_load_both_auto(val, &ini, &resp) == 0);
 }
 
+/* The export prints the PEM of the key a seed expands to */
+static void test_export(void)
+{
+	uint8_t seed[TLS_CRYPT_SEED_LEN], want[256];
+	char line[128];
+	int ret;
+	const char *out;
+
+	kat_seed(seed);
+	unhex(kat_hex, want, sizeof(want));
+	unit_set_stdin(b64(seed, sizeof(seed)));
+	out = unit_capture_stdout(tls_wrap_export_main, &ret);
+	CHECK(ret == 0);
+	CHECK(!strcmp(out, pem(want)));
+
+	/* a whole config line, as --genkey-tls-crypt prints it */
+	snprintf(line, sizeof(line), "  tls-crypt\t%s \n",
+		 b64(seed, sizeof(seed)));
+	unit_set_stdin(line);
+	out = unit_capture_stdout(tls_wrap_export_main, &ret);
+	CHECK(ret == 0);
+	CHECK(!strcmp(out, pem(want)));
+}
+
+static void test_export_refused(void)
+{
+	uint8_t buf[256] = { 0 };
+	char line[512];
+	int ret;
+	const char *out;
+	const char *bad[] = {
+		"",
+		"tls-crypt\n",
+		"not-base64!\n",
+		"privkey AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+	};
+
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		unit_log_reset();
+		unit_set_stdin(bad[i]);
+		out = unit_capture_stdout(tls_wrap_export_main, &ret);
+		CHECK(ret != 0);
+		CHECK(out[0] == '\0');
+		CHECK_LOG("expected a tls-crypt seed");
+	}
+
+	/* a full key is not a seed */
+	unit_set_stdin(b64(buf, sizeof(buf)));
+	out = unit_capture_stdout(tls_wrap_export_main, &ret);
+	CHECK(ret != 0);
+
+	/* nor is a seed followed by more text */
+	snprintf(line, sizeof(line), "%s extra\n", b64(buf, 32));
+	unit_set_stdin(line);
+	out = unit_capture_stdout(tls_wrap_export_main, &ret);
+	CHECK(ret != 0);
+}
+
 int main(void)
 {
 	unit_init();
@@ -149,5 +207,7 @@ int main(void)
 	RUN(test_full_key_not_expanded);
 	RUN(test_other_lengths_refused);
 	RUN(test_genkey);
+	RUN(test_export);
+	RUN(test_export_refused);
 	return unit_done();
 }

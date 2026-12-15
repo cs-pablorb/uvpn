@@ -418,6 +418,41 @@ int tls_wrap_genkey_main(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* --tls-crypt-export                                                   */
+/* ------------------------------------------------------------------ */
+
+int tls_wrap_export_main(void)
+{
+	char b64[64];
+	uint8_t seed[TLS_CRYPT_SEED_LEN + 4], raw[256];
+	size_t len = 0;
+	int ret = 1;
+
+	if (cli_read_value("tls-crypt", b64, sizeof(b64)) < 0 ||
+	    b64_decode(b64, seed, sizeof(seed), &len) < 0 ||
+	    len != TLS_CRYPT_SEED_LEN) {
+		logmsg("uvpn: --tls-crypt-export: expected a tls-crypt seed (44 base64 characters) on stdin\n");
+		goto out;
+	}
+	if (seed_expand(seed, raw) < 0) {
+		logmsg("uvpn: --tls-crypt-export: key derivation failed\n");
+		goto out;
+	}
+
+	/* the layout stock implementations write: 16 lines of 16 bytes */
+	printf("-----BEGIN OpenVPN Static key V1-----\n");
+	for (size_t i = 0; i < sizeof(raw); i++)
+		printf("%02x%s", raw[i], i % 16 == 15 ? "\n" : "");
+	printf("-----END OpenVPN Static key V1-----\n");
+	ret = 0;
+out:
+	OPENSSL_cleanse(b64, sizeof(b64));
+	OPENSSL_cleanse(seed, sizeof(seed));
+	OPENSSL_cleanse(raw, sizeof(raw));
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* AES-256-CTR helper                                                   */
 /* ------------------------------------------------------------------ */
 

@@ -154,7 +154,10 @@ void usage(const char *prog)
 		"                              and exit\n"
 		"  --genkey-tls-crypt          print a fresh tls-crypt key, as a\n"
 		"                              32-byte seed in a 'tls-crypt BASE64'\n"
-		"                              config directive, and exit\n",
+		"                              config directive, and exit\n"
+		"  --tls-crypt-export          read a tls-crypt seed on stdin and\n"
+		"                              print the static key it stands for,\n"
+		"                              for peers that need the full key\n",
 		prog);
 }
 

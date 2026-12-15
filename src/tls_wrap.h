@@ -113,6 +113,15 @@ int tls_wrap_key_load_v2(const char *param, struct tls_wrap_key *initiator_key);
  */
 int tls_wrap_genkey_main(void);
 
+/*
+ * tls_wrap_export_main - one-shot --tls-crypt-export: read a tls-crypt seed
+ * from stdin (alone or as a "tls-crypt <seed>" line) and print the static
+ * key derived from it as PEM, for peers that only take the full key.
+ *
+ * Returns 0 on success, non-zero on error.
+ */
+int tls_wrap_export_main(void);
+
 /* Free the calling thread's cached crypto contexts (they are set up
  * again on next use) */
 void tls_wrap_release(void);

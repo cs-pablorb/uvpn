@@ -164,4 +164,16 @@ static inline const char *unit_capture_stdout(int (*fn)(void), int *ret)
 	return out;
 }
 
+/* Make @text what the code under test reads from stdin */
+static inline void unit_set_stdin(const char *text)
+{
+	const char *path = unit_write_file(text);
+
+	if (!freopen(path, "r", stdin)) {
+		perror(path);
+		exit(2);
+	}
+	unlink(path);
+}
+
 #endif /* UVPN_UNIT_H */

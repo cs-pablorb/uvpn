@@ -2360,6 +2360,8 @@ int uvpn_main(int argc, char **argv)
 		return rawkey_genkey_main();
 	if (argc == 2 && !strcmp(argv[1], "--genkey-tls-crypt"))
 		return tls_wrap_genkey_main();
+	if (argc == 2 && !strcmp(argv[1], "--tls-crypt-export"))
+		return tls_wrap_export_main();
 
 	logmsg("uvpn " UVPN_VERSION "+" UVPN_GIT
 	       " starting up — mesh OpenVPN-compatible control channel over DCO\n");
