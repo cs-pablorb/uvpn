@@ -42,6 +42,7 @@ TESTS=(
     run-remote-cert-tls-test
     run-rawkey-test
     run-rawkey-tcp-test
+    run-rawkey-loss-test
     run-peer-test
     run-mixed-test
     run-tlscrypt-b64-test
