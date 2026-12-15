@@ -541,6 +541,170 @@ static void test_control_payload_allowed(void)
 	CHECK(control_payload_allowed(&s, P_CONTROL_V1));
 }
 
+static int tls_start_calls;
+static bool tls_start_answer;
+
+static bool count_tls_start(struct session *sess, void *arg)
+{
+	(void)sess;
+	(void)arg;
+	tls_start_calls++;
+	return tls_start_answer;
+}
+
+/* The owner is asked once, when a responder takes its first TLS data */
+static void test_tls_start_allowed(void)
+{
+	struct session s = { 0 };
+
+	s.cfg.tls_start = count_tls_start;
+	tls_start_calls = 0;
+	tls_start_answer = true;
+	/* resets and ACKs do not start the handshake */
+	CHECK(tls_start_allowed(&s, P_CONTROL_HARD_RESET_CLIENT_V2));
+	CHECK(tls_start_allowed(&s, P_ACK_V1));
+	CHECK(tls_start_calls == 0);
+	CHECK(tls_start_allowed(&s, P_CONTROL_V1));
+	CHECK(tls_start_allowed(&s, P_CONTROL_V1));
+	CHECK(tls_start_calls == 1 && s.tls_started);
+
+	/* refused: the session fails */
+	memset(&s, 0, sizeof(s));
+	s.cfg.tls_start = count_tls_start;
+	tls_start_answer = false;
+	CHECK(!tls_start_allowed(&s, P_CONTROL_V1));
+	CHECK(s.state == SESS_ERROR && !s.tls_started);
+
+	/* an initiator is never asked */
+	memset(&s, 0, sizeof(s));
+	s.cfg.tls_start = count_tls_start;
+	s.cfg.is_initiator = true;
+	tls_start_calls = 0;
+	CHECK(tls_start_allowed(&s, P_CONTROL_V1));
+	CHECK(tls_start_calls == 0);
+}
+
+/* The initiator's end of a test tls-crypt link to a responder */
+struct gate_link {
+	struct tls_wrap_key init;
+	struct tls_crypt_pid pid;
+	uint8_t peer_sid[SESSION_ID_SIZE];
+};
+
+/* Send @opcode with control @payload over @l to responder @s */
+static void gate_send(struct gate_link *l, struct session *s, uint8_t opcode,
+		      const uint8_t *payload, size_t len)
+{
+	uint8_t plain[128], wire[256];
+	int n;
+
+	plain[0] = pkt_header_encode(opcode, 0);
+	memcpy(plain + 1, l->peer_sid, SESSION_ID_SIZE);
+	memcpy(plain + 1 + SESSION_ID_SIZE, payload, len);
+	n = tls_crypt_wrap(&l->init, &l->pid, plain, 1 + SESSION_ID_SIZE + len,
+			   wire, sizeof(wire));
+	if (n < 0)
+		exit(2);
+	session_recv_packet(s, wire, (size_t)n, NULL, 0);
+}
+
+/* A CONTROL payload, packet id 1: no ACKs, or one naming @sid */
+static size_t gate_control(uint8_t *out, const uint8_t *sid)
+{
+	size_t n = 0;
+
+	out[n++] = sid ? 1 : 0;
+	if (sid) {
+		memset(out + n, 0, 4); /* acknowledges our packet 0 */
+		n += 4;
+		memcpy(out + n, sid, SESSION_ID_SIZE);
+		n += SESSION_ID_SIZE;
+	}
+	memcpy(out + n, "\0\0\0\1x", 5);
+	return n + 5;
+}
+
+/* How many control packets @s holds received, not yet delivered */
+static int recv_held(const struct session *s)
+{
+	int n = 0;
+
+	for (int i = 0; i < REL_RECV_CAPACITY; i++)
+		n += s->rel_recv.recv[i].active;
+	return n;
+}
+
+/* A responder takes no TLS data before the initiator echoes its session
+ * id, nor without the owner's leave */
+static void test_echo_gate(void)
+{
+	struct gate_link l = { 0 };
+	struct session *s = new_session(NULL, NULL);
+	uint8_t other[SESSION_ID_SIZE], pl[64];
+	size_t n;
+
+	memset(l.init.ka_enc, 1, 32);
+	memset(l.init.ke_enc, 2, 32);
+	memset(l.peer_sid, 3, SESSION_ID_SIZE);
+	memcpy(s->cfg.wrap_key.ka_dec, l.init.ka_enc, 32);
+	memcpy(s->cfg.wrap_key.ke_dec, l.init.ke_enc, 32);
+	memset(s->session_id, 4, SESSION_ID_SIZE);
+	memset(other, 5, SESSION_ID_SIZE);
+	reliable_init(&s->rel_send);
+	reliable_init(&s->rel_recv);
+	s->cfg.tls_start = count_tls_start;
+	tls_start_calls = 0;
+
+	/* TLS data before the echo: dropped, and so not acknowledged: the
+	 * initiator sends it again */
+	n = gate_control(pl, NULL);
+	gate_send(&l, s, P_CONTROL_V1, pl, n);
+	CHECK(s->peer_session_id_known && !s->peer_echoed_sid);
+	CHECK(recv_held(s) == 0 && tls_start_calls == 0);
+
+	/* ACKs naming another session: dropped outright */
+	n = gate_control(pl, other);
+	gate_send(&l, s, P_CONTROL_V1, pl, n);
+	CHECK(!s->peer_echoed_sid && recv_held(s) == 0);
+
+	/* an ACK naming ours opens the gate */
+	pl[0] = 1;
+	memset(pl + 1, 0, 4);
+	memcpy(pl + 5, s->session_id, SESSION_ID_SIZE);
+	gate_send(&l, s, P_ACK_V1, pl, 5 + SESSION_ID_SIZE);
+	CHECK(s->peer_echoed_sid);
+
+	/* the retransmitted TLS data is taken (held: packet 0 is still
+	 * missing), once the owner agrees */
+	tls_start_answer = true;
+	n = gate_control(pl, NULL);
+	gate_send(&l, s, P_CONTROL_V1, pl, n);
+	CHECK(tls_start_calls == 1 && s->tls_started);
+	CHECK(recv_held(s) == 1 && s->state != SESS_ERROR);
+	free(s);
+
+	/* the owner refusing fails the session, taking nothing */
+	s = new_session(NULL, NULL);
+	memcpy(s->cfg.wrap_key.ka_dec, l.init.ka_enc, 32);
+	memcpy(s->cfg.wrap_key.ke_dec, l.init.ke_enc, 32);
+	memset(s->session_id, 4, SESSION_ID_SIZE);
+	reliable_init(&s->rel_send);
+	reliable_init(&s->rel_recv);
+	s->cfg.tls_start = count_tls_start;
+	tls_start_answer = false;
+	n = gate_control(pl, s->session_id);
+	gate_send(&l, s, P_CONTROL_V1, pl, n);
+	CHECK(s->peer_echoed_sid && s->state == SESS_ERROR);
+	CHECK(recv_held(s) == 0);
+	/* nor does it ask again for the rest of the flight, which the owner
+	 * would now let through */
+	tls_start_answer = true;
+	tls_start_calls = 0;
+	gate_send(&l, s, P_CONTROL_V1, pl, n);
+	CHECK(tls_start_calls == 0 && !s->tls_started && recv_held(s) == 0);
+	free(s);
+}
+
 static void test_rekey_identity(void)
 {
 	struct session *s = new_session(NULL, NULL);
@@ -615,6 +779,8 @@ int main(void)
 	RUN(test_vpn_claim_live_count);
 	RUN(test_ack_names_session);
 	RUN(test_control_payload_allowed);
+	RUN(test_tls_start_allowed);
+	RUN(test_echo_gate);
 	RUN(test_rekey_identity);
 	RUN(test_rekey_identity_rawkey);
 	return unit_done();

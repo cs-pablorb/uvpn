@@ -175,6 +175,12 @@ struct session_cfg {
 	 * NULL = no hook.
 	 */
 	int (*pre_activate)(struct session *sess, void *arg);
+	/* Called once on a responder, when its initiator has echoed our
+	 * session id and right before the first TLS data is taken in: the
+	 * point where answering starts to cost.  False fails the session.
+	 * NULL = no hook.
+	 */
+	bool (*tls_start)(struct session *sess, void *arg);
 	void *hook_arg;
 };
 
@@ -217,6 +223,8 @@ struct session {
 	/* Responder: the initiator has acknowledged our reset under our
 	 * session id, so it sees what we send to its address */
 	bool peer_echoed_sid;
+	/* Responder: the tls_start hook has let the handshake begin */
+	bool tls_started;
 
 	/* Remote's IP/hostname, prefixed to this session's log messages.
 	 * In raw-key mode it is replaced, once the handshake completes, by

@@ -3021,6 +3021,7 @@ static void session_become_responder(struct session *sess)
 	 */
 	memset(&sess->wrap_replay, 0, sizeof(sess->wrap_replay));
 	sess->peer_echoed_sid = false;
+	sess->tls_started = false;
 
 	reliable_restart(&sess->rel_send);
 	reliable_restart(&sess->rel_recv);
@@ -3140,12 +3141,34 @@ static bool control_payload_allowed(const struct session *sess,
 	       opcode != P_CONTROL_V1;
 }
 
+/*
+ * Let a responder's TLS handshake begin on its first TLS data, if the
+ * owner allows: false fails the session.
+ */
+static bool tls_start_allowed(struct session *sess, uint8_t opcode)
+{
+	if (sess->cfg.is_initiator || sess->tls_started ||
+	    opcode != P_CONTROL_V1)
+		return true;
+	if (sess->cfg.tls_start &&
+	    !sess->cfg.tls_start(sess, sess->cfg.hook_arg)) {
+		sess->state = SESS_ERROR;
+		return false;
+	}
+	sess->tls_started = true;
+	return true;
+}
+
 int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 			const struct sockaddr *src, socklen_t srclen)
 {
 	uint8_t plain[MAX_PKT_SIZE];
 	size_t plain_len;
 
+	/* a failed session only awaits teardown: it takes nothing more, so
+	 * neither asks its owner again nor acknowledges */
+	if (sess->state == SESS_ERROR)
+		return 0;
 	if (len < 1 + SESSION_ID_SIZE)
 		return 0;
 	/* Anything larger than MAX_PKT_SIZE plus the tls-crypt overhead
@@ -3294,6 +3317,8 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 		      opcode);
 		return 0;
 	}
+	if (!tls_start_allowed(sess, opcode))
+		return 0;
 
 	/* Queue ACK for this packet */
 	reliable_queue_ack(&sess->rel_recv, pkt_id);

@@ -1456,6 +1456,30 @@ static void test_bucket(void)
 	CHECK(bucket_warn(&b, 61000));
 }
 
+/* Inbound handshakes are started at a bounded rate */
+static void test_responder_start_rate(void)
+{
+	struct app_ctx c = { 0 };
+	int64_t t = 1000000;
+	int n = 0;
+
+	while (responder_start_allowed(&c, t))
+		n++;
+	CHECK(n == RESPONDER_START_BURST);
+	CHECK_LOG("too many inbound handshakes, dropping some");
+	CHECK(!responder_start_allowed(&c, t + 1000 / RESPONDER_START_RATE - 1));
+	CHECK(responder_start_allowed(&c, t + 1000 / RESPONDER_START_RATE + 1));
+	/* the warning is not repeated within the minute */
+	unit_log_reset();
+	CHECK(!responder_start_allowed(&c, t + 1000 / RESPONDER_START_RATE + 1));
+	CHECK(!unit_log_has("too many inbound handshakes"));
+	/* the session hook spends the same budget: one token of a full one */
+	memset(&c, 0, sizeof(c));
+	CHECK(on_tls_start(NULL, &c));
+	CHECK(c.responder_starts.credit ==
+	      (int64_t)(RESPONDER_START_BURST - 1) * 1000);
+}
+
 static void test_inbound_key(void)
 {
 	char gk[96], bk[96];
@@ -1822,6 +1846,7 @@ int main(void)
 	RUN(test_check_config);
 	RUN(test_peer_keys_load);
 	RUN(test_bucket);
+	RUN(test_responder_start_rate);
 	RUN(test_inbound_key);
 	RUN(test_hinted_peer);
 	RUN(test_key_tries_allowed);

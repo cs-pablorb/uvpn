@@ -341,6 +341,8 @@ struct app_ctx {
 	bool wrap_unbound[MAX_SESSIONS];
 	/* the budget of extra unwraps for resets */
 	struct bucket key_tries;
+	/* the budget of inbound handshakes started */
+	struct bucket responder_starts;
 	/* managed-tun: the tun's own address of each family (the static one,
 	 * else a placeholder), which servers' traffic is source-NAT'd from */
 	char tun_addr4[INET_ADDRSTRLEN], tun_addr6[INET6_ADDRSTRLEN];
@@ -812,6 +814,7 @@ static void remote_free_creds(struct remote_slot *rs)
  * Returns the slot index, -1 on error.
  */
 static int on_pre_activate(struct session *sess, void *arg);
+static bool on_tls_start(struct session *sess, void *arg);
 
 /*
  * Fill the identity, trust and addressing of a session for remote @remote
@@ -934,6 +937,7 @@ static int session_create(struct app_ctx *ctx, bool is_initiator,
 		.tun_addr4 = ctx->tun_addr4,
 		.tun_addr6 = ctx->tun_addr6,
 		.pre_activate = on_pre_activate,
+		.tls_start = on_tls_start,
 		.hook_arg = ctx,
 	};
 	session_cfg_trust(ctx, remote, &cfg);
@@ -2068,6 +2072,37 @@ static int reset_key(struct app_ctx *ctx, const uint8_t *buf, size_t len,
 	if (!key_tries_allowed(ctx, now, keys - 1))
 		return -1;
 	return inbound_key(ctx, buf, len, h);
+}
+
+/*
+ * A responder signs its first flight before it sees who the initiator is:
+ * an ML-DSA-65 signature, about half a millisecond, on the thread that
+ * also carries the userspace data plane.  The per-host cap bounds how many
+ * handshakes run at once, not how often a holder of a tls-crypt key may
+ * start one, so their rate is rationed too: under 4% of a core, and many
+ * times what MAX_PEERS peers reconnecting together need.  A handshake is
+ * counted on its first TLS data, which only an initiator that sees our
+ * replies sends: replayed or spoofed resets cannot use up the budget.
+ */
+#define RESPONDER_START_RATE 64 /* inbound handshakes a second */
+#define RESPONDER_START_BURST RESPONDER_START_RATE
+
+/* Start one more inbound handshake, if the budget allows */
+static bool responder_start_allowed(struct app_ctx *ctx, int64_t now)
+{
+	if (bucket_take(&ctx->responder_starts, now, RESPONDER_START_RATE,
+			RESPONDER_START_BURST, 1))
+		return true;
+	if (bucket_warn(&ctx->responder_starts, now))
+		logmsg("uvpn: too many inbound handshakes, dropping some\n");
+	return false;
+}
+
+/* session_cfg.tls_start hook: ration the handshakes that reach TLS */
+static bool on_tls_start(struct session *sess, void *arg)
+{
+	(void)sess;
+	return responder_start_allowed(arg, now_ms());
 }
 
 static bool admit_responder(const struct app_ctx *ctx,
