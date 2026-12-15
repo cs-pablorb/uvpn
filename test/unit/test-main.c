@@ -683,6 +683,33 @@ static void test_peer_present(void)
 	CHECK(!peer_present(p, 1, &p[1])); /* beyond the live count */
 }
 
+/* Two sessions are the same peer only by the same kind of pinned
+ * identity: equal bytes as a fingerprint and as a key hash differ */
+static void test_same_identity(void)
+{
+	struct session a = { .auth_identity_set = true,
+			     .auth_id_kind = SESSION_ID_RAWKEY },
+		       b = a;
+
+	memset(a.auth_id, 5, sizeof(a.auth_id));
+	memset(b.auth_id, 5, sizeof(b.auth_id));
+	snprintf(a.auth_peer_name, sizeof(a.auth_peer_name), "x");
+	snprintf(b.auth_peer_name, sizeof(b.auth_peer_name), "y");
+	CHECK(same_identity(&a, &b));
+	b.auth_id[0] = 6;
+	CHECK(!same_identity(&a, &b));
+	b.auth_id[0] = 5;
+	b.auth_id_kind = SESSION_ID_CERT;
+	CHECK(!same_identity(&a, &b));
+	/* neither pinned: the <peer> name decides */
+	a.auth_id_kind = b.auth_id_kind = SESSION_ID_NONE;
+	CHECK(!same_identity(&a, &b));
+	snprintf(b.auth_peer_name, sizeof(b.auth_peer_name), "x");
+	CHECK(same_identity(&a, &b));
+	b.auth_identity_set = false;
+	CHECK(!same_identity(&a, &b));
+}
+
 static void test_link_adopts(void)
 {
 	struct session *s = calloc(1, sizeof(*s));
@@ -1753,6 +1780,7 @@ int main(void)
 	RUN(test_session_trust_rawkey_without_peers);
 	RUN(test_inbound_enabled);
 	RUN(test_peer_present);
+	RUN(test_same_identity);
 	RUN(test_link_adopts);
 	RUN(test_reload_plan_unchanged);
 	RUN(test_reload_plan_changes);

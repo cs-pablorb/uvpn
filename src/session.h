@@ -199,6 +199,13 @@ typedef enum {
 	SESS_ERROR,
 } sess_state_t;
 
+/* What a session's pinned identity is */
+enum session_id_kind {
+	SESSION_ID_NONE, /* none: a CA-verified server, or not yet */
+	SESSION_ID_CERT, /* the SHA-256 fingerprint of a certificate */
+	SESSION_ID_RAWKEY, /* the SHA-256 of a raw key's DER SPKI */
+};
+
 struct session {
 	sess_state_t state;
 	struct session_cfg cfg;
@@ -221,12 +228,14 @@ struct session {
 	bool rawkey_mode;
 	char matched_peer_name[64];
 
-	/* Cert mode: the peer-fingerprint this session authenticated against
-	 * (recorded by the verify callback), so a runtime trust revocation can
-	 * find and tear down the affected session.
+	/* The pinned identity this session authenticated against (recorded
+	 * by the verify callback): a certificate fingerprint or a raw-key
+	 * hash, never confused for one another.  It lets a rekey be held to
+	 * the same identity and a runtime trust revocation find the affected
+	 * session.
 	 */
-	bool matched_fp_set;
-	uint8_t matched_fp[32];
+	enum session_id_kind matched_id_kind;
+	uint8_t matched_id[32];
 
 	/* OpenSSL context */
 	SSL_CTX *ssl_ctx;
@@ -319,13 +328,13 @@ struct session {
 	char route6_dst[INET6_ADDRSTRLEN];
 
 	/* The identity the peer authenticated as on the initial negotiation
-	 * (raw-key <peer> name / matched fingerprint); every rekey handshake
-	 * must present the same one.
+	 * (<peer> name and matched identity); every rekey handshake must
+	 * present the same one.
 	 */
 	bool auth_identity_set;
 	char auth_peer_name[64];
-	bool auth_fp_set;
-	uint8_t auth_fp[32];
+	enum session_id_kind auth_id_kind;
+	uint8_t auth_id[32];
 
 	/* Server-pushed auth-token (and optional auth-token-user): used in
 	 * place of the configured password (username) in the key_method_2

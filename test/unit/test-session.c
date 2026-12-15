@@ -93,15 +93,15 @@ static void test_peer_entry_accept(void)
 	EVP_PKEY *k;
 	X509 *raw = new_cert("raw", &k);
 	char *raw_pub = pin_of(k);
-	/* certificate nodes, trusted by fingerprint (a), by public key (b),
-	 * or not at all (c) */
+	/* certificate nodes, trusted by fingerprint (a), by the hash of
+	 * their certificate's key (b: not a raw key, so never matched), or
+	 * not at all (c) */
 	X509 *ca = new_cert("a", NULL), *cb = new_cert("b", NULL),
 	     *cc = new_cert("c", NULL);
 	char *b_pub = pin_of(X509_get0_pubkey(cb));
 	struct peer_id peers[3] = {
 		{ .name = "raw", .pubkey_b64 = raw_pub },
 		{ .name = "node-a", .has_fp = true },
-		/* an X.509 peer pinned by its certificate's public key */
 		{ .name = "node-b", .pubkey_b64 = b_pub },
 	};
 	int count = 3;
@@ -113,20 +113,19 @@ static void test_peer_entry_accept(void)
 	memcpy(peers[1].fp, fp_a, 32);
 
 	s = new_session(peers, &count);
-	CHECK(peer_entry_accept(s, raw) == 1);
-	CHECK(!strcmp(s->matched_peer_name, "raw") && !s->matched_fp_set);
-	free(s);
-
-	s = new_session(peers, &count);
 	CHECK(peer_entry_accept(s, ca) == 1);
 	CHECK(!strcmp(s->matched_peer_name, "node-a"));
-	/* a fingerprint match records it, for revocation on reload */
-	CHECK(s->matched_fp_set && !memcmp(s->matched_fp, fp_a, 32));
+	/* a fingerprint match records it, for revocation and rekeys */
+	CHECK(s->matched_id_kind == SESSION_ID_CERT &&
+	      !memcmp(s->matched_id, fp_a, 32));
 	free(s);
 
+	/* a pubkey pin matches only a raw key, not a certificate's key */
 	s = new_session(peers, &count);
-	CHECK(peer_entry_accept(s, cb) == 1);
-	CHECK(!strcmp(s->matched_peer_name, "node-b") && !s->matched_fp_set);
+	CHECK(peer_entry_accept(s, raw) == 0);
+	CHECK(peer_entry_accept(s, cb) == 0);
+	CHECK(!s->matched_peer_name[0]);
+	CHECK(s->matched_id_kind == SESSION_ID_NONE);
 	free(s);
 
 	/* unknown certificate */
@@ -143,16 +142,17 @@ static void test_peer_entry_accept(void)
 	s = new_session(peers, &count);
 	count = 1;
 	CHECK(peer_entry_accept(s, ca) == 0);
-	CHECK(peer_entry_accept(s, raw) == 1);
+	count = 2;
+	CHECK(peer_entry_accept(s, ca) == 1);
 	free(s);
 	count = 3;
 
 	/* no <peer> list at all */
 	s = new_session(peers, NULL);
-	CHECK(peer_entry_accept(s, raw) == 0);
+	CHECK(peer_entry_accept(s, ca) == 0);
 	free(s);
 
-	/* the first matching entry names the session */
+	/* a certificate skips pubkey entries for the fingerprint one */
 	struct peer_id twice[2] = {
 		{ .name = "by-key", .pubkey_b64 = b_pub },
 		{ .name = "by-fp", .has_fp = true },
@@ -162,7 +162,8 @@ static void test_peer_entry_accept(void)
 	fingerprint(cb, twice[1].fp);
 	s = new_session(twice, &two);
 	CHECK(peer_entry_accept(s, cb) == 1);
-	CHECK(!strcmp(s->matched_peer_name, "by-key") && !s->matched_fp_set);
+	CHECK(!strcmp(s->matched_peer_name, "by-fp") &&
+	      s->matched_id_kind == SESSION_ID_CERT);
 	free(s);
 
 	X509_free(raw);
@@ -199,9 +200,14 @@ static void test_peer_entry_accept_rpk(void)
 	};
 	int count = 3;
 	struct session *s = new_session(peers, &count);
+	uint8_t h[RAWKEY_LEN];
 
 	CHECK(peer_entry_accept_rpk(s, k) == 1);
 	CHECK(!strcmp(s->matched_peer_name, "raw"));
+	/* the key's hash is recorded, as a raw key */
+	CHECK(rawkey_pub_hash(k, h) == 0);
+	CHECK(s->matched_id_kind == SESSION_ID_RAWKEY &&
+	      !memcmp(s->matched_id, h, RAWKEY_LEN));
 	free(s);
 
 	s = new_session(peers, &count);
@@ -506,25 +512,48 @@ static void test_rekey_identity(void)
 
 	/* the first handshake fixes the identity */
 	snprintf(s->matched_peer_name, sizeof(s->matched_peer_name), "a");
-	s->matched_fp_set = true;
-	memset(s->matched_fp, 1, 32);
+	s->matched_id_kind = SESSION_ID_CERT;
+	memset(s->matched_id, 1, 32);
 	CHECK(session_check_identity(s) == 0);
 	CHECK(s->auth_identity_set && !strcmp(s->auth_peer_name, "a"));
 	CHECK(session_check_identity(s) == 0); /* same peer on rekey */
 
 	/* another fingerprint under the same name */
-	s->matched_fp[0] = 2;
+	s->matched_id[0] = 2;
 	unit_log_reset();
 	CHECK(session_check_identity(s) < 0);
 	CHECK_LOG("presented a different identity on rekey");
-	/* a key instead of the fingerprint */
-	memset(s->matched_fp, 1, 32);
-	s->matched_fp_set = false;
+	/* no pinned identity instead of the fingerprint */
+	memset(s->matched_id, 1, 32);
+	s->matched_id_kind = SESSION_ID_NONE;
+	CHECK(session_check_identity(s) < 0);
+	/* the same 32 bytes as a raw-key hash: not the same identity */
+	s->matched_id_kind = SESSION_ID_RAWKEY;
 	CHECK(session_check_identity(s) < 0);
 	/* another <peer> */
-	s->matched_fp_set = true;
+	s->matched_id_kind = SESSION_ID_CERT;
 	snprintf(s->matched_peer_name, sizeof(s->matched_peer_name), "b");
 	CHECK(session_check_identity(s) < 0);
+	free(s);
+}
+
+/* A raw-key peer is held to its key across rekeys, not just its name */
+static void test_rekey_identity_rawkey(void)
+{
+	struct session *s = new_session(NULL, NULL);
+
+	snprintf(s->matched_peer_name, sizeof(s->matched_peer_name), "a");
+	s->matched_id_kind = SESSION_ID_RAWKEY;
+	memset(s->matched_id, 7, 32);
+	CHECK(session_check_identity(s) == 0);
+	CHECK(s->auth_id_kind == SESSION_ID_RAWKEY);
+	CHECK(session_check_identity(s) == 0);
+
+	/* a different key under the same <peer> name */
+	s->matched_id[31] ^= 1;
+	unit_log_reset();
+	CHECK(session_check_identity(s) < 0);
+	CHECK_LOG("presented a different identity on rekey");
 	free(s);
 }
 
@@ -550,5 +579,6 @@ int main(void)
 	RUN(test_vpn_claim_pins);
 	RUN(test_vpn_claim_live_count);
 	RUN(test_rekey_identity);
+	RUN(test_rekey_identity_rawkey);
 	return unit_done();
 }

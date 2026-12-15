@@ -9,12 +9,12 @@
 #
 #   [uvpn-A] X.509 (nodeA)  <peer> node-B: pubkey B, remote B
 #                           <peer> node-C: fingerprint C, remote B (wrong!)
-#   [uvpn-B] raw key        <peer> node-A: pubkey of A's certificate
+#   [uvpn-B] raw key        <peer> node-A: fingerprint A
 #   [uvpn-C] X.509 (nodeC)  <peer> node-A: fingerprint A, remote A
 #
 # Checks:
-#   1. A <-> B: a certificate node and a raw-key node trust each other by
-#      public key (a pubkey <peer> matches any certificate's key)
+#   1. A <-> B: a certificate node and a raw-key node trust each other,
+#      each in its own form: A pins B's raw key, B A's certificate
 #   2. A <-> C: certificate fingerprints; C dials A, A accepts it inbound
 #   3. identity adoption: sessions are logged under the <peer> names
 #   4. a <peer>'s remote is bound to its identity: A dials node-C at B's
@@ -93,10 +93,6 @@ fi
 keys=$("$UVPN" --genkey)
 PRIV_B=$(awk '/^privkey /{print $2}' <<<"$keys")
 PUB_B=$(awk '/^pubkey /{print $2}' <<<"$keys")
-# A presents its certificate; B pins the hash of its public key
-PUB_A=$(openssl x509 -in "$CERTS_DIR/nodeA.crt" -pubkey -noout |
-        openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary |
-        base64 -w0)
 FP_A=$(cat "$CERTS_DIR/nodeA.fp")
 FP_C=$(cat "$CERTS_DIR/nodeC.fp")
 
@@ -142,7 +138,7 @@ start() {
     common B
     echo "privkey $PRIV_B"
     echo "pubkey $PUB_B"
-    printf '<peer>\nname node-A\npubkey %s\n</peer>\n' "$PUB_A"
+    printf '<peer>\nname node-A\npeer-fingerprint %s\n</peer>\n' "$FP_A"
 } > "/tmp/uvpn-peer-B-$$.conf"; start B
 
 {

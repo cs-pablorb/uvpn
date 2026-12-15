@@ -1197,9 +1197,9 @@ static void reload_trust(struct app_ctx *ctx, const struct args *na)
 			struct session *ss = ctx->slots[s];
 
 			/* a <peer> session answers to its <peer> (below) */
-			if (ss && ss->matched_fp_set &&
+			if (ss && ss->matched_id_kind == SESSION_ID_CERT &&
 			    !ss->matched_peer_name[0] &&
-			    memcmp(ss->matched_fp, la->fps[i], 32) == 0)
+			    memcmp(ss->matched_id, la->fps[i], 32) == 0)
 				revoke_session(ctx, s, "peer-fingerprint revoked");
 		}
 	}
@@ -2156,9 +2156,10 @@ static bool same_identity(const struct session *a, const struct session *b)
 {
 	if (!a->auth_identity_set || !b->auth_identity_set)
 		return false;
-	if (a->auth_fp_set || b->auth_fp_set)
-		return a->auth_fp_set && b->auth_fp_set &&
-		       !memcmp(a->auth_fp, b->auth_fp, sizeof(a->auth_fp));
+	if (a->auth_id_kind != SESSION_ID_NONE ||
+	    b->auth_id_kind != SESSION_ID_NONE)
+		return a->auth_id_kind == b->auth_id_kind &&
+		       !memcmp(a->auth_id, b->auth_id, sizeof(a->auth_id));
 	return a->auth_peer_name[0] &&
 	       !strcmp(a->auth_peer_name, b->auth_peer_name);
 }

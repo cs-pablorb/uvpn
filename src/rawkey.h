@@ -52,10 +52,6 @@ EVP_PKEY *rawkey_privkey_load(const char *b64);
  * Returns 0 or -1. */
 int rawkey_pub_hash(EVP_PKEY *pkey, uint8_t out[RAWKEY_LEN]);
 
-/* Is @cert's public key the one pinned by @peer_pubkey_b64?  Returns 1 on
- * match, 0 on mismatch, -1 if @peer_pubkey_b64 is not a valid value. */
-int rawkey_cert_pubkey_matches(X509 *cert, const char *peer_pubkey_b64);
-
 /* One-shot --genkey: generate a key and print it to stdout as
  * ready-to-paste config directives ("privkey ..." / "pubkey ...").
  * Returns 0 on success, 1 on error. */

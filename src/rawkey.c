@@ -220,20 +220,6 @@ EVP_PKEY *rawkey_privkey_load(const char *b64)
 }
 
 /* ------------------------------------------------------------------ */
-/* Certificate keys                                                     */
-/* ------------------------------------------------------------------ */
-
-int rawkey_cert_pubkey_matches(X509 *cert, const char *peer_pubkey_b64)
-{
-	uint8_t want[RAWKEY_LEN], got[RAWKEY_LEN];
-
-	if (rawkey_decode(peer_pubkey_b64, want, "pubkey") < 0)
-		return -1;
-	return rawkey_pub_hash(X509_get0_pubkey(cert), got) == 0 &&
-	       CRYPTO_memcmp(want, got, RAWKEY_LEN) == 0;
-}
-
-/* ------------------------------------------------------------------ */
 /* --genkey                                                             */
 /* ------------------------------------------------------------------ */
 

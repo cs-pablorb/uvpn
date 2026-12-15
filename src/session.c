@@ -1918,8 +1918,8 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 		    0) {
 			if (!remote_cert_tls_ok(sess, cert))
 				return 0;
-			memcpy(sess->matched_fp, digest, 32);
-			sess->matched_fp_set = true;
+			memcpy(sess->matched_id, digest, 32);
+			sess->matched_id_kind = SESSION_ID_CERT;
 			return 1;
 		}
 	}
@@ -1985,6 +1985,8 @@ static int peer_entry_accept_rpk(struct session *sess, EVP_PKEY *rpk)
 		    CRYPTO_memcmp(hash, pin, RAWKEY_LEN))
 			continue;
 		peer_entry_adopt(sess, pe);
+		memcpy(sess->matched_id, hash, RAWKEY_LEN);
+		sess->matched_id_kind = SESSION_ID_RAWKEY;
 		return 1;
 	}
 	plogmsg(sess->peer_name, "peer matches no configured <peer>\n");
@@ -1993,10 +1995,10 @@ static int peer_entry_accept_rpk(struct session *sess, EVP_PKEY *rpk)
 #endif
 
 /*
- * Accept the peer's leaf @cert if it matches ANY configured <peer> — by its
- * public key or its certificate fingerprint — and adopt that peer's name as
- * this session's identity.  Returns 1 if accepted, else 0 (a certificate
- * matching no <peer> is logged).
+ * Accept the peer's leaf @cert if it matches the fingerprint of ANY
+ * configured <peer>, and adopt that peer's name as this session's identity.
+ * A pubkey <peer> is matched only by a raw key.  Returns 1 if accepted,
+ * else 0 (a certificate matching no <peer> is logged).
  */
 static int peer_entry_accept(struct session *sess, X509 *cert)
 {
@@ -2010,17 +2012,12 @@ static int peer_entry_accept(struct session *sess, X509 *cert)
 	for (int i = 0; sess->cfg.peer_count && i < *sess->cfg.peer_count;
 	     i++) {
 		const struct peer_id *pe = &sess->cfg.peers[i];
-		bool ok = pe->has_fp ?
-			CRYPTO_memcmp(digest, pe->fp, 32) == 0 :
-			rawkey_cert_pubkey_matches(cert, pe->pubkey_b64) == 1;
 
-		if (!ok)
+		if (!pe->has_fp || CRYPTO_memcmp(digest, pe->fp, 32))
 			continue;
 		peer_entry_adopt(sess, pe);
-		if (pe->has_fp) {
-			memcpy(sess->matched_fp, digest, 32);
-			sess->matched_fp_set = true;
-		}
+		memcpy(sess->matched_id, digest, 32);
+		sess->matched_id_kind = SESSION_ID_CERT;
 		return 1;
 	}
 
@@ -2616,15 +2613,15 @@ static int session_check_identity(struct session *sess)
 	if (!sess->auth_identity_set) {
 		snprintf(sess->auth_peer_name, sizeof(sess->auth_peer_name),
 			 "%s", sess->matched_peer_name);
-		sess->auth_fp_set = sess->matched_fp_set;
-		memcpy(sess->auth_fp, sess->matched_fp, sizeof(sess->auth_fp));
+		sess->auth_id_kind = sess->matched_id_kind;
+		memcpy(sess->auth_id, sess->matched_id, sizeof(sess->auth_id));
 		sess->auth_identity_set = true;
 		return 0;
 	}
 	if (strcmp(sess->auth_peer_name, sess->matched_peer_name) != 0 ||
-	    sess->auth_fp_set != sess->matched_fp_set ||
-	    (sess->auth_fp_set &&
-	     memcmp(sess->auth_fp, sess->matched_fp, sizeof(sess->auth_fp)))) {
+	    sess->auth_id_kind != sess->matched_id_kind ||
+	    (sess->auth_id_kind != SESSION_ID_NONE &&
+	     memcmp(sess->auth_id, sess->matched_id, sizeof(sess->auth_id)))) {
 		plogmsg(sess->peer_name,
 			"peer %u presented a different identity on rekey, dropping\n",
 			sess->cfg.dco_peer_id);
