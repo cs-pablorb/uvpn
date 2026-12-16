@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
