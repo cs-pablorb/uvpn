@@ -1580,6 +1580,45 @@ static bool slot_inbound(const struct app_ctx *ctx, int s)
  * node-wide options apply to new sessions.
  * Runs in the poll-loop thread (the only safe mutation point), so no locking.
  */
+static int net_sync(struct app_ctx *ctx);
+
+/*
+ * The live mesh sessions take their <peer>'s networks as the reloaded
+ * config has them, without a bounce: the new ones go into the data plane,
+ * then the settings are committed, then the ones gone leave the data
+ * plane, so that nothing routed into the tunnel is without a peer.
+ */
+static void reload_iroutes(struct app_ctx *ctx)
+{
+	static struct peer_iroute gone[MAX_SESSIONS][MAX_IROUTES];
+	int ngone[MAX_SESSIONS] = { 0 };
+	bool changed = false;
+
+	for (int s = 0; s < MAX_SESSIONS; s++) {
+		struct session *ss = ctx->slots[s];
+		const struct peer_id *pe = NULL;
+
+		if (!ss || ss->cfg.pull || !ss->matched_peer_name[0])
+			continue;
+		for (int i = 0; i < ctx->args->peer_count; i++)
+			if (!strcmp(ctx->args->peers[i].name,
+				    ss->matched_peer_name))
+				pe = &ctx->args->peers[i];
+		if (pe && session_set_iroutes(ss, pe->iroutes, pe->iroute_count,
+					      gone[s], &ngone[s])) {
+			plogmsg(ss->peer_name, "reload: %d iroute(s) now, %d gone\n",
+				pe->iroute_count, ngone[s]);
+			changed = true;
+		}
+	}
+	if (!changed)
+		return;
+	net_sync(ctx);
+	for (int s = 0; s < MAX_SESSIONS; s++)
+		if (ctx->slots[s])
+			session_drop_iroutes(ctx->slots[s], gone[s], ngone[s]);
+}
+
 static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 {
 	struct args na;
@@ -1641,8 +1680,10 @@ static void apply_reload(struct app_ctx *ctx, int argc, char **argv)
 			if (ctx->slots[s] && slot_inbound(ctx, s))
 				revoke_session(ctx, s, "tls-groups changed");
 
-	/* Reconcile the trust set (add/revoke peers). */
+	/* Reconcile the trust set (add/revoke peers), then the networks
+	 * behind those that stay. */
 	reload_trust(ctx, &na);
+	reload_iroutes(ctx);
 	memcpy(ctx->peer_keys, ng.peer_keys, sizeof(ctx->peer_keys));
 	OPENSSL_cleanse(&ng, sizeof(ng));
 

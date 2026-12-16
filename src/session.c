@@ -902,6 +902,45 @@ static void iroutes_to_dco(struct session *sess,
 	}
 }
 
+static bool iroute_listed(const struct peer_iroute *r,
+			  const struct peer_iroute *list, int n)
+{
+	for (int i = 0; i < n; i++)
+		if (list[i].fam == r->fam && list[i].prefix == r->prefix &&
+		    !memcmp(list[i].net, r->net, sizeof(r->net)))
+			return true;
+	return false;
+}
+
+bool session_set_iroutes(struct session *sess, const struct peer_iroute *r,
+			 int n, struct peer_iroute *gone, int *ngone)
+{
+	bool changed = n != sess->iroute_count;
+
+	*ngone = 0;
+	for (int i = 0; i < sess->iroute_count; i++)
+		if (!iroute_listed(&sess->iroutes[i], r, n)) {
+			gone[(*ngone)++] = sess->iroutes[i];
+			changed = true;
+		}
+	if (!changed)
+		return false;
+	/* the new ones only: the others are in already */
+	for (int i = 0; sess->dco_peer_registered && i < n; i++)
+		if (!iroute_listed(&r[i], sess->iroutes, sess->iroute_count))
+			iroutes_to_dco(sess, &r[i], 1, true);
+	memcpy(sess->iroutes, r, n * sizeof(*r));
+	sess->iroute_count = n;
+	return true;
+}
+
+void session_drop_iroutes(struct session *sess, const struct peer_iroute *gone,
+			  int ngone)
+{
+	if (sess->dco_peer_registered)
+		iroutes_to_dco(sess, gone, ngone, false);
+}
+
 /* ------------------------------------------------------------------ */
 /* Key installation into DCO                                            */
 /* ------------------------------------------------------------------ */

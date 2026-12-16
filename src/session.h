@@ -446,6 +446,18 @@ bool session_iroute_routable(const struct session *sess,
 			     const struct peer_iroute *r);
 
 /*
+ * Take the @n networks @r as the ones behind the peer of @sess (a reload):
+ * those new are mapped to the peer in the data plane at once, those no
+ * longer listed are copied to @gone (*@ngone of them), still mapped, for
+ * session_drop_iroutes() once the network settings no longer route them.
+ * Returns whether the list changed.
+ */
+bool session_set_iroutes(struct session *sess, const struct peer_iroute *r,
+			 int n, struct peer_iroute *gone, int *ngone);
+void session_drop_iroutes(struct session *sess, const struct peer_iroute *gone,
+			  int ngone);
+
+/*
  * session_start - send the initial HARD_RESET (initiator) or wait
  * (responder).  Call once after session_init().
  */
