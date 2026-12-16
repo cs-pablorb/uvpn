@@ -222,11 +222,12 @@ static void mt_peer_status(const struct platform_peer *peers, int count)
 	for (int i = 0; i < count; i++) {
 		const struct platform_peer *p = &peers[i];
 
-		logmsg("managed-tun: peer-status %s remote=%s proto=%s state=%s server=%d redirect4=%d redirect6=%d uptime=%u retry=%u rx_bytes=%llu tx_bytes=%llu dns=%s domains=%s routes=%s\n",
+		logmsg("managed-tun: peer-status %s remote=%s proto=%s state=%s server=%d redirect4=%d redirect6=%d uptime=%u retry=%u rx_bytes=%llu tx_bytes=%llu addr=%s dns=%s domains=%s routes=%s\n",
 		       p->name, p->remote, p->proto, state[p->state], p->server,
 		       p->redirect4, p->redirect6, p->uptime_secs,
 		       p->retry_secs, (unsigned long long)p->rx_bytes,
-		       (unsigned long long)p->tx_bytes, p->dns ? p->dns : "",
+		       (unsigned long long)p->tx_bytes, p->addr ? p->addr : "",
+		       p->dns ? p->dns : "",
 		       p->domains ? p->domains : "",
 		       p->routes ? p->routes : "");
 	}

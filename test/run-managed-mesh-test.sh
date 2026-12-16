@@ -394,6 +394,21 @@ echo "[managed-mesh] A <-> B OK; B sees A as $src (no NAT on the mesh)."
 grep -E "node-B: peer [0-9]+ .*is up$" "$A_LOG" | head -1 | sed 's/^/  /' \
     || fail "no 'node-B ... is up' line on A"
 
+# peer status, every 2s: the mesh peer with its VPN address, the server
+# with the address it pushed
+for _ in $(seq 1 6); do
+    st=$(grep "managed-tun: peer-status " "$A_LOG" | tail -2 || true)
+    grep -q "^.*peer-status node-B .*state=up .* addr=$B_VPN/32 " <<<"$st" &&
+        grep -q "^.*peer-status .*state=up server=1 .* addr=$PUSHED/24 " <<<"$st" &&
+        break
+    sleep 2
+done
+grep -q "peer-status node-B .*state=up .* addr=$B_VPN/32 " <<<"$st" \
+    || fail "peer status without node-B's VPN address: $st"
+grep -q "peer-status .*state=up server=1 .* addr=$PUSHED/24 " <<<"$st" \
+    || fail "peer status without the server's pushed address: $st"
+echo "[managed-mesh] Peer status reports node-B at $B_VPN and the server's $PUSHED."
+
 # the session ordering, from A's log
 FIRST_UP_LN=$(grep -n -m1 -E ") is up$" "$A_LOG" | cut -d: -f1)
 [ "$CONF_LN" -lt "$FIRST_UP_LN" ] \

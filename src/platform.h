@@ -48,11 +48,12 @@ struct platform_peer {
 	unsigned int uptime_secs; /* time UP */
 	unsigned int retry_secs; /* DOWN: time to the next attempt, 0 if none */
 	uint64_t rx_bytes, tx_bytes; /* tunnel payload while UP */
-	/* what this peer's server pushed, comma-separated, while UP: its
-	 * DNS servers, the domains they are for (none: all names) and its
-	 * routes, "dst/prefix".  NULL when none.
+	/* comma-separated, while UP: a server's pushed addresses, or a mesh
+	 * peer's VPN addresses, "addr/prefix", IPv4 first; and what a server
+	 * pushed: its DNS servers, the domains they are for (none: all names)
+	 * and its routes, "dst/prefix".  NULL when none.
 	 */
-	const char *dns, *domains, *routes;
+	const char *addr, *dns, *domains, *routes;
 };
 
 struct netset;

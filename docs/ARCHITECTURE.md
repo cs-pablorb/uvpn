@@ -694,7 +694,8 @@ without one, the first set is empty until a session is up.
 
 Every 2s the poll loop reads each active peer's tunnel-payload counters
 (`dco_get_peer_stats`) and reports every peer through `peer_status`, with
-what its server pushed.
+its addresses (a server's pushed ones, a mesh peer's VPN ones) and what its
+server pushed.
 
 Besides `uvpn_main` and the stop, reload and challenge-response calls, an
 embedder can validate a config without running it: `uvpn_check_config` parses

@@ -326,7 +326,30 @@ static void list_add(char **l, const char *str)
 
 void netconf_peer_pushed(struct platform_peer *p, const struct session *sess)
 {
-	char *dns = NULL, *dom = NULL, *routes = NULL;
+	char *addr = NULL, *dns = NULL, *dom = NULL, *routes = NULL;
+	char a[INET6_ADDRSTRLEN + 5];
+
+	if (sess->cfg.pull) {
+		if (sess->addr4_pushed) {
+			snprintf(a, sizeof(a), "%s/%d", sess->pushed_addr4,
+				 sess->pushed_prefix4);
+			list_add(&addr, a);
+		}
+		if (sess->addr6_pushed) {
+			snprintf(a, sizeof(a), "%s/%d", sess->pushed_addr6,
+				 sess->pushed_prefix6);
+			list_add(&addr, a);
+		}
+	} else {
+		if (sess->peer_vpn4_set) {
+			snprintf(a, sizeof(a), "%s/32", sess->peer_vpn4_str);
+			list_add(&addr, a);
+		}
+		if (sess->peer_vpn6_set) {
+			snprintf(a, sizeof(a), "%s/128", sess->peer_vpn6_str);
+			list_add(&addr, a);
+		}
+	}
 
 	for (int i = 0; i < sess->pushed_dns_count; i++) {
 		const struct pushed_dns *g = &sess->pushed_dns[i];
@@ -346,6 +369,7 @@ void netconf_peer_pushed(struct platform_peer *p, const struct session *sess)
 			 sess->pushed_routes[i].prefix);
 		list_add(&routes, r);
 	}
+	p->addr = addr;
 	p->dns = dns;
 	p->domains = dom;
 	p->routes = routes;
@@ -353,6 +377,7 @@ void netconf_peer_pushed(struct platform_peer *p, const struct session *sess)
 
 void netconf_peer_free(struct platform_peer *p)
 {
+	free((char *)p->addr);
 	free((char *)p->dns);
 	free((char *)p->domains);
 	free((char *)p->routes);

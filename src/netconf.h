@@ -23,8 +23,9 @@ struct session;
 int netconf_add(struct netset *s, const struct session *const *up, int nup,
 		struct session *const *all, int nall, bool loud);
 
-/* What the server of @sess pushed, into @p's dns/domains/routes (heap,
- * NULL when none), released by netconf_peer_free()
+/* The addresses of @sess's peer and what its server pushed, into @p's
+ * addr/dns/domains/routes (heap, NULL when none), released by
+ * netconf_peer_free()
  */
 void netconf_peer_pushed(struct platform_peer *p, const struct session *sess);
 void netconf_peer_free(struct platform_peer *p);

@@ -247,8 +247,8 @@ ip netns exec "$SRV_NS" ping -c3 -W2 -i0.3 "$CLI_VPN" >/dev/null \
 echo "[managed-tun] Data plane OK in both directions."
 
 # --- peer status ------------------------------------------------------ #
-# every 2s: the server's state, its counters (non-zero after the pings)
-# and what it pushed
+# every 2s: the server's state, its counters (non-zero after the pings),
+# its pushed address and what else it pushed
 echo
 echo "[managed-tun] --- Peer status ---"
 ok=0
@@ -262,7 +262,7 @@ for _ in $(seq 1 6); do
     sleep 2
 done
 [ "$ok" = 1 ] || { echo "[managed-tun] ERROR: no peer-status up line: $line"; exit 1; }
-echo "$line" | grep -q " dns=10.97.0.54,10.97.0.53,fd00:97::53 domains=corp.example,vpn.example routes=172.16.99.0/24$" \
+echo "$line" | grep -q " addr=$CLI_VPN/24 dns=10.97.0.54,10.97.0.53,fd00:97::53 domains=corp.example,vpn.example routes=172.16.99.0/24$" \
     || { echo "[managed-tun] ERROR: peer-status pushed settings: $line"; exit 1; }
 echo "[managed-tun] Peer status reported."
 
