@@ -250,6 +250,56 @@ they stay out of the process list. For the same reason, keep keys in the
 config file (readable by root only) rather than in `--privkey` or
 `--tls-crypt` options on the command line.
 
+### How the keys work
+
+You don't need this to set up a mesh; it explains what the values are and
+how to check them yourself.
+
+**A private key is a seed.** An ML-DSA-65 key pair (FIPS 204) is large: the
+public key alone is 1952 bytes, far too long for a config line. But FIPS 204
+generates a key pair from a 32-byte random seed, deterministically: the same
+seed always gives the same key pair. So `privkey` holds only that seed, and
+uvpn rebuilds the full key pair from it whenever it loads the config. Having
+the seed means having the key, so guard it like one.
+
+**A public key is a hash.** Peers don't pin the full public key either, but
+the SHA-256 of its SubjectPublicKeyInfo, the standard DER encoding of a
+public key, which also names its algorithm. That 32-byte hash is `pubkey`.
+It is safe to hand out: it reveals nothing about the private key, and
+passing off another key under the same hash would mean breaking SHA-256.
+
+**What a handshake checks.** In the TLS 1.3 handshake each node sends its
+full public key as an RFC 7250 raw public key (no certificate is involved)
+and signs the handshake with its private key. The receiving node checks that
+the key is ML-DSA-65, hashes it, and looks for a `<peer>` whose `pubkey` is
+that hash; the signature proves the sender holds the matching private key.
+A key that is not ML-DSA-65, or matches no `<peer>`, ends the handshake.
+
+**Check it with OpenSSL.** Nothing here is specific to uvpn: the `openssl`
+command line (3.5 or later) derives the same values. From the example
+`privkey` above, it prints the example `pubkey`:
+
+```
+$ seed=$(echo d0k/eioFj47whrlVQvLLAuMJsIqOEfJheOGJlgiwDao= | base64 -d | xxd -p -c 64)
+$ openssl genpkey -algorithm ML-DSA-65 -pkeyopt hexseed:$seed |
+    openssl pkey -pubout -outform DER | openssl dgst -sha256 -binary | base64
+LJp0RoT4MTU4MEl8fJ3KpN5t5RWxB8/McacJJisLxi0=
+```
+
+A tls-crypt seed is expanded the same way everywhere: HKDF-SHA256 with no
+salt and the info string `uvpn tls-crypt v1 key`, to 256 bytes. This prints
+the static key `uvpn --tls-crypt-export` gives for the example seed, in hex:
+
+```
+$ seed=$(echo XVodLy6N7IDa8+1kFAiAP1BoCHyKtFCcb0Cl4ap4iaA= | base64 -d | xxd -p -c 64)
+$ openssl kdf -keylen 256 -kdfopt digest:SHA256 -kdfopt hexkey:$seed \
+    -kdfopt 'info:uvpn tls-crypt v1 key' HKDF
+```
+
+Try these with the examples only: they put the seed on the command line,
+where other users of the machine can see it. uvpn's own tools read secrets
+on stdin.
+
 ### Certificate peers
 
 A node may also trust a peer by certificate: its `<peer>` block names it by
