@@ -45,6 +45,7 @@ TESTS=(
     run-rawkey-tcp-test
     run-rawkey-loss-test
     run-peer-test
+    run-iroute-test
     run-mixed-test
     run-tlscrypt-b64-test
     run-auto-dev-test
