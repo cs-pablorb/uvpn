@@ -49,9 +49,10 @@ struct platform_peer {
 	unsigned int retry_secs; /* DOWN: time to the next attempt, 0 if none */
 	uint64_t rx_bytes, tx_bytes; /* tunnel payload while UP */
 	/* comma-separated, while UP: a server's pushed addresses, or a mesh
-	 * peer's VPN addresses, "addr/prefix", IPv4 first; and what a server
-	 * pushed: its DNS servers, the domains they are for (none: all names)
-	 * and its routes, "dst/prefix".  NULL when none.
+	 * peer's VPN addresses, "addr/prefix", IPv4 first; what a server
+	 * pushed: its DNS servers and the domains they are for (none: all
+	 * names); and its routes, "dst/prefix": a server's pushed ones, or
+	 * the networks behind a mesh peer (its iroutes).  NULL when none.
 	 */
 	const char *addr, *dns, *domains, *routes;
 };

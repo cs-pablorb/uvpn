@@ -434,6 +434,16 @@ void netconf_peer_pushed(struct platform_peer *p, const struct session *sess)
 			 sess->pushed_routes[i].prefix);
 		list_add(&routes, r);
 	}
+	/* a mesh peer's: the networks behind it it serves */
+	for (int i = 0; !sess->cfg.pull && i < sess->iroute_count; i++) {
+		const struct peer_iroute *ir = &sess->iroutes[i];
+		char r[INET6_ADDRSTRLEN + 5];
+
+		if (!session_iroute_routable(sess, ir))
+			continue;
+		snprintf(r, sizeof(r), "%s/%d", ir->dst, ir->prefix);
+		list_add(&routes, r);
+	}
 	p->addr = addr;
 	p->dns = dns;
 	p->domains = dom;

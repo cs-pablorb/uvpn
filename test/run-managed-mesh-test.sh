@@ -75,6 +75,7 @@ B_TRANSPORT=192.168.89.2
 SRV_VPN=10.88.0.1
 A_VPN=10.89.0.1
 B_VPN=10.89.0.2
+B_NET=192.0.2.0/24 # behind B, as A's config has it (nothing there)
 PLACEHOLDER_V4=192.0.0.8
 TUN_IF=mtun0
 TUN_MTU=1416
@@ -180,6 +181,8 @@ ca $TMP/ca.crt
 <peer>
 name node-B
 pubkey ${PUB[B]}
+vpn-ip $B_VPN
+iroute $B_NET
 </peer>
 EOF
 cat > "$TMP/B.conf" <<EOF
@@ -394,20 +397,25 @@ echo "[managed-mesh] A <-> B OK; B sees A as $src (no NAT on the mesh)."
 grep -E "node-B: peer [0-9]+ .*is up$" "$A_LOG" | head -1 | sed 's/^/  /' \
     || fail "no 'node-B ... is up' line on A"
 
-# peer status, every 2s: the mesh peer with its VPN address, the server
-# with the address it pushed
+# the network behind B goes via B's VPN address
+last_set | grep -qx "route=$B_NET via $B_VPN" \
+    || { last_set | sed 's/^/  /'; fail "no route to $B_NET via $B_VPN in the set"; }
+echo "[managed-mesh] The set routes $B_NET via node-B ($B_VPN)."
+
+# peer status, every 2s: the mesh peer with its VPN address and the
+# network behind it, the server with the address it pushed
 for _ in $(seq 1 6); do
     st=$(grep "managed-tun: peer-status " "$A_LOG" | tail -2 || true)
-    grep -q "^.*peer-status node-B .*state=up .* addr=$B_VPN/32 " <<<"$st" &&
+    grep -q "^.*peer-status node-B .*state=up .* addr=$B_VPN/32 .* routes=$B_NET$" <<<"$st" &&
         grep -q "^.*peer-status .*state=up server=1 .* addr=$PUSHED/24 " <<<"$st" &&
         break
     sleep 2
 done
-grep -q "peer-status node-B .*state=up .* addr=$B_VPN/32 " <<<"$st" \
-    || fail "peer status without node-B's VPN address: $st"
+grep -q "peer-status node-B .*state=up .* addr=$B_VPN/32 .* routes=$B_NET$" <<<"$st" \
+    || fail "peer status without node-B's VPN address and network: $st"
 grep -q "peer-status .*state=up server=1 .* addr=$PUSHED/24 " <<<"$st" \
     || fail "peer status without the server's pushed address: $st"
-echo "[managed-mesh] Peer status reports node-B at $B_VPN and the server's $PUSHED."
+echo "[managed-mesh] Peer status reports node-B at $B_VPN with $B_NET, and the server's $PUSHED."
 
 # the session ordering, from A's log
 FIRST_UP_LN=$(grep -n -m1 -E ") is up$" "$A_LOG" | cut -d: -f1)
