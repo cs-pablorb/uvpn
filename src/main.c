@@ -2217,14 +2217,21 @@ static int net_build(struct app_ctx *ctx, struct netset *s, bool loud)
 		n++;
 	}
 
-	netset_init(s);
-	/* the tun's own addresses, once there is something to carry */
-	if (n || ctx->args->local_vpn4 || ctx->args->local_vpn6) {
-		if (*ctx->tun_addr4)
-			netset_add_addr(s, ctx->tun_addr4, 32);
-		if (*ctx->tun_addr6)
-			netset_add_addr(s, ctx->tun_addr6, 128);
+	/* the tun's own address of each family the tunnel carries: a static
+	 * one, or one a server pushed, so an embedder's device takes exactly
+	 * the families in use
+	 */
+	bool carry4 = ctx->args->local_vpn4, carry6 = ctx->args->local_vpn6;
+
+	for (int i = 0; i < n; i++) {
+		carry4 |= up[i]->addr4_pushed;
+		carry6 |= up[i]->addr6_pushed;
 	}
+	netset_init(s);
+	if (carry4 && *ctx->tun_addr4)
+		netset_add_addr(s, ctx->tun_addr4, 32);
+	if (carry6 && *ctx->tun_addr6)
+		netset_add_addr(s, ctx->tun_addr6, 128);
 	return netconf_add(s, up, n, ctx->slots, MAX_SESSIONS, loud);
 }
 

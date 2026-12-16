@@ -187,6 +187,25 @@ static void test_wide_routes(void)
 	CHECK(!has_rec("redirect="));
 }
 
+/* A route of a family the server pushed no address of stays out */
+static void test_route_family(void)
+{
+	const struct session *up[] = { &ss };
+
+	pushed("", 0, NULL);
+	route("192.0.2.0", 24);
+	route("2001:db8::", 32);
+	CHECK(netconf_add(&s, up, 1, all, 1, true) == 0);
+	CHECK(has_rec("route=192.0.2.0/24 via 10.8.0.1"));
+	CHECK(!has_rec("route=2001:db8::/32"));
+	CHECK(unit_log_has("leaving out route 2001:db8::/32: no IPv6 address pushed"));
+
+	pushed6();
+	route("2001:db8::", 32);
+	CHECK(netconf_add(&s, up, 1, all, 1, true) == 0);
+	CHECK(has_rec("route=2001:db8::/32 via fd00::1"));
+}
+
 int main(void)
 {
 	unit_init();
@@ -194,5 +213,6 @@ int main(void)
 	RUN(test_dns_route);
 	RUN(test_own_subnet);
 	RUN(test_wide_routes);
+	RUN(test_route_family);
 	return unit_done();
 }

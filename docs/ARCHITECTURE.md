@@ -681,10 +681,12 @@ An embedder's tun (Android's `VpnService`) carries one address per family and
 cannot source packets per route, so uvpn fixes which: the static `ifconfig` /
 `ifconfig-ipv6` address when there is one (a stock `/BITS` suffix is dropped at
 parse time: uvpn routes each peer), else a placeholder (`192.0.0.8`, the RFC
-7600 dummy address, and `fd00:6e:706e::1`). These are the set's addresses;
-each pulled server's address comes as a route to its subnet. Mesh peers see
-the static address as is (with a static address of one family only, mesh
-traffic of the other family carries the placeholder); each pulled server's
+7600 dummy address, and `fd00:6e:706e::1`). The set carries one only for a
+family the tunnel carries, a static address or one a pulled server pushed,
+so the embedder's device takes exactly the families in use; a pushed route
+of a family its server pushed no address of is left out, as nothing could
+come back to it. Each pulled server's address comes as a route to its
+subnet. Mesh peers see the static address as is; each pulled server's
 traffic is source-NAT'd from the tun's address to the address that server
 pushed (`ldco_peer_set_snat`, in `session.c`'s `session_apply_snat`), so
 servers stay independent of each other and of the mesh. With a static

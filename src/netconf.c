@@ -197,7 +197,14 @@ static int add_session(struct netset *s, const struct session *ss,
 		const struct pushed_route *r = &ss->pushed_routes[i];
 		int v6 = strchr(r->dst, ':') != NULL;
 
-		if (has[v6] && r->prefix == prefix[v6] &&
+		if (!has[v6]) {
+			/* no source for it: nothing it carries could return */
+			if (who)
+				plogmsg(who, "leaving out route %s/%d: no IPv%d address pushed\n",
+					r->dst, r->prefix, v6 ? 6 : 4);
+			continue;
+		}
+		if (r->prefix == prefix[v6] &&
 		    same_net(r->dst, addr[v6], r->prefix))
 			continue;
 		keep(s, netset_add_route(s, r->dst, r->prefix, peer[v6], src[v6]),

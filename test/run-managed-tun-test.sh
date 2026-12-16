@@ -142,6 +142,7 @@ ip netns exec "$SRV_NS" "$OPENVPN_BIN" \
     --tls-crypt "$CERTS_DIR/tc.key" \
     --data-ciphers AES-256-GCM \
     --push "route 172.16.99.0 255.255.255.0" \
+    --push "route-ipv6 fd00:99::/64" \
     --push "dhcp-option DNS 10.97.0.1" \
     --push "dns server 2 address 10.97.0.53 [FD00:97:0::53]:5353" \
     --push "dns server 1 address 10.97.0.54" \
@@ -205,15 +206,15 @@ if ip netns exec "$CLI_NS" ip addr show dev "$TUN_IF" | grep -q "inet "; then
 fi
 echo "[managed-tun] device untouched by uvpn (embedder owns it)."
 
-# The set: the FIXED placeholder as the tun's one address per family (uvpn
-# source-NATs it to the server's pushed address), the server's subnet as a
-# route, its VPN address, the pushed route via it; "dns server"s pushed:
-# lowest N first, each with its domains, an address pushed twice once,
-# DoT not used, fd00:97::53 left out (no IPv6 in the tunnel) and, as in
-# stock 2.6+, no dhcp-option DNS.  Nothing else.
+# The set: the FIXED placeholder as the tun's address of each family the
+# tunnel carries, IPv4 only (uvpn source-NATs it to the server's pushed
+# address), the server's subnet as a route, its VPN address, the pushed
+# route via it, the pushed IPv6 route left out (no IPv6 address pushed);
+# "dns server"s pushed: lowest N first, each with its domains, an address
+# pushed twice once, DoT not used, fd00:97::53 left out (no IPv6 in the
+# tunnel) and, as in stock 2.6+, no dhcp-option DNS.  Nothing else.
 GOT=$(last_set)
 WANT="addr=$PLACEHOLDER_V4/32
-addr=fd00:6e:706e::1/128
 route=10.97.0.0/24
 route=10.97.0.1/32
 route=172.16.99.0/24 via 10.97.0.1
@@ -221,6 +222,8 @@ dns=10.97.0.54 corp.example vpn.example
 dns=10.97.0.53"
 [ "$(sort <<<"$GOT")" = "$(sort <<<"$WANT")" ] \
     || { echo "[managed-tun] ERROR: committed set:"; echo "$GOT"; echo "want:"; echo "$WANT"; exit 1; }
+grep -q "leaving out route fd00:99::/64: no IPv6 address pushed" "$CLI_LOG" \
+    || { echo "[managed-tun] ERROR: the IPv6 route without an IPv6 address was not left out"; exit 1; }
 grep -q "leaving out DNS fd00:97::53" "$CLI_LOG" \
     || { echo "[managed-tun] ERROR: the left-out DNS server was not logged"; exit 1; }
 # the empty set at the start (no static address), then the session's
@@ -262,7 +265,7 @@ for _ in $(seq 1 6); do
     sleep 2
 done
 [ "$ok" = 1 ] || { echo "[managed-tun] ERROR: no peer-status up line: $line"; exit 1; }
-echo "$line" | grep -q " addr=$CLI_VPN/24 dns=10.97.0.54,10.97.0.53,fd00:97::53 domains=corp.example,vpn.example routes=172.16.99.0/24$" \
+echo "$line" | grep -q " addr=$CLI_VPN/24 dns=10.97.0.54,10.97.0.53,fd00:97::53 domains=corp.example,vpn.example routes=172.16.99.0/24,fd00:99::/64$" \
     || { echo "[managed-tun] ERROR: peer-status pushed settings: $line"; exit 1; }
 echo "[managed-tun] Peer status reported."
 

@@ -423,6 +423,13 @@ if grep -q "$PLACEHOLDER_V4" "$A_LOG" "$B_LOG" "$SRV_LOG"; then
 fi
 echo "[managed-mesh] Placeholder $PLACEHOLDER_V4 appears nowhere."
 
+# nothing carries IPv6, so the device gets no IPv6 address
+if last_set | grep -q "^addr=.*:"; then
+    last_set | sed 's/^/  /'
+    fail "an IPv6 address in the set, but nothing carries IPv6"
+fi
+echo "[managed-mesh] No IPv6 address in the set (no IPv6 carried)."
+
 # ------------------------------------------------------------------ #
 # 4. Clean shutdown                                                   #
 # ------------------------------------------------------------------ #

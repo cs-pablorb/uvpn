@@ -66,8 +66,9 @@ struct platform_ops {
 	 * settings failed and commits again.  An embedder applies the set
 	 * whole, e.g. in one VpnService.Builder.establish() on Android,
 	 * keeping the old device on failure.  The device carries the set's
-	 * addresses; managed-tun: one per family, the servers' addresses come
-	 * as routes into it (uvpn source-NATs their traffic).
+	 * addresses; managed-tun: one per family the tunnel carries, so a
+	 * family without one stays out of the tunnel, and the servers'
+	 * addresses come as routes into it (uvpn source-NATs their traffic).
 	 */
 	int (*commit)(const struct netset *s);
 
