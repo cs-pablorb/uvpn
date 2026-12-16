@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 
 #include <pthread.h>
+#include <sys/socket.h>
 
 #include "src/config.h"
 #include "src/log.h"
@@ -853,6 +854,92 @@ static void test_link_count(void)
 	CHECK(parse_counts(0, MAX_REMOTES, 0) == 0);
 }
 
+/* iroute: networks behind a <peer>, parsed and normalised */
+static void test_peer_iroutes(void)
+{
+	CHECK(parse(TC RAWKEY "ifconfig 10.10.0.1\n"
+			      "<peer>\nname b\npubkey PUB_B\n"
+			      "vpn-ip 10.10.0.2\nvpn-ip fd00:10::2\n"
+			      "iroute 192.0.2.0/24\n"
+			      "iroute 2001:db8:b:0::/48\n"
+			      "iroute 198.51.100.7/32\n"
+			      "</peer>\n"
+			      "<peer>\nname c\npubkey PUB_C\nvpn-ip 10.10.0.3\n"
+			      "iroute 192.0.2.128/25\n" /* overlapping: fine */
+			      "</peer>\n") == 0);
+	CHECK(A.peer_count == 2);
+
+	const struct peer_id *pe = &A.peers[0];
+
+	CHECK(pe->iroute_count == 3);
+	CHECK(pe->iroutes[0].fam == AF_INET && pe->iroutes[0].prefix == 24 &&
+	      !strcmp(pe->iroutes[0].dst, "192.0.2.0"));
+	CHECK(pe->iroutes[1].fam == AF_INET6 && pe->iroutes[1].prefix == 48 &&
+	      !strcmp(pe->iroutes[1].dst, "2001:db8:b::"));
+	CHECK(!strcmp(pe->iroutes[2].dst, "198.51.100.7") &&
+	      pe->iroutes[2].prefix == 32);
+	CHECK(A.peers[1].iroute_count == 1);
+}
+
+#define IR_PEER(name, pins, lines) \
+	"<peer>\nname " name "\npubkey PUB_" name "\n" pins lines "</peer>\n"
+#define PIN4 "vpn-ip 10.10.0.2\n"
+#define PIN6 "vpn-ip fd00::2\n"
+
+static void test_peer_iroute_errors(void)
+{
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 192.0.2.0\n"),
+	       "bad iroute '192.0.2.0' (want PREFIX/LEN)");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute nope/24\n"),
+	       "bad iroute 'nope/24'");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 192.0.2.0/2x\n"),
+	       "bad iroute '192.0.2.0/2x'");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 192.0.2.0/-1\n"),
+	       "bad iroute");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 0.0.0.0/0\n"),
+	       "the prefix length must be /8-/32 (IPv4) or /16-/128 (IPv6)");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 192.0.2.0/33\n"),
+	       "the prefix length must be");
+	REJECT(TC RAWKEY IR_PEER("b", PIN6, "iroute 2000::/3\n"),
+	       "the prefix length must be");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 192.0.2.1/24\n"),
+	       "iroute '192.0.2.1/24' has host bits set");
+	REJECT(TC RAWKEY IR_PEER("b", PIN6, "iroute 2001:db8:b::1/48\n"),
+	       "has host bits set");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4,
+				 "iroute 192.0.2.0/24\niroute 192.0.2.0/24\n"),
+	       "duplicate iroute '192.0.2.0/24'");
+	/* the vpn-ip of the family: the peer is found by it */
+	REJECT(TC RAWKEY IR_PEER("b", "", "iroute 192.0.2.0/24\n"),
+	       "<peer> b: iroute 192.0.2.0/24 needs a vpn-ip of its family");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 2001:db8::/32\n"),
+	       "<peer> b: iroute 2001:db8::/32 needs a vpn-ip of its family");
+	/* one network, one peer */
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 192.0.2.0/24\n")
+		   IR_PEER("c", "vpn-ip 10.10.0.3\n", "iroute 192.0.2.0/24\n"),
+	       "iroute 192.0.2.0/24 behind both <peer> b and c");
+	/* nor our own address, nor a peer's */
+	REJECT(TC RAWKEY "ifconfig 192.0.2.9\n"
+		   IR_PEER("b", PIN4, "iroute 192.0.2.0/24\n"),
+	       "<peer> b: iroute 192.0.2.0/24 covers our own address 192.0.2.9");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 10.10.0.0/24\n"),
+	       "<peer> b: iroute 10.10.0.0/24 covers the vpn-ip 10.10.0.2 of <peer> b");
+	REJECT(TC RAWKEY IR_PEER("b", PIN4, "iroute 10.20.0.0/16\n")
+		   IR_PEER("c", "vpn-ip 10.20.0.3\n", ""),
+	       "covers the vpn-ip 10.20.0.3 of <peer> c");
+	{
+		char conf[2048];
+		size_t n = snprintf(conf, sizeof(conf),
+				    TC RAWKEY "<peer>\nname b\npubkey P\n" PIN4);
+
+		for (int i = 0; i <= MAX_IROUTES; i++)
+			n += snprintf(conf + n, sizeof(conf) - n,
+				      "iroute 192.0.%d.0/24\n", i);
+		snprintf(conf + n, sizeof(conf) - n, "</peer>\n");
+		REJECT(conf, "<peer>: too many iroutes (max 16)");
+	}
+}
+
 int main(void)
 {
 	unit_init();
@@ -860,6 +947,8 @@ int main(void)
 	RUN(test_peer_fingerprint_x509);
 	RUN(test_peer_mixed_identities);
 	RUN(test_peer_block_errors);
+	RUN(test_peer_iroutes);
+	RUN(test_peer_iroute_errors);
 	RUN(test_peer_names);
 	RUN(test_mesh_identity_required);
 	RUN(test_pull_blocks);

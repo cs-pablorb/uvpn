@@ -15,6 +15,7 @@
 #define MAX_ALTS 16 /* failover remotes of one server or peer */
 #define MAX_FPS 16
 #define MAX_PEERS 16
+#define MAX_IROUTES 16 /* networks behind one <peer> */
 
 /*
  * Transport protocol.  UNSET (the zero-initialised default) means "inherit":
@@ -45,6 +46,14 @@ struct remote_addr {
  * play.  Strings point into the config-file buffer (or argv), which lives
  * until the run ends.
  */
+/* A network behind a <peer>, masked; @dst its address in text form */
+struct peer_iroute {
+	int fam; /* AF_INET / AF_INET6 */
+	uint8_t net[16];
+	int prefix;
+	char dst[46];
+};
+
 struct peer_id {
 	const char *name;
 	/* exactly one: its raw public key, or its certificate fingerprint */
@@ -59,6 +68,11 @@ struct peer_id {
 	 */
 	const char *vpn_ip4;
 	const char *vpn_ip6;
+	/* 'iroute's: the networks behind it, routed to it while it is up;
+	 * each with a vpn-ip pin of its family
+	 */
+	struct peer_iroute iroutes[MAX_IROUTES];
+	int iroute_count;
 	/* its own tls-crypt key, a file or base64 ('tls-crypt') or a nested
 	 * <tls-crypt> block; none = the global one */
 	const char *tls_crypt_file, *tls_crypt_inline;

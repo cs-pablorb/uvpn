@@ -141,8 +141,10 @@ void usage(const char *prog)
 		"\n"
 		"Mesh peers: one <peer> block each, holding a 'name', its 'pubkey'\n"
 		"(raw key) or 'peer-fingerprint' (certificate), optional 'remote'\n"
-		"lines to dial it at (else it dials us) and optional 'vpn-ip'\n"
-		"lines pinning the VPN IPs it may claim.  We present privkey/\n"
+		"lines to dial it at (else it dials us), optional 'vpn-ip'\n"
+		"lines pinning the VPN IPs it may claim and optional 'iroute\n"
+		"PREFIX/LEN' lines for the networks behind it (each needs a\n"
+		"vpn-ip of its family).  We present privkey/\n"
 		"pubkey to them if given, else cert/key.  A peer uses its own\n"
 		"'tls-crypt' key (file or base64, or a nested <tls-crypt>\n"
 		"block) if it has one, else the global one.\n"
@@ -239,6 +241,84 @@ static bool is_number(const char *s)
 		if (!isdigit((unsigned char)*s))
 			return false;
 	return true;
+}
+
+/* Whether network @r holds the address @addr (NULL: no) */
+static bool iroute_covers(const struct peer_iroute *r, const char *addr)
+{
+	uint8_t a[16];
+
+	if (!addr || inet_pton(r->fam, addr, a) != 1)
+		return false;
+	for (int i = 0; i < r->prefix; i++) {
+		uint8_t m = 0x80 >> (i % 8);
+
+		if ((a[i / 8] & m) != (r->net[i / 8] & m))
+			return false;
+	}
+	return true;
+}
+
+static bool iroute_same(const struct peer_iroute *x,
+			const struct peer_iroute *y)
+{
+	return x->fam == y->fam && x->prefix == y->prefix &&
+	       !memcmp(x->net, y->net, sizeof(x->net));
+}
+
+/*
+ * Parse an 'iroute PREFIX/LEN' line of <peer> @pe: a network, without host
+ * bits, of a length the network settings carry (IPv4 /8-/32, IPv6
+ * /16-/128).  Returns 0, or -1 (logged).
+ */
+static int parse_iroute(struct peer_id *pe, const char *val)
+{
+	struct peer_iroute r = { 0 };
+	char addr[64], *end;
+	const char *slash = strchr(val, '/');
+	size_t n = slash ? (size_t)(slash - val) : 0;
+	long prefix;
+
+	if (pe->iroute_count >= MAX_IROUTES) {
+		logmsg("config: <peer>: too many iroutes (max %d)\n",
+		       MAX_IROUTES);
+		return -1;
+	}
+	if (!slash || !n || n >= sizeof(addr) || !isdigit((unsigned char)slash[1]))
+		goto bad;
+	memcpy(addr, val, n);
+	addr[n] = '\0';
+	errno = 0;
+	prefix = strtol(slash + 1, &end, 10);
+	if (*end || errno)
+		goto bad;
+	r.fam = strchr(addr, ':') ? AF_INET6 : AF_INET;
+	if (inet_pton(r.fam, addr, r.net) != 1)
+		goto bad;
+	if (r.fam == AF_INET ? prefix < 8 || prefix > 32 :
+			       prefix < 16 || prefix > 128) {
+		logmsg("config: <peer>: iroute '%s': the prefix length must be /8-/32 (IPv4) or /16-/128 (IPv6)\n",
+		       val);
+		return -1;
+	}
+	r.prefix = (int)prefix;
+	for (int i = r.prefix; i < (r.fam == AF_INET ? 32 : 128); i++)
+		if (r.net[i / 8] & (0x80 >> (i % 8))) {
+			logmsg("config: <peer>: iroute '%s' has host bits set\n",
+			       val);
+			return -1;
+		}
+	inet_ntop(r.fam, r.net, r.dst, sizeof(r.dst));
+	for (int i = 0; i < pe->iroute_count; i++)
+		if (iroute_same(&pe->iroutes[i], &r)) {
+			logmsg("config: <peer>: duplicate iroute '%s'\n", val);
+			return -1;
+		}
+	pe->iroutes[pe->iroute_count++] = r;
+	return 0;
+bad:
+	logmsg("config: <peer>: bad iroute '%s' (want PREFIX/LEN)\n", val);
+	return -1;
 }
 
 /*
@@ -660,6 +740,9 @@ static int store_inline(struct args *a, const char *tag, char *content)
 					return -1;
 				}
 				pe->tls_crypt_file = val;
+			} else if (!strcmp(l, "iroute")) {
+				if (parse_iroute(pe, val) < 0)
+					return -1;
 			} else if (!strcmp(l, "vpn-ip")) {
 				/* pin the VPN IP this peer may claim (one per
 				 * family) */
@@ -687,6 +770,16 @@ static int store_inline(struct args *a, const char *tag, char *content)
 		if (!pe->name || !*pe->name || has_pub == pe->has_fp) {
 			logmsg("config: <peer> requires a 'name' and either a 'pubkey' or a 'peer-fingerprint'\n");
 			return -1;
+		}
+		/* the peer serving a network is found by its VPN IP */
+		for (int i = 0; i < pe->iroute_count; i++) {
+			const struct peer_iroute *r = &pe->iroutes[i];
+
+			if (!(r->fam == AF_INET ? pe->vpn_ip4 : pe->vpn_ip6)) {
+				logmsg("config: <peer> %s: iroute %s/%d needs a vpn-ip of its family\n",
+				       pe->name, r->dst, r->prefix);
+				return -1;
+			}
 		}
 		a->peer_count++;
 	} else if (!strcmp(tag, "connection") || !strcmp(tag, "pull")) {
@@ -1196,6 +1289,17 @@ int parse_args(int argc, char **argv, struct args *a)
 				       y->name);
 				return -1;
 			}
+			/* a network behind two peers: which one serves it */
+			for (int k = 0; k < y->iroute_count; k++)
+				for (int m = 0; m < x->iroute_count; m++)
+					if (iroute_same(&y->iroutes[k],
+							&x->iroutes[m])) {
+						logmsg("uvpn: iroute %s/%d behind both <peer> %s and %s\n",
+						       y->iroutes[k].dst,
+						       y->iroutes[k].prefix,
+						       x->name, y->name);
+						return -1;
+					}
 			/* the same identity twice: the first would always
 			 * match, and its tls-crypt key with it */
 			if ((x->pubkey_b64 && y->pubkey_b64 &&
@@ -1205,6 +1309,36 @@ int parse_args(int argc, char **argv, struct args *a)
 				logmsg("uvpn: <peer> %s and %s: the same identity\n",
 				       x->name, y->name);
 				return -1;
+			}
+		}
+	}
+	/* a network behind a peer must not take our own or a peer's VPN
+	 * address with it */
+	for (int i = 0; i < a->peer_count; i++) {
+		const struct peer_id *pe = &a->peers[i];
+
+		for (int k = 0; k < pe->iroute_count; k++) {
+			const struct peer_iroute *r = &pe->iroutes[k];
+			const char *own = r->fam == AF_INET ? a->local_vpn4 :
+							      a->local_vpn6;
+
+			if (iroute_covers(r, own)) {
+				logmsg("uvpn: <peer> %s: iroute %s/%d covers our own address %s\n",
+				       pe->name, r->dst, r->prefix, own);
+				return -1;
+			}
+			for (int j = 0; j < a->peer_count; j++) {
+				const struct peer_id *o = &a->peers[j];
+				const char *pin = r->fam == AF_INET ?
+							  o->vpn_ip4 :
+							  o->vpn_ip6;
+
+				if (iroute_covers(r, pin)) {
+					logmsg("uvpn: <peer> %s: iroute %s/%d covers the vpn-ip %s of <peer> %s\n",
+					       pe->name, r->dst, r->prefix, pin,
+					       o->name);
+					return -1;
+				}
 			}
 		}
 	}
