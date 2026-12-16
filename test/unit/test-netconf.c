@@ -206,6 +206,89 @@ static void test_route_family(void)
 	CHECK(has_rec("route=2001:db8::/32 via fd00::1"));
 }
 
+/* @ss as mesh peer "b" at 10.8.0.1, fd00::1 if @v6, over 203.0.113.9 */
+static void mesh(bool v6)
+{
+	memset(&ss, 0, sizeof(ss));
+	snprintf(ss.peer_name, sizeof(ss.peer_name), "b");
+	ss.peer_vpn4_set = true;
+	snprintf(ss.peer_vpn4_str, sizeof(ss.peer_vpn4_str), "10.8.0.1");
+	inet_pton(AF_INET, "10.8.0.1", &ss.peer_vpn4);
+	if (v6) {
+		ss.peer_vpn6_set = true;
+		snprintf(ss.peer_vpn6_str, sizeof(ss.peer_vpn6_str), "fd00::1");
+		inet_pton(AF_INET6, "fd00::1", &ss.peer_vpn6);
+	}
+	ss.cfg.peer_addr.ss_family = AF_INET;
+	inet_pton(AF_INET, "203.0.113.9",
+		  &((struct sockaddr_in *)&ss.cfg.peer_addr)->sin_addr);
+	netset_init(&s);
+}
+
+/* An iroute @dst/@prefix behind ss */
+static void iroute(const char *dst, int prefix)
+{
+	struct peer_iroute *r = &ss.iroutes[ss.iroute_count++];
+
+	r->fam = strchr(dst, ':') ? AF_INET6 : AF_INET;
+	inet_pton(r->fam, dst, r->net);
+	snprintf(r->dst, sizeof(r->dst), "%s", dst);
+	r->prefix = prefix;
+}
+
+/* The networks behind a mesh peer are routed via its VPN address */
+static void test_iroutes(void)
+{
+	const struct session *up[] = { &ss };
+
+	mesh(true);
+	iroute("192.0.2.0", 24);
+	iroute("2001:db8:b::", 48);
+	CHECK(netconf_add(&s, up, 1, all, 1, true) == 0);
+	CHECK(has_rec("route=10.8.0.1/32"));
+	CHECK(has_rec("route=192.0.2.0/24 via 10.8.0.1"));
+	CHECK(has_rec("route=2001:db8:b::/48 via fd00::1"));
+
+	/* gone with the session */
+	netset_init(&s);
+	CHECK(netconf_add(&s, up, 0, all, 1, true) == 0);
+	CHECK(!has_rec("route=192.0.2.0/24"));
+}
+
+/* Left out, logged: one of a family the peer has no VPN address of, one
+ * holding a peer's transport address, one holding a tunnel address */
+static void test_iroute_skipped(void)
+{
+	const struct session *up[] = { &ss };
+
+	mesh(false);
+	iroute("2001:db8:b::", 48);
+	iroute("203.0.113.0", 24);
+	iroute("192.0.2.0", 24);
+	netset_add_addr(&s, "192.0.2.1", 32);
+	iroute("198.51.100.0", 24);
+	CHECK(netconf_add(&s, up, 1, all, 1, true) == 0);
+	CHECK(!has_rec("route=2001:db8:b::/48"));
+	CHECK(unit_log_has("leaving out iroute 2001:db8:b::/48: the peer has no VPN address of its family"));
+	CHECK(!has_rec("route=203.0.113.0/24"));
+	CHECK(unit_log_has("leaving out iroute 203.0.113.0/24: it holds a peer's transport address"));
+	CHECK(!has_rec("route=192.0.2.0/24"));
+	CHECK(unit_log_has("leaving out iroute 192.0.2.0/24: it holds an address of the tunnel"));
+	CHECK(has_rec("route=198.51.100.0/24 via 10.8.0.1"));
+}
+
+/* A server's session routes no iroutes, whatever it holds */
+static void test_iroute_not_for_servers(void)
+{
+	const struct session *up[] = { &ss };
+
+	pushed("", 0, NULL);
+	ss.cfg.pull = true;
+	iroute("198.51.100.0", 24);
+	CHECK(netconf_add(&s, up, 1, all, 1, true) == 0);
+	CHECK(!has_rec("route=198.51.100.0/24"));
+}
+
 int main(void)
 {
 	unit_init();
@@ -214,5 +297,8 @@ int main(void)
 	RUN(test_own_subnet);
 	RUN(test_wide_routes);
 	RUN(test_route_family);
+	RUN(test_iroutes);
+	RUN(test_iroute_skipped);
+	RUN(test_iroute_not_for_servers);
 	return unit_done();
 }

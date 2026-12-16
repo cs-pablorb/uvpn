@@ -131,6 +131,44 @@ static bool is_transport(struct session *const *all, int nall,
 	return false;
 }
 
+/* Whether network @r holds the address @a of family @fam */
+static bool in_iroute(const struct peer_iroute *r, int fam, const void *a)
+{
+	const unsigned char *b = a;
+
+	if (fam != r->fam)
+		return false;
+	for (int i = 0; i < r->prefix; i++) {
+		unsigned char m = 0x80 >> (i % 8);
+
+		if ((b[i / 8] & m) != (r->net[i / 8] & m))
+			return false;
+	}
+	return true;
+}
+
+/* Why network @r cannot go into the tunnel, NULL if it can: it holds a
+ * peer's transport address, which the tunnel would then carry itself, or
+ * one of the tunnel's own addresses in @s
+ */
+static const char *iroute_conflict(const struct netset *s,
+				   const struct peer_iroute *r,
+				   struct session *const *all, int nall)
+{
+	const void *a;
+
+	for (int i = 0; i < nall; i++) {
+		int fam = all[i] ? transport(all[i], &a) : 0;
+
+		if (fam && in_iroute(r, fam, a))
+			return "it holds a peer's transport address";
+	}
+	for (int i = 0; i < s->naddr; i++)
+		if (in_iroute(r, s->addr[i].ip.fam, s->addr[i].ip.b))
+			return "it holds an address of the tunnel";
+	return NULL;
+}
+
 static bool has_redirect(const struct netset *s, int v6)
 {
 	for (int i = 0; i < s->nredirect; i++)
@@ -188,6 +226,26 @@ static int add_session(struct netset *s, const struct session *ss,
 			     netset_add_route(s, peer[v6], v6 ? 128 : 32, NULL,
 					      src[v6]),
 			     who, "route %s/%d", peer[v6], v6 ? 128 : 32);
+
+	/* the networks behind a mesh peer go via its VPN address too, those
+	 * of a family it has one of
+	 */
+	for (int i = 0; !ss->cfg.pull && i < ss->iroute_count; i++) {
+		const struct peer_iroute *r = &ss->iroutes[i];
+		int v6 = r->fam == AF_INET6;
+		const char *why = session_iroute_routable(ss, r) ?
+					  iroute_conflict(s, r, all, nall) :
+					  "the peer has no VPN address of its family";
+
+		if (why) {
+			if (who)
+				plogmsg(who, "leaving out iroute %s/%d: %s\n",
+					r->dst, r->prefix, why);
+			continue;
+		}
+		keep(s, netset_add_route(s, r->dst, r->prefix, peer[v6], src[v6]),
+		     who, "iroute %s/%d", r->dst, r->prefix);
+	}
 
 	/* pushed routes go via the peer's VPN address, so that the kernel
 	 * ovpn MP path resolves the subnet's next hop to the peer; one to its
