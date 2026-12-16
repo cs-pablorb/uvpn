@@ -369,6 +369,21 @@ IPv6 is first-class throughout: the transport endpoint and each inner VPN
 address are independent, and a session may carry a v4 address, a v6 address, or
 both. Fully IPv6-only meshes work (no IPv4 anywhere).
 
+A `<peer>` may list networks behind its node (`iroute`, CIDR), each needing
+a `vpn-ip` pin of its family in the same block; config load refuses one
+listed behind two peers or holding a VPN address of ours or of a peer. A
+session snapshots its `<peer>`'s iroutes when it adopts it. Once its keys
+are in, each one goes into the data plane (`ldco_route_add`, which the
+userspace backend's lookup and reverse-path check use, and the Windows
+driver learns through its iroute ioctls; a no-op on the kernel backend)
+and the network settings route it via the peer's VPN address, the gateway
+by which the kernel's multipeer device picks the peer. On teardown the
+settings drop them first, then `ldco_route_del`, then the peer goes, so
+nothing routed into the tunnel is ever left without a peer. A reload
+changing only a `<peer>`'s iroutes keeps its sessions: the new ones go
+into the data plane, the settings are committed, then the gone ones leave
+the data plane.
+
 ### Simultaneous open
 
 If both ends dial each other, both send `HARD_RESET_CLIENT_V2`
@@ -639,7 +654,9 @@ in place (no copies). Notable rules:
   `<peer>` link adopts its reloaded `<peer>`, a session whose `<peer>` or
   server fingerprint is gone is revoked, and an inbound session whose
   `<peer>`'s tls-crypt key changed (its own, or the global one it uses) is
-  dropped, leaving the other peers' sessions alone. `keepalive`,
+  dropped, leaving the other peers' sessions alone; a `<peer>` whose
+  iroutes changed keeps its sessions, which take the new ones (see
+  [Mesh mode](#mesh-mode)). `keepalive`,
   `reneg-sec`, `redirect-gateway` and the global cert/key apply to new
   sessions. `dev`, `port`, `proto`, `ifconfig`,
   `ifconfig-ipv6` and `privkey`/`pubkey` need a restart: a reload changing one
@@ -658,8 +675,9 @@ for off-band authentication and a `socket_created` hook.
 
 The network settings (`struct netset`, `netset.h`) are the complete set in
 effect: the tun's addresses, routes (with an optional next-hop gateway and
-source), a redirect per family, the peers' transport addresses to keep
-outside the tunnel when there is one, and DNS. `main.c` builds the set from
+source; a mesh peer's iroutes go via its VPN address), a redirect per
+family, the peers' transport addresses to keep outside the tunnel when
+there is one, and DNS. `main.c` builds the set from
 the static addresses and every session that is up, in the order they came
 up, and commits it whole when it differs from what is in effect: checked
 at startup, when a session comes up or goes, and every 2 s, which retries a

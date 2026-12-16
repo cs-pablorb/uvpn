@@ -220,6 +220,38 @@ side. Within a `<peer>`, `vpn-ip ADDR` (one per family) limits the VPN
 addresses that node may claim. A top-level `pubkey` line is optional: if
 present, it must match `privkey`.
 
+### Networks behind a peer
+
+A node can front networks of its own, a site LAN for instance, for the
+others. Each node that reaches them lists them as `iroute PREFIX/LEN`
+lines (CIDR, IPv4 or IPv6, up to 16) in that node's `<peer>` block, next
+to a `vpn-ip` of the same family, which the routes go via. While the
+peer's session is up, those networks are routed into the tunnel via its
+VPN address; when it goes, so do they. With more than one peer, packets
+from it are accepted only from its VPN addresses and its iroutes.
+
+Node B reaches 192.168.50.0/24 and 2001:db8:50::/48 behind A:
+
+```
+<peer>
+name node-A
+pubkey LJp0RoT4MTU4MEl8fJ3KpN5t5RWxB8/McacJJisLxi0=
+vpn-ip 10.10.0.1
+vpn-ip fd00:10::1
+iroute 192.168.50.0/24
+iroute 2001:db8:50::/48
+</peer>
+```
+
+A forwards for its networks (`net.ipv4.ip_forward=1`,
+`net.ipv6.conf.all.forwarding=1`) and the hosts there route the mesh's
+addresses back via A. A network is refused at load if it has host bits
+set, is wider than /8 (IPv4) or /16 (IPv6), is listed behind two peers,
+or holds our `ifconfig` address or a peer's `vpn-ip`; one holding a peer's
+transport address or a tunnel address is left out and logged when the
+session comes up. A reload applies changed iroutes without dropping the
+session.
+
 ### tls-crypt key forms
 
 A `tls-crypt` value may be:
