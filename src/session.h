@@ -18,6 +18,7 @@
 
 #include <openssl/ssl.h>
 
+#include "config.h" /* struct peer_iroute */
 #include "crypto.h"
 #include "proto.h"
 #include "reliable.h"
@@ -26,7 +27,6 @@
 /* Forward declarations */
 typedef struct ldco_context ldco_context_t;
 typedef struct ldco_socket ldco_socket_t;
-struct peer_id; /* config.h: a trusted raw-key peer (name + pubkey) */
 struct session;
 
 /* ------------------------------------------------------------------ */
@@ -244,6 +244,13 @@ struct session {
 	bool rawkey_mode;
 	char matched_peer_name[64];
 
+	/* The networks behind the matched <peer>, as the config had them
+	 * when the peer was matched or last reloaded: routed to the peer,
+	 * those of a family it has a VPN address of, while it is up.
+	 */
+	struct peer_iroute iroutes[MAX_IROUTES];
+	int iroute_count;
+
 	/* The pinned identity this session authenticated against (recorded
 	 * by the verify callback): a certificate fingerprint or a raw-key
 	 * hash, never confused for one another.  It lets a rekey be held to
@@ -431,6 +438,12 @@ void session_free(struct session *sess);
  * ldco_del_peer() is not called again.
  */
 void session_teardown(struct session *sess, bool from_kernel);
+
+/* Whether the peer of @sess can serve network @r (a VPN address of its
+ * family)
+ */
+bool session_iroute_routable(const struct session *sess,
+			     const struct peer_iroute *r);
 
 /*
  * session_start - send the initial HARD_RESET (initiator) or wait

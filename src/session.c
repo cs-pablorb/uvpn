@@ -862,6 +862,46 @@ static void session_apply_snat(struct session *sess)
 	}
 }
 
+/* Whether the peer of @sess serves network @r: it has a VPN address of
+ * its family, by which its traffic is routed to it
+ */
+bool session_iroute_routable(const struct session *sess,
+			     const struct peer_iroute *r)
+{
+	return r->fam == AF_INET ? sess->peer_vpn4_set : sess->peer_vpn6_set;
+}
+
+/* Map the @n networks @list behind the peer of @sess to it in the data
+ * plane, or take them away (@add false); a no-op on the kernel backend,
+ * which routes by the system table
+ */
+static void iroutes_to_dco(struct session *sess,
+			   const struct peer_iroute *list, int n, bool add)
+{
+	for (int i = 0; i < n; i++) {
+		const struct peer_iroute *r = &list[i];
+		const struct in_addr *d4 = NULL;
+		const struct in6_addr *d6 = NULL;
+		int ret;
+
+		if (!session_iroute_routable(sess, r))
+			continue;
+		if (r->fam == AF_INET)
+			d4 = (const struct in_addr *)r->net;
+		else
+			d6 = (const struct in6_addr *)r->net;
+		ret = add ? ldco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
+					  d4, d6, r->prefix) :
+			    ldco_route_del(sess->cfg.dco, sess->cfg.dco_peer_id,
+					  d4, d6, r->prefix);
+		if (ret < 0 && !(ret == -ENOENT && !add))
+			plogmsg(sess->peer_name, "iroute %s/%d: %s: %s\n",
+				r->dst, r->prefix,
+				add ? "cannot add" : "cannot remove",
+				strerror(-ret));
+	}
+}
+
 /* ------------------------------------------------------------------ */
 /* Key installation into DCO                                            */
 /* ------------------------------------------------------------------ */
@@ -1020,6 +1060,8 @@ static int install_keys(struct session *sess)
 			ldco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id, &d4,
 				      NULL, r->prefix);
 	}
+	iroutes_to_dco(sess, sess->iroutes, sess->iroute_count, true);
+
 	/* redirect-gateway: a default route per requested family (IPv4 by
 	 * default, IPv6 with the "ipv6" flag, IPv4 dropped by "!ipv4"),
 	 * gated on actually having an address of that family.
@@ -1692,6 +1734,8 @@ void session_teardown(struct session *sess, bool from_kernel)
 
 	if (sess->dco_peer_registered) {
 		if (!from_kernel) {
+			iroutes_to_dco(sess, sess->iroutes, sess->iroute_count,
+				       false);
 			int ret = ldco_del_peer(sess->cfg.dco,
 					       sess->cfg.dco_peer_id);
 			if (ret < 0 && ret != -ENOENT)
@@ -1814,11 +1858,13 @@ static int verify_peer_ca_cb(int preverify_ok, X509_STORE_CTX *ctx)
 /* TLS peer raw public-key verification callback (WireGuard-style)       */
 /* ------------------------------------------------------------------ */
 
-/* Adopt <peer> @pe as this session's identity */
+/* Adopt <peer> @pe as this session's identity, with its networks */
 static void peer_entry_adopt(struct session *sess, const struct peer_id *pe)
 {
 	snprintf(sess->matched_peer_name, sizeof(sess->matched_peer_name),
 		 "%s", pe->name);
+	memcpy(sess->iroutes, pe->iroutes, sizeof(sess->iroutes));
+	sess->iroute_count = pe->iroute_count;
 }
 
 #ifndef UVPN_WOLFSSL /* RFC 7250 raw public keys: OpenSSL only */
