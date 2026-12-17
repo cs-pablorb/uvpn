@@ -8,6 +8,9 @@
  * Copyright (C) 2026 Clavenza Srl
  * Author: Antonio Quartulli <antonio@clavenza.it>
  */
+/* session.c sends through test_socket_send(), defined below, so the test
+ * does not depend on how libdco is linked */
+#define ldco_socket_send test_socket_send
 #include "src/session.c"
 
 #include "unit.h"
@@ -592,13 +595,14 @@ struct gate_link {
 };
 
 /* Send @opcode with control @payload over @l to responder @s */
-static void gate_send(struct gate_link *l, struct session *s, uint8_t opcode,
-		      const uint8_t *payload, size_t len)
+static void gate_send_key(struct gate_link *l, struct session *s,
+			  uint8_t opcode, uint8_t key_id,
+			  const uint8_t *payload, size_t len)
 {
 	uint8_t plain[128], wire[256];
 	int n;
 
-	plain[0] = pkt_header_encode(opcode, 0);
+	plain[0] = pkt_header_encode(opcode, key_id);
 	memcpy(plain + 1, l->peer_sid, SESSION_ID_SIZE);
 	memcpy(plain + 1 + SESSION_ID_SIZE, payload, len);
 	n = tls_crypt_wrap(&l->init, &l->pid, plain, 1 + SESSION_ID_SIZE + len,
@@ -606,6 +610,12 @@ static void gate_send(struct gate_link *l, struct session *s, uint8_t opcode,
 	if (n < 0)
 		exit(2);
 	session_recv_packet(s, wire, (size_t)n, NULL, 0);
+}
+
+static void gate_send(struct gate_link *l, struct session *s, uint8_t opcode,
+		      const uint8_t *payload, size_t len)
+{
+	gate_send_key(l, s, opcode, 0, payload, len);
 }
 
 /* A CONTROL payload, packet id 1: no ACKs, or one naming @sid */
@@ -794,6 +804,287 @@ static void test_rekey_identity_rawkey(void)
 	free(s);
 }
 
+/* What the sessions send */
+static struct {
+	int n;
+	uint8_t pkt[8][MAX_PKT_SIZE + 128];
+	size_t len[8];
+} sent;
+
+int test_socket_send(ldco_context_t *dco, ldco_socket_t *sock,
+		     const uint8_t *pkt, size_t len, const struct sockaddr *dst,
+		     socklen_t dstlen)
+{
+	(void)dco;
+	(void)sock;
+	(void)dst;
+	(void)dstlen;
+	if (sent.n < 8 && len <= sizeof(sent.pkt[0])) {
+		memcpy(sent.pkt[sent.n], pkt, len);
+		sent.len[sent.n++] = len;
+	}
+	return 0;
+}
+
+/* Sent packet @i of @s: its opcode and key id, the one id it acknowledges
+ * (-1 for none) and, for a control packet, its packet id */
+struct sent_pkt {
+	uint8_t opcode, key_id;
+	int64_t ack, pkt_id;
+};
+
+static struct sent_pkt sent_decode(const struct session *s, int i)
+{
+	struct tls_wrap_key k = { 0 };
+	struct sent_pkt r = { .ack = -1, .pkt_id = -1 };
+	uint8_t plain[MAX_PKT_SIZE];
+	size_t n, at = 1;
+	uint32_t v;
+
+	memcpy(k.ka_dec, s->cfg.wrap_key.ka_enc, 32);
+	memcpy(k.ke_dec, s->cfg.wrap_key.ke_enc, 32);
+	if (tls_crypt_unwrap(&k, sent.pkt[i], sent.len[i], plain, &n) < 0) {
+		fprintf(stderr, "sent packet %d does not unwrap\n", i);
+		exit(2);
+	}
+	pkt_header_decode(sent.pkt[i][0], &r.opcode, &r.key_id);
+	if (plain[0] == 1) {
+		memcpy(&v, plain + 1, 4);
+		r.ack = ntohl(v);
+	}
+	at += plain[0] ? 4 * plain[0] + SESSION_ID_SIZE : 0;
+	if (r.opcode != P_ACK_V1 && at + 4 <= n) {
+		memcpy(&v, plain + at, 4);
+		r.pkt_id = ntohl(v);
+	}
+	return r;
+}
+
+/* A control payload: no ACKs, packet id @pkt_id, then @len bytes */
+static size_t ctl(uint8_t *out, uint32_t pkt_id, const void *data, size_t len)
+{
+	uint32_t v = htonl(pkt_id);
+
+	out[0] = 0;
+	memcpy(out + 1, &v, 4);
+	if (len)
+		memcpy(out + 5, data, len);
+	return 5 + len;
+}
+
+/* A responder session on @l whose key @key_id is up, its peer's session id
+ * known and echoed: what a completed handshake leaves */
+static struct session *up_session(struct gate_link *l, SSL_CTX *ctx,
+				  uint8_t key_id)
+{
+	struct session *s = new_session(NULL, NULL);
+
+	memset(l, 0, sizeof(*l));
+	memset(l->init.ka_enc, 1, 32);
+	memset(l->init.ke_enc, 2, 32);
+	memset(l->peer_sid, 3, SESSION_ID_SIZE);
+	memcpy(s->cfg.wrap_key.ka_dec, l->init.ka_enc, 32);
+	memcpy(s->cfg.wrap_key.ke_dec, l->init.ke_enc, 32);
+	memset(s->cfg.wrap_key.ka_enc, 6, 32);
+	memset(s->cfg.wrap_key.ke_enc, 7, 32);
+	memset(s->session_id, 4, SESSION_ID_SIZE);
+	memcpy(s->peer_session_id, l->peer_sid, SESSION_ID_SIZE);
+	s->peer_session_id_known = true;
+	s->peer_echoed_sid = true;
+	s->tls_started = true;
+	reliable_init(&s->rel_send);
+	reliable_init(&s->rel_recv);
+	/* the old stream had moved on */
+	s->rel_recv.recv_next_id = 5;
+	s->rel_send.send_next_id = 4;
+	s->ssl_ctx = ctx;
+	s->key_id = key_id;
+	s->state = SESS_ACTIVE;
+	return s;
+}
+
+static void up_free(struct session *s)
+{
+	SSL_free(s->ssl);
+	free(s);
+}
+
+static void send_reset(struct gate_link *l, struct session *s, uint8_t key_id,
+		       uint32_t pkt_id)
+{
+	uint8_t pl[8];
+
+	sent.n = 0;
+	gate_send_key(l, s, P_CONTROL_SOFT_RESET_V1, key_id, pl,
+		      ctl(pl, pkt_id, NULL, 0));
+}
+
+/* Nothing changed and nothing went out */
+static void check_untouched(const struct session *s, uint8_t key_id)
+{
+	CHECK(s->key_id == key_id && !s->rekeying && s->state == SESS_ACTIVE);
+	CHECK(s->rel_recv.recv_next_id == 5 && s->rel_send.send_next_id == 4);
+	CHECK(sent.n == 0);
+}
+
+/* The peer's SOFT_RESET for the next key starts the rekey on our side */
+static void test_soft_reset_join(void)
+{
+	SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+	struct gate_link l;
+	struct session *s = up_session(&l, ctx, 1);
+	struct sent_pkt p;
+
+	unit_log_reset();
+	send_reset(&l, s, 2, 0);
+	CHECK(s->key_id == 2 && s->rekeying && s->state == SESS_TLS_HANDSHAKE);
+	CHECK_LOG("rekey: peer renegotiates (key_id 2)");
+	/* the reset was packet 0 of its stream */
+	CHECK(s->rel_recv.recv_next_id == 1 && recv_held(s) == 0);
+	/* ours, packet 0 of our new stream, carries the ACK of it */
+	CHECK(s->rel_send.send_next_id == 1);
+	CHECK(s->rel_send.send[0].active && s->rel_send.send[0].packet_id == 0 &&
+	      s->rel_send.send[0].opcode == P_CONTROL_SOFT_RESET_V1);
+	CHECK(sent.n == 1);
+	p = sent_decode(s, 0);
+	CHECK(p.opcode == P_CONTROL_SOFT_RESET_V1 && p.key_id == 2);
+	CHECK(p.pkt_id == 0 && p.ack == 0);
+	up_free(s);
+
+	/* key ids wrap from 7 to 1: 0 is never a renegotiated key */
+	s = up_session(&l, ctx, 7);
+	send_reset(&l, s, 0, 0);
+	check_untouched(s, 7);
+	send_reset(&l, s, 1, 0);
+	CHECK(s->key_id == 1 && s->rekeying);
+	up_free(s);
+	SSL_CTX_free(ctx);
+}
+
+/* A reset that is not packet 0, or for a key that is neither the next nor
+ * the current one, changes nothing and is not acknowledged */
+static void test_soft_reset_ignored(void)
+{
+	SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+	struct gate_link l;
+	struct session *s = up_session(&l, ctx, 1);
+
+	send_reset(&l, s, 2, 1);
+	check_untouched(s, 1);
+	send_reset(&l, s, 3, 0);
+	check_untouched(s, 1);
+	up_free(s);
+
+	/* nor does the next key's reset do anything before a key is up */
+	s = up_session(&l, ctx, 1);
+	s->state = SESS_TLS_HANDSHAKE;
+	send_reset(&l, s, 2, 0);
+	CHECK(s->key_id == 1 && !s->rekeying && s->state == SESS_TLS_HANDSHAKE);
+	CHECK(s->rel_recv.recv_next_id == 5 && sent.n == 0);
+	up_free(s);
+	SSL_CTX_free(ctx);
+}
+
+/* The current key's reset again: acknowledged again, and nothing else */
+static void test_soft_reset_again(void)
+{
+	SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+	struct gate_link l;
+	struct session *s = up_session(&l, ctx, 2);
+	struct sent_pkt p;
+
+	/* the rekey is done, but our ACK of the reset was lost */
+	send_reset(&l, s, 2, 0);
+	CHECK(s->key_id == 2 && !s->rekeying && s->state == SESS_ACTIVE);
+	CHECK(s->rel_recv.recv_next_id == 5 && s->rel_send.send_next_id == 4);
+	CHECK(sent.n == 1);
+	p = sent_decode(s, 0);
+	CHECK(p.opcode == P_ACK_V1 && p.key_id == 2 && p.ack == 0);
+	up_free(s);
+
+	/* still rekeying: no second rekey */
+	s = up_session(&l, ctx, 2);
+	s->rekeying = true;
+	s->state = SESS_TLS_HANDSHAKE;
+	s->rel_recv.recv_next_id = 1;
+	send_reset(&l, s, 2, 0);
+	CHECK(s->key_id == 2 && s->rel_recv.recv_next_id == 1);
+	CHECK(s->rel_send.send_next_id == 4);
+	CHECK(sent.n == 1);
+	p = sent_decode(s, 0);
+	CHECK(p.opcode == P_ACK_V1 && p.ack == 0);
+
+	/* both sides reset at once: theirs is packet 0 of what we receive */
+	s->rel_recv.recv_next_id = 0;
+	send_reset(&l, s, 2, 0);
+	CHECK(s->rel_recv.recv_next_id == 1);
+	CHECK(sent.n == 1 && sent_decode(s, 0).ack == 0);
+	up_free(s);
+	SSL_CTX_free(ctx);
+}
+
+/* We started the rekey; the peer's reset is late, and its first TLS packets
+ * came ahead of it */
+static struct session *overtaken(struct gate_link *l, SSL_CTX *ctx)
+{
+	struct session *s = up_session(l, ctx, 1);
+
+	if (rekey_begin(s) < 0) {
+		fprintf(stderr, "rekey_begin() failed\n");
+		exit(2);
+	}
+	return s;
+}
+
+/* Packets that came ahead of the reset are delivered once it arrives, in
+ * order, and only those the receive gates let in */
+static void test_soft_reset_releases(void)
+{
+	SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+	struct gate_link l;
+	struct session *s = overtaken(&l, ctx);
+	uint8_t pl[16];
+
+	/* a TLS record header in two parts: out of order, it is not one */
+	sent.n = 0;
+	gate_send_key(&l, s, P_CONTROL_V1, 2, pl, ctl(pl, 2, "\x00\x10", 2));
+	gate_send_key(&l, s, P_CONTROL_V1, 2, pl, ctl(pl, 1, "\x16\x03\x01", 3));
+	CHECK(recv_held(s) == 2 && s->rel_recv.recv_next_id == 0);
+	CHECK(sent.n == 2 && sent_decode(s, 0).ack == 2 &&
+	      sent_decode(s, 1).ack == 1);
+
+	send_reset(&l, s, 2, 0);
+	CHECK(s->rel_recv.recv_next_id == 3 && recv_held(s) == 0);
+	/* TLS took the five bytes as one header and waits for the record */
+	CHECK(s->state == SESS_TLS_HANDSHAKE);
+	CHECK(BIO_ctrl_pending(SSL_get_rbio(s->ssl)) == 0);
+	CHECK(sent.n == 1 && sent_decode(s, 0).ack == 0);
+	up_free(s);
+
+	/* before the peer echoes our session id, its TLS data is not held,
+	 * so the reset has nothing to release */
+	s = overtaken(&l, ctx);
+	s->peer_echoed_sid = false;
+	gate_send_key(&l, s, P_CONTROL_V1, 2, pl, ctl(pl, 1, "\x16\x03\x01", 3));
+	CHECK(recv_held(s) == 0);
+	send_reset(&l, s, 2, 0);
+	CHECK(s->rel_recv.recv_next_id == 1 && recv_held(s) == 0);
+	CHECK(BIO_ctrl_pending(SSL_get_rbio(s->ssl)) == 0);
+	up_free(s);
+
+	/* nor TLS data the owner refuses: the session fails, taking nothing */
+	s = overtaken(&l, ctx);
+	s->tls_started = false;
+	s->cfg.tls_start = count_tls_start;
+	tls_start_answer = false;
+	gate_send_key(&l, s, P_CONTROL_V1, 2, pl, ctl(pl, 1, "\x16\x03\x01", 3));
+	CHECK(s->state == SESS_ERROR && recv_held(s) == 0);
+	send_reset(&l, s, 2, 0);
+	CHECK(s->rel_recv.recv_next_id == 0 && sent.n == 0);
+	up_free(s);
+	SSL_CTX_free(ctx);
+}
+
 int main(void)
 {
 	unit_init();
@@ -822,5 +1113,9 @@ int main(void)
 	RUN(test_duplicate_reack);
 	RUN(test_rekey_identity);
 	RUN(test_rekey_identity_rawkey);
+	RUN(test_soft_reset_join);
+	RUN(test_soft_reset_ignored);
+	RUN(test_soft_reset_again);
+	RUN(test_soft_reset_releases);
 	return unit_done();
 }
