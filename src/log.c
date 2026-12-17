@@ -8,19 +8,32 @@
 
 #define _GNU_SOURCE
 
+#include "compat.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #include "log.h"
+#include "uvpn.h"
 
 /* Optional sink: when set, every formatted line goes there instead of
  * stderr (the JNI bridge forwards lines to logcat / the app).
  */
-static log_sink_fn g_sink;
+static uvpn_log_fn g_sink;
 static void *g_sink_data;
+static _Thread_local char *t_capture;
+static _Thread_local size_t t_capture_len;
 
-void log_set_sink(log_sink_fn fn, void *user_data)
+void log_capture(char *buf, size_t len)
+{
+	t_capture = len ? buf : NULL;
+	t_capture_len = len;
+	if (t_capture)
+		*t_capture = '\0';
+}
+
+void uvpn_set_log_sink(uvpn_log_fn fn, void *user_data)
 {
 	g_sink = fn;
 	g_sink_data = user_data;
@@ -31,6 +44,17 @@ static void vlogmsg(const char *peer, const char *fmt, va_list ap)
 	struct timespec ts;
 	struct tm tm;
 	char buf[24];
+
+	if (t_capture) {
+		size_t n = strlen(t_capture);
+
+		if (peer && n < t_capture_len)
+			n += (size_t)snprintf(t_capture + n, t_capture_len - n,
+					      "%s: ", peer);
+		if (n < t_capture_len)
+			vsnprintf(t_capture + n, t_capture_len - n, fmt, ap);
+		return;
+	}
 
 	/* Same wall-clock prefix for both paths, so an embedder's log (the JNI
 	 * bridge / app) reads like the daemon's stderr and shows time passing.

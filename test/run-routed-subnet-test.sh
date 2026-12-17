@@ -12,7 +12,7 @@
 #
 # Topology: stock OpenVPN --server with a host address that lives behind
 # it (192.0.2.1, local on the server) and a pushed route to that subnet.
-# uvpn --pull connects and must ping 192.0.2.1 — a destination that is
+# uvpn pulls from it and must ping 192.0.2.1 — a destination that is
 # NOT the peer's VPN address — through the tunnel:
 #
 #   client 10.96.0.2  ──tunnel──>  server 10.96.0.1 ──local──> 192.0.2.1
@@ -126,10 +126,10 @@ ip netns exec "$SRV_NS" "$OPENVPN_BIN" \
     >>"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 
-# --- uvpn --pull ----------------------------------------------------- #
-echo "[routed] Starting uvpn --pull..."
+# --- uvpn (pulling) ------------------------------------------------- #
+echo "[routed] Starting uvpn (pulling)..."
 ip netns exec "$CLI_NS" "$UVPN" \
-    --pull --port "$VPN_PORT" --dev tun0 \
+    --port "$VPN_PORT" --dev tun0 \
     --remote "$SRV_TRANSPORT" "$VPN_PORT" \
     --tls-crypt "$CERTS_DIR/tc.key" \
     --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
@@ -150,7 +150,7 @@ done
 echo "[routed] Tunnel up; gateway $SRV_VPN reachable."
 
 # uvpn must have installed the pushed route
-ip netns exec "$CLI_NS" ip route show | grep -q "192.0.2.0/24" \
+ip netns exec "$CLI_NS" ip route show | grep "192.0.2.0/24" >/dev/null \
     || { echo "[routed] ERROR: pushed route 192.0.2.0/24 not installed on the client"; exit 1; }
 
 # --- the actual test: reach a host BEHIND the server ----------------- #

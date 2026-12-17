@@ -1,11 +1,13 @@
 #!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
-# run-rawkey-test.sh — WireGuard-style raw Ed25519 key authentication
+# run-rawkey-test.sh — WireGuard-style raw ML-DSA-65 key authentication
 #
-# Two uvpn nodes authenticate each other with raw Ed25519 keypairs (no
+# Two uvpn nodes authenticate each other with raw ML-DSA-65 keys (no
 # X.509 files): each carries its own privkey/pubkey and trusts the other
 # by a <peer> block (name + pubkey).  A third node R presents a keypair
-# neither side trusts and must be rejected.
+# neither side trusts and must be rejected.  Every tls-crypt key is a seed
+# from --genkey-tls-crypt: a global one, and A and B share their own in
+# their <peer> blocks.
 #
 # Topology: A, B and the rogue R share an L2 segment (bridge in a "switch"
 # netns).  A initiates to B; B listens; R initiates to B.
@@ -15,7 +17,10 @@
 #   [uvpn-R] vethR --+
 #
 # Checks:
-#   1. --genkey produces a usable privkey/pubkey pair (used for the keys)
+#   1. --genkey produces a usable privkey/pubkey pair (used for the keys),
+#      --genkey-tls-crypt a usable tls-crypt seed
+#   1b. an Ed25519 privkey or <peer> pubkey from an older uvpn is refused
+#      at start, with a pointer to --genkey
 #   2. A <-> B VPN connectivity both ways
 #   3. identity adoption: each side logs the session under the configured
 #      <peer> name (the CN-equivalent), not the transport address
@@ -25,11 +30,19 @@
 #      block).  Trusted node M, pinned to another address, announcing
 #      A's VPN IP is rejected; trusted unpinned node D announcing it is
 #      rejected too, the address being held by A.  A<->B stays up.
+#   7. reload: D comes back with an address of its own; B reloads with
+#      node-D pinned to another key, and drops D's session only
+#   8. handshake burst: rogue nodes with unknown keys on six more hosts
+#      keep starting full handshakes with B, each one an ML-DSA-65
+#      signature for B; B rejects them all while A<->B keeps passing
+#      traffic and stays up
 #
 # Runs UNPRIVILEGED (unshare -r -m -n); backend-independent (run under
 # LIBDCO_BACKEND=userspace too).
 #
 # Usage:  bash test/run-rawkey-test.sh
+#         RAWKEY_PROTO=tcp bash test/run-rawkey-test.sh   (all over TCP:
+#         the several-kilobyte ML-DSA-65 flights on a byte stream)
 
 set -euo pipefail
 
@@ -46,7 +59,6 @@ mount -t tmpfs tmpfs /run
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 UVPN="${UVPN_BIN:-$SCRIPT_DIR/../build/uvpn}"
-CERTS_DIR="$SCRIPT_DIR/certs"
 
 LIBDCO_BUILD="${LIBDCO_BUILD:-$SCRIPT_DIR/../../libdco/build}"
 if [ -d "$LIBDCO_BUILD" ]; then
@@ -56,6 +68,7 @@ fi
 ALL_NS=(A B R M D)
 SW_NS="uvpn-sw"
 VPN_PORT=1194
+PROTO=${RAWKEY_PROTO:-udp}
 CONNECT_TIMEOUT=30
 RENEG_SEC=15
 REKEY_TIMEOUT=45
@@ -70,6 +83,9 @@ declare -A NAME=(      [A]=node-A       [B]=node-B       [R]=node-R
 # VPN IP pins B holds for its peers ('vpn-ip' in the <peer> block)
 declare -A PIN=(       [A]=10.97.0.1    [M]=10.97.0.8 )
 declare -A PRIV=() PUB=() PID=() LOG=()
+# check 8: the rogue hosts, and their restart loops
+BURST_HOSTS=6 BURST_PER_HOST=3 BURST_SECS=12
+BURST_PIDS=()
 for n in "${ALL_NS[@]}"; do
     LOG[$n]="/tmp/uvpn-rawkey-$n-$$.log"
 done
@@ -79,10 +95,18 @@ cleanup() {
     for n in "${ALL_NS[@]}"; do
         [ -n "${PID[$n]:-}" ] && kill "${PID[$n]}" 2>/dev/null || true
     done
+    for p in "${BURST_PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+    for i in $(seq 1 "$BURST_HOSTS"); do
+        ip netns pids "uvpn-X$i" 2>/dev/null | xargs -r kill 2>/dev/null || true
+    done
     sleep 0.3
     for n in "${ALL_NS[@]}"; do
         ip netns del "uvpn-$n" 2>/dev/null || true
     done
+    for i in $(seq 1 "$BURST_HOSTS"); do
+        ip netns del "uvpn-X$i" 2>/dev/null || true
+    done
+    rm -f /tmp/uvpn-rawkey-X*-$$.*
     ip netns del "$SW_NS" 2>/dev/null || true
     rm -f /tmp/uvpn-rawkey-*-$$.conf
     if [ $rc -eq 0 ]; then
@@ -101,23 +125,21 @@ trap cleanup EXIT
 
 [ -x "$UVPN" ] || { echo "[rawkey] ERROR: $UVPN not found — run ninja first"; exit 1; }
 [ -c /dev/net/tun ] || { echo "[rawkey] ERROR: /dev/net/tun missing"; exit 1; }
-# tls-crypt stays mandatory; reuse the suite's static key
-[ -f "$CERTS_DIR/tc.key" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 
 # ------------------------------------------------------------------ #
 # 1. Generate a raw keypair per node via the binary's own --genkey    #
 # ------------------------------------------------------------------ #
 
-# Raw-key mode needs Ed25519, which the OpenSSL backend has but wolfSSL's
-# OpenSSL-compat EVP layer does not (no Ed25519 keygen — see CLAUDE.md).
+# Raw-key mode needs ML-DSA-65, which the OpenSSL backend has but wolfSSL's
+# OpenSSL-compat EVP layer does not.
 # Probe via --genkey; if the backend cannot generate a key, SKIP (exit 0)
 # rather than fail, so the whole-matrix run stays green on such a build.
-if ! "$UVPN" --genkey | grep -q '^privkey '; then
-    echo "[rawkey] SKIP: crypto backend has no Ed25519 keygen (OpenSSL-only)"
+if ! "$UVPN" --genkey | grep '^privkey ' >/dev/null; then
+    echo "[rawkey] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi
 
-echo "[rawkey] Generating Ed25519 keypairs with 'uvpn --genkey'..."
+echo "[rawkey] Generating ML-DSA-65 keys with 'uvpn --genkey'..."
 for n in "${ALL_NS[@]}"; do
     out=$("$UVPN" --genkey)
     PRIV[$n]=$(awk '/^privkey /{print $2}' <<<"$out")
@@ -128,6 +150,39 @@ for n in "${ALL_NS[@]}"; do
     fi
 done
 echo "[rawkey] --genkey OK (${#ALL_NS[@]} keypairs)."
+
+# tls_crypt_seed: a fresh seed from the binary's own --genkey-tls-crypt
+tls_crypt_seed() {
+    local seed
+    seed=$("$UVPN" --genkey-tls-crypt | awk '/^tls-crypt /{print $2}')
+    [ "${#seed}" -eq 44 ] || { echo "[rawkey] ERROR: --genkey-tls-crypt printed no seed" >&2; exit 1; }
+    echo "$seed"
+}
+TC_GLOBAL=$(tls_crypt_seed)
+TC_AB=$(tls_crypt_seed)
+
+# old_key_refused <privkey> <peer pubkey>: uvpn must stop at start
+old_key_refused() {
+    local conf="/tmp/uvpn-rawkey-old-$$.conf" out
+    printf 'dev tun0\nifconfig 10.97.0.1\nprivkey %s\n<peer>\nname old\npubkey %s\n</peer>\ntls-crypt %s\n' \
+        "$1" "$2" "$TC_GLOBAL" > "$conf"
+    chmod 600 "$conf"
+    if out=$(timeout 5 "$UVPN" --config "$conf" 2>&1); then
+        echo "[rawkey] ERROR: uvpn ran with an old Ed25519 key"; exit 1
+    fi
+    rm -f "$conf"
+    grep -q "an Ed25519 key from an older uvpn; generate an ML-DSA key with --genkey" <<<"$out" \
+        || { echo "[rawkey] ERROR: no clear error for an old key: $out"; exit 1; }
+}
+if command -v openssl >/dev/null 2>&1; then
+    old_priv=$(openssl genpkey -algorithm ed25519 -outform DER | base64 -w0)
+    old_pub=$(openssl genpkey -algorithm ed25519 | openssl pkey -pubout -outform DER | base64 -w0)
+    old_key_refused "${PRIV[A]}" "$old_pub"
+    old_key_refused "$old_priv" "${PUB[B]}"
+    echo "[rawkey] Old Ed25519 keys refused with a clear error."
+else
+    echo "[rawkey] SKIP (partial): openssl missing, no old-key check"
+fi
 
 # ------------------------------------------------------------------ #
 # Namespace setup: A, B, R on a shared bridge                         #
@@ -154,35 +209,45 @@ echo "[rawkey] Namespaces ready."
 # Start a node.  trust_list: node names whose pubkey this node trusts #
 # ------------------------------------------------------------------ #
 
-# start_node <name> "<remotes>" "<trusted nodes>"
-start_node() {
+# write_conf <name> "<dialed nodes>" "<trusted nodes>"
+# (a dialed node must also be trusted: its <peer> carries the remote)
+write_conf() {
     local n=$1 remotes=$2 trusted=$3
     local conf="/tmp/uvpn-rawkey-$n-$$.conf"
     {
         echo "port $VPN_PORT"
+        echo "proto $PROTO"
         echo "dev tun0"
         echo "ifconfig ${VPN[$n]}"
         echo "keepalive 2 10"
         echo "reneg-sec $RENEG_SEC"
         echo "privkey ${PRIV[$n]}"
         echo "pubkey ${PUB[$n]}"
-        for r in $remotes; do
-            echo "remote ${TRANSPORT[$r]} $VPN_PORT"
-        done
         for t in $trusted; do
             echo "<peer>"
             echo "name ${NAME[$t]}"
             echo "pubkey ${PUB[$t]}"
+            case " $remotes " in
+                *" $t "*) echo "remote ${TRANSPORT[$t]} $VPN_PORT" ;;
+            esac
             if [ "$n" = B ] && [ -n "${PIN[$t]:-}" ]; then
                 echo "vpn-ip ${PIN[$t]}"
             fi
+            case "$n$t" in
+                AB|BA) echo "tls-crypt $TC_AB" ;;
+            esac
             echo "</peer>"
         done
-        echo "<tls-crypt>"
-        cat "$CERTS_DIR/tc.key"
-        echo "</tls-crypt>"
+        echo "tls-crypt $TC_GLOBAL"
     } > "$conf"
     chmod 600 "$conf"
+}
+
+# start_node <name> "<dialed nodes>" "<trusted nodes>"
+start_node() {
+    local n=$1 conf="/tmp/uvpn-rawkey-$1-$$.conf"
+
+    write_conf "$@"
     ip netns exec "uvpn-$n" "$UVPN" --config "$conf" >>"${LOG[$n]}" 2>&1 &
     PID[$n]=$!
 }
@@ -287,3 +352,108 @@ c=$(grep -Ec 'peer [0-9]+ .* is up' "${LOG[B]}" || true)
 [ "$c" -eq 1 ] || { echo "[rawkey] ERROR: B's session with A bounced"; exit 1; }
 ping_ab 1 2 || { echo "[rawkey] ERROR: A<->B degraded after D's claim"; exit 1; }
 echo "[rawkey] Duplicate VPN IP claim rejected; A <-> B unaffected."
+
+# ------------------------------------------------------------------ #
+# 7. Reload with a changed <peer> pubkey drops only that peer         #
+# ------------------------------------------------------------------ #
+
+VPN[D]=10.97.0.6
+echo "[rawkey] Restarting D with its own VPN IP ${VPN[D]}..."
+start_node D "B" "B"
+start=$SECONDS
+until grep -Eq "node-D: .*is up" "${LOG[B]}"; do
+    if [ $((SECONDS - start)) -ge "$CONNECT_TIMEOUT" ]; then
+        echo "[rawkey] ERROR: D did not come up"; exit 1
+    fi
+    sleep 1
+done
+echo "[rawkey] Reloading B with node-D pinned to R's key..."
+PUB[D]=${PUB[R]}
+write_conf B "" "A M D"
+kill -HUP "${PID[B]}"
+start=$SECONDS
+until grep -q "node-D: reload: <peer> revoked, dropping session" "${LOG[B]}"; do
+    if [ $((SECONDS - start)) -ge 10 ]; then
+        echo "[rawkey] ERROR: B kept node-D's session"; exit 1
+    fi
+    sleep 0.5
+done
+if grep -q "node-A: reload:" "${LOG[B]}"; then
+    echo "[rawkey] ERROR: the reload dropped node-A too"; exit 1
+fi
+c=$(grep -Ec 'node-A: .*is up' "${LOG[B]}" || true)
+[ "$c" -eq 1 ] || { echo "[rawkey] ERROR: B's session with A bounced"; exit 1; }
+ping_ab 1 2 || { echo "[rawkey] ERROR: A<->B degraded after the reload"; exit 1; }
+echo "[rawkey] Reload dropped node-D only; A <-> B unaffected."
+
+# ------------------------------------------------------------------ #
+# 8. A burst of handshakes with unknown keys                          #
+# ------------------------------------------------------------------ #
+
+kill "${PID[D]}" 2>/dev/null || true; PID[D]=""
+echo "[rawkey] Rogue burst: $BURST_HOSTS hosts x $BURST_PER_HOST nodes, unknown keys, ${BURST_SECS}s..."
+for i in $(seq 1 "$BURST_HOSTS"); do
+    ns="uvpn-X$i"
+    ip netns add "$ns"
+    ip link add "vethX$i" type veth peer name "vethX$i-br"
+    ip link set "vethX$i" netns "$ns"
+    ip link set "vethX$i-br" netns "$SW_NS"
+    ip netns exec "$ns" ip addr add "192.168.97.$((30 + i))/24" dev "vethX$i"
+    ip netns exec "$ns" ip link set "vethX$i" up
+    ip netns exec "$ns" ip link set lo up
+    ip netns exec "$SW_NS" ip link set "vethX$i-br" master br0
+    ip netns exec "$SW_NS" ip link set "vethX$i-br" up
+    for j in $(seq 1 "$BURST_PER_HOST"); do
+        conf="/tmp/uvpn-rawkey-X$i-$j-$$.conf"
+        {
+            echo "port $((2000 + j))"
+            echo "proto $PROTO"
+            echo "dev tun$j"
+            echo "ifconfig 10.97.1.$((10 * i + j))"
+            echo "privkey $("$UVPN" --genkey | awk '/^privkey /{print $2}')"
+            echo "<peer>"
+            echo "name ${NAME[B]}"
+            echo "pubkey ${PUB[B]}"
+            echo "remote ${TRANSPORT[B]} $VPN_PORT"
+            echo "</peer>"
+            echo "tls-crypt $TC_GLOBAL"
+        } > "$conf"
+        chmod 600 "$conf"
+    done
+done
+
+rejected0=$(grep -c "matches no configured <peer>" "${LOG[B]}" || true)
+ups0=$(grep -Ec 'peer [0-9]+ .* is up' "${LOG[B]}" || true)
+for i in $(seq 1 "$BURST_HOSTS"); do
+    for j in $(seq 1 "$BURST_PER_HOST"); do
+        (
+            end=$((SECONDS + BURST_SECS))
+            while [ "$SECONDS" -lt "$end" ]; do
+                ip netns exec "uvpn-X$i" "$UVPN" \
+                    --config "/tmp/uvpn-rawkey-X$i-$j-$$.conf" \
+                    >>"/tmp/uvpn-rawkey-X$i-$j-$$.log" 2>&1 &
+                p=$!
+                sleep 2
+                kill "$p" 2>/dev/null || true
+                wait "$p" 2>/dev/null || true
+            done
+        ) &
+        BURST_PIDS+=($!)
+    done
+done
+ping_out=$(ip netns exec uvpn-A ping -c 60 -i 0.2 -W 1 "${VPN[B]}" 2>&1 || true)
+for p in "${BURST_PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
+BURST_PIDS=()
+
+loss=$(sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' <<<"$ping_out")
+rejected=$(( $(grep -c "matches no configured <peer>" "${LOG[B]}" || true) - rejected0 ))
+ups=$(( $(grep -Ec 'peer [0-9]+ .* is up' "${LOG[B]}" || true) - ups0 ))
+echo "[rawkey] Burst: B rejected $rejected handshakes, A->B ping loss ${loss:-?}%."
+[ "$rejected" -ge 20 ] || { echo "[rawkey] ERROR: too few rogue handshakes reached B ($rejected)"; exit 1; }
+[ "$ups" -eq 0 ] || { echo "[rawkey] ERROR: a rogue node came up"; exit 1; }
+[ -n "$loss" ] && awk -v l="$loss" 'BEGIN { exit !(l <= 5) }' \
+    || { echo "[rawkey] ERROR: the tunnel stalled during the burst: $ping_out"; exit 1; }
+c=$(grep -Ec 'node-A: .*is up' "${LOG[B]}" || true)
+[ "$c" -eq 1 ] || { echo "[rawkey] ERROR: B's session with A bounced"; exit 1; }
+ping_ab 1 2 || { echo "[rawkey] ERROR: A<->B degraded after the burst"; exit 1; }
+echo "[rawkey] Burst rejected; A <-> B kept passing traffic."
