@@ -641,6 +641,37 @@ static void test_disk(void)
 	CHECK(g_r.action == PH_NONE && h.read_since == 0);
 }
 
+/* a reply returned by value, as a C++ caller may */
+static struct ph_reply pressed(struct ph_host *h, const char *action)
+{
+	struct ph_reply r;
+	ph_press(h, action, &DOWN, 1000, &r);
+	return r;
+}
+
+/* a reply holds its messages: copied or returned, it says the same */
+static void test_copy(void)
+{
+	struct ph_host h;
+	ph_init(&h);
+	req(&h, "op=account-set\nstate=signed-out\n", &DOWN, 1000);
+	/* filled in place, copied, the original overwritten: an old reply,
+	 * pointing into itself, would say xxx */
+	struct ph_reply r, c;
+	ph_press(&h, "sign-in", &DOWN, 1000, &r);
+	CHECK(!strcmp(r.event.p, "ev=user\naction=sign-in\n") &&
+	      r.event.len == strlen(r.event.p) && !r.event.failed);
+	CHECK(has(r.text.p, "status=ok"));
+	c = r;
+	memset(&r, 'x', sizeof(r));
+	CHECK(!strcmp(c.event.p, "ev=user\naction=sign-in\n"));
+	CHECK(has(c.text.p, "status=ok") && c.text.len == strlen(c.text.p));
+	/* returned by value (the old one fails this under ASan only) */
+	req(&h, "op=account-set\nstate=signed-out\n", &DOWN, 1000);
+	c = pressed(&h, "sign-in");
+	CHECK(!strcmp(c.event.p, "ev=user\naction=sign-in\n"));
+}
+
 /* every output's worst case fits its PH_*_MAX, and one that does not is
  * marked, never cut off unsaid */
 static void test_sizes(void)
@@ -737,6 +768,7 @@ int main(void)
 	test_reason_and_id();
 	test_disk();
 	test_sizes();
+	test_copy();
 	printf("%d checks, %d failed\n", g_checks, g_failed);
 	return g_failed ? 1 : 0;
 }

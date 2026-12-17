@@ -50,13 +50,21 @@ static void out_kv(struct ph_out *o, const char *key, const char *value)
 static void reply_init(struct ph_reply *r)
 {
 	memset(r, 0, sizeof(*r));
-	ph_out_init(&r->text, r->text_buf, sizeof(r->text_buf));
-	ph_out_init(&r->event, r->event_buf, sizeof(r->event_buf));
+}
+
+/* key=value appended to @m, through a ph_out over it for the call */
+static void msg_kv(struct ph_msg *m, const char *key, const char *value)
+{
+	struct ph_out o = { m->p, m->len, sizeof(m->p), m->failed };
+
+	out_kv(&o, key, value);
+	m->len = o.len;
+	m->failed = o.failed;
 }
 
 static void ok(struct ph_reply *r)
 {
-	out_kv(&r->text, "status", "ok");
+	msg_kv(&r->text, "status", "ok");
 }
 
 /* @why may be the platform's (a profile check): one line, cut, as any
@@ -65,9 +73,9 @@ static void refused(struct ph_reply *r, const char *err, const char *why)
 {
 	char msg[PH_TEXT + 1];
 	ph_clean(why, strlen(why), msg, sizeof(msg));
-	out_kv(&r->text, "status", "error");
-	out_kv(&r->text, "errno", err);
-	out_kv(&r->text, "message", msg);
+	msg_kv(&r->text, "status", "error");
+	msg_kv(&r->text, "errno", err);
+	msg_kv(&r->text, "message", msg);
 }
 
 /* ------------------------------------------------------------------ */
@@ -376,7 +384,8 @@ static void read_disk(struct ph_host *h, const char *id, uint64_t now,
 		h->read_gen = 1;
 	r->read = h->read_gen;
 	copy(h->read_id, sizeof(h->read_id), id);
-	ph_out_init(&r->text, r->text_buf, sizeof(r->text_buf));
+	/* the reply is ph_read_done's */
+	memset(&r->text, 0, sizeof(r->text));
 	r->action = PH_READ_DISK;
 }
 
@@ -489,7 +498,7 @@ void ph_request(struct ph_host *h, const char *msg, size_t len,
 		return;
 	}
 	if (id[0])
-		out_kv(&r->text, "id", id);
+		msg_kv(&r->text, "id", id);
 	get(msg, len, "op", op, sizeof(op));
 	if (!strcmp(op, "tunnel-up"))
 		tunnel_up(h, msg, len, t, profile_error, r);
@@ -564,8 +573,8 @@ void ph_press(struct ph_host *h, const char *action, const struct ph_tunnel *t,
 		}
 		h->held = 0;
 	}
-	out_kv(&r->event, "ev", "user");
-	out_kv(&r->event, "action", action);
+	msg_kv(&r->event, "ev", "user");
+	msg_kv(&r->event, "action", action);
 	ok(r);
 }
 

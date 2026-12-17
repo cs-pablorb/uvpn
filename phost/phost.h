@@ -56,7 +56,7 @@ extern "C" {
 
 /* An output: text appended to the caller's buffer, NUL-ended.  One that
  * phost fills for the provider is one message: send it as one, if not
- * empty */
+ * empty.  It points at the buffer, which the caller keeps alive */
 struct ph_out {
 	char *p;
 	size_t len, cap;
@@ -121,15 +121,23 @@ enum ph_action {
 	PH_READ_DISK, /* read each fixed volume's encryption: ph_read_done */
 };
 
-/* Not to be copied, or moved: text and event point into it */
+/* A message held whole: p NUL-ended, failed as a ph_out's.  It points at
+ * nothing, so a struct holding it may be copied or returned */
+struct ph_msg {
+	size_t len;
+	int failed;
+	char p[PH_MSG_MAX];
+};
+
+/* What a request or a press comes to.  Copied or returned it says the
+ * same, but profile: valid only as long as the request is */
 struct ph_reply {
 	/* to the requester: the provider, or for a press the GUI */
-	struct ph_out text;
+	struct ph_msg text;
 	/* for a press: to the provider, if anything (ph_event's) */
-	struct ph_out event;
-	char text_buf[PH_MSG_MAX], event_buf[PH_MSG_MAX]; /* theirs */
+	struct ph_msg event;
 	enum ph_action action;
-	const char *profile; /* into the request */
+	const char *profile; /* PH_START: into the request's own memory */
 	size_t profile_len;
 	/* op=log: the provider's line, for the platform's log; empty if none */
 	char log[PH_TEXT + 1];
