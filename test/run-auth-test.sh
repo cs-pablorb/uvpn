@@ -19,7 +19,10 @@
 #   3. the credentials stay with the server: an inbound mesh peer of the
 #      pulling uvpn (a second uvpn dialing its --port) completes a session
 #      but never receives them (it would log "sent auth-user-pass")
-#   4. wrong credentials are rejected: uvpn reports AUTH_FAILED and never
+#   4. the pushed token stays out of uvpn's log: uvpn logs the push as
+#      'auth-token [redacted]', and no token the server generated (it
+#      logs them at --verb 7) appears anywhere in uvpn's log
+#   5. wrong credentials are rejected: uvpn reports AUTH_FAILED and never
 #      gets a data plane
 #
 # Runs UNPRIVILEGED (unshare -r -m -n).
@@ -126,7 +129,7 @@ start_server() {
         --keepalive 2 10 \
         --reneg-sec "$SRV_RENEG" \
         --disable-dco \
-        --verb 3 \
+        --verb 7 \
         >>"$SRV_LOG" 2>&1 &
     SRV_PID=$!
 }
@@ -192,7 +195,6 @@ done
 [ "$up" = 1 ] || { echo "[auth] ERROR: tunnel did not come up with valid credentials"; exit 1; }
 [ "$(wc -l < "$COUNTER" 2>/dev/null)" = 1 ] \
     || { echo "[auth] ERROR: verify script ran $(wc -l < "$COUNTER" 2>/dev/null || echo 0) times after connect (expected 1)"; exit 1; }
-grep -q "push.*auth-token\|auth-token" "$CLI_LOG" 2>/dev/null || true  # informational
 echo "[auth] Authenticated; tunnel up."
 
 # --- phase 2: token renegotiations ------------------------------------ #
@@ -216,6 +218,27 @@ calls=$(wc -l < "$COUNTER")
 ip netns exec "$CLI_NS" ping -c3 -W2 -i0.3 "$SRV_VPN" >/dev/null \
     || { echo "[auth] ERROR: tunnel dead after rekeys"; exit 1; }
 echo "[auth] $rekeys rekeys completed on the pushed token (verify script ran once); tunnel OK."
+
+# the token is a credential: uvpn must log the push only in redacted form
+grep -q "pull: server pushed 'auth-token \[redacted\]'" "$CLI_LOG" \
+    || { echo "[auth] ERROR: no redacted auth-token push in uvpn's log"; exit 1; }
+if grep -a "auth-token" "$CLI_LOG" | grep -av "auth-token\(-user\)\? \[redacted\]" \
+        | grep -aq "auth-token"; then
+    echo "[auth] ERROR: uvpn logged an auth-token line without redaction"
+    exit 1
+fi
+# every token the server generated (initial and renewals), from its log
+mapfile -t tokens < <(grep -ao "Generated token for client: [^ ]*" "$SRV_LOG" \
+    | awk '{ print $NF }' | sort -u)
+[ "${#tokens[@]}" -ge 1 ] \
+    || { echo "[auth] ERROR: the server did not log its generated tokens (needs --verb 7 and a debug-enabled build)"; exit 1; }
+for t in "${tokens[@]}"; do
+    if grep -aqF -- "$t" "$CLI_LOG"; then
+        echo "[auth] ERROR: auth-token value $t found in uvpn's log"
+        exit 1
+    fi
+done
+echo "[auth] auth-token redacted: none of the ${#tokens[@]} server-generated token(s) in uvpn's log."
 
 # --- phase 3: credentials never reach a mesh peer --------------------- #
 # A uvpn mesh peer next to the server (own port, nodeB identity, which the
