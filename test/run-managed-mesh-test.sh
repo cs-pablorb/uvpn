@@ -123,7 +123,7 @@ command -v python3 >/dev/null || fail "no python3"
 [ -f "$CERTS_DIR/tc.key" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 
 # Raw-key mode needs ML-DSA-65 (OpenSSL backend only): SKIP like run-rawkey-test
-if ! "$UVPN" --genkey | grep -q '^privkey '; then
+if ! "$UVPN" --genkey | grep '^privkey ' >/dev/null; then
     echo "[managed-mesh] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi
@@ -325,7 +325,7 @@ UP_LN=$(grep -n -m1 -E ") is up$|data channel active" "$A_LOG" | cut -d: -f1 || 
 grep -q "managed-tun: socket-created [0-9]" "$A_LOG" || fail "no socket-created report"
 
 # uvpn must not have touched the device itself
-if ip -n "$A_NS" -4 addr show dev "$TUN_IF" | grep -q "inet "; then
+if ip -n "$A_NS" -4 addr show dev "$TUN_IF" | grep "inet " >/dev/null; then
     fail "an address appeared on $TUN_IF without the embedder installing it"
 fi
 
@@ -366,7 +366,7 @@ wait_ping "$A_NS" "$SRV_VPN" "A -> S ($SRV_VPN)"
 echo "[managed-mesh] A -> S up after $((SECONDS - start))s."
 [ -n "$PUSHED" ] || fail "no pushed address in A's log"
 case $PUSHED in 10.88.0.*) ;; *) fail "pushed address $PUSHED not in 10.88.0.0/24" ;; esac
-if ip -n "$A_NS" -4 addr show dev "$TUN_IF" | grep -q "inet $PUSHED/"; then
+if ip -n "$A_NS" -4 addr show dev "$TUN_IF" | grep "inet $PUSHED/" >/dev/null; then
     fail "the pushed address $PUSHED is on $TUN_IF (must be a route only)"
 fi
 naddr=$(ip -n "$A_NS" -4 -o addr show dev "$TUN_IF" | wc -l)
@@ -398,7 +398,7 @@ grep -E "node-B: peer [0-9]+ .*is up$" "$A_LOG" | head -1 | sed 's/^/  /' \
     || fail "no 'node-B ... is up' line on A"
 
 # the network behind B goes via B's VPN address
-last_set | grep -qx "route=$B_NET via $B_VPN" \
+last_set | grep -x "route=$B_NET via $B_VPN" >/dev/null \
     || { last_set | sed 's/^/  /'; fail "no route to $B_NET via $B_VPN in the set"; }
 echo "[managed-mesh] The set routes $B_NET via node-B ($B_VPN)."
 
@@ -432,7 +432,7 @@ fi
 echo "[managed-mesh] Placeholder $PLACEHOLDER_V4 appears nowhere."
 
 # nothing carries IPv6, so the device gets no IPv6 address
-if last_set | grep -q "^addr=.*:"; then
+if last_set | grep "^addr=.*:" >/dev/null; then
     last_set | sed 's/^/  /'
     fail "an IPv6 address in the set, but nothing carries IPv6"
 fi
@@ -451,7 +451,7 @@ for _ in $(seq 1 20); do
 done
 kill -0 "$A_PID" 2>/dev/null && fail "A did not exit on SIGTERM"
 A_PID=""
-grep "managed-tun: commit " "$A_LOG" | tail -1 | grep -q "commit 0$" \
+grep "managed-tun: commit " "$A_LOG" | tail -1 | grep "commit 0$" >/dev/null \
     || fail "the empty set not committed at teardown"
 echo "[managed-mesh] A exited cleanly; teardown committed the empty set."
 echo "[managed-mesh] Total $((SECONDS - T0))s."

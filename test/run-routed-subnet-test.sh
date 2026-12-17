@@ -150,7 +150,7 @@ done
 echo "[routed] Tunnel up; gateway $SRV_VPN reachable."
 
 # uvpn must have installed the pushed route
-ip netns exec "$CLI_NS" ip route show | grep -q "192.0.2.0/24" \
+ip netns exec "$CLI_NS" ip route show | grep "192.0.2.0/24" >/dev/null \
     || { echo "[routed] ERROR: pushed route 192.0.2.0/24 not installed on the client"; exit 1; }
 
 # --- the actual test: reach a host BEHIND the server ----------------- #

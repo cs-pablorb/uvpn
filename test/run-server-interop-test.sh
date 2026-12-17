@@ -405,7 +405,7 @@ push_checks() {
         return 1
     fi
     local last="10.200.$((PUSH_ROUTES - 1)).0"
-    if ! ip netns exec "$CLI_NS" ip route show | grep -q "^$last/24"; then
+    if ! ip netns exec "$CLI_NS" ip route show | grep "^$last/24" >/dev/null; then
         echo "[srv-interop] ERROR: route $last/24 from the last PUSH_REPLY part not installed"
         return 1
     fi

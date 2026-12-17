@@ -317,7 +317,7 @@ handshake_checks() {
         echo "[interop] ERROR: uvpn did not detect the stock peer (IV_ID fallback)"
         return 1
     fi
-    if ! ip netns exec "$CLI_NS" ip route show dev tun0 | grep -q "^$SRV_VPN "; then
+    if ! ip netns exec "$CLI_NS" ip route show dev tun0 | grep "^$SRV_VPN " >/dev/null; then
         echo "[interop] ERROR: uvpn did not install the host route to $SRV_VPN"
         return 1
     fi

@@ -223,7 +223,7 @@ echo "[auth] $rekeys rekeys completed on the pushed token (verify script ran onc
 grep -q "pull: server pushed 'auth-token \[redacted\]'" "$CLI_LOG" \
     || { echo "[auth] ERROR: no redacted auth-token push in uvpn's log"; exit 1; }
 if grep -a "auth-token" "$CLI_LOG" | grep -av "auth-token\(-user\)\? \[redacted\]" \
-        | grep -aq "auth-token"; then
+        | grep -a "auth-token" >/dev/null; then
     echo "[auth] ERROR: uvpn logged an auth-token line without redaction"
     exit 1
 fi

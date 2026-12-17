@@ -354,7 +354,7 @@ check_routes() {
         for y in "${NODES[@]}"; do
             [ "$x" = "$y" ] && continue
             if ! ip netns exec "uvpn-$x" ip route show dev tun0 \
-                    | grep -q "^${VPN[$y]} "; then
+                    | grep "^${VPN[$y]} " >/dev/null; then
                 echo "[test] ERROR: node $x is missing the host route to ${VPN[$y]}"
                 ip netns exec "uvpn-$x" ip route show dev tun0 || true
                 return 1
@@ -471,7 +471,7 @@ rogue_check() {
         return 1
     fi
     if ip netns exec "uvpn-C" ip route show dev tun0 \
-            | grep -q "^${VPN[R]} "; then
+            | grep "^${VPN[R]} " >/dev/null; then
         echo "[test] ERROR: node C installed a route for the rogue node"
         return 1
     fi

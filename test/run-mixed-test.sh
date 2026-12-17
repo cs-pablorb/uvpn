@@ -115,7 +115,7 @@ trap cleanup EXIT
 [ -f "$CERTS_DIR/tc.key" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 
 # Raw-key mode needs ML-DSA-65 (OpenSSL backend only): SKIP like run-rawkey-test
-if ! "$UVPN" --genkey | grep -q '^privkey '; then
+if ! "$UVPN" --genkey | grep '^privkey ' >/dev/null; then
     echo "[mixed] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi
@@ -300,7 +300,7 @@ hup_and_wait() {
     before=$(log_lines)
     kill -HUP "${PID[A]}"
     start=$SECONDS
-    until log_since "$before" | grep -Eq "$1"; do
+    until log_since "$before" | grep -E "$1" >/dev/null; do
         all_alive || return 1
         if [ $((SECONDS - start)) -ge 10 ]; then
             echo "[mixed] ERROR: no '$1' in A's log after SIGHUP"
@@ -364,7 +364,7 @@ echo "[mixed] A <-> S ($SRV_VPN), A <-> B, A <-> C all up."
 grep -q "pull: connected: local IP $A_PULLED/24, remote IP $SRV_VPN" "${LOG[A]}" \
     || { echo "[mixed] ERROR: A did not apply S's pushed address"; grep 'pull:' "${LOG[A]}" || true; exit 1; }
 for addr in "$A_PULLED/24" "${VPN[A]}/"; do
-    ip -n uvpn-mxA -4 addr show dev tun0 | grep -q "inet $addr" \
+    ip -n uvpn-mxA -4 addr show dev tun0 | grep "inet $addr" >/dev/null \
         || { echo "[mixed] ERROR: $addr not on A's tun0"; ip -n uvpn-mxA -4 addr show; exit 1; }
 done
 ntun=$(ip -n uvpn-mxA -o link show | grep -c ': tun' || true)
@@ -398,7 +398,7 @@ hup_and_wait "reload: reconciling topology"
 sleep "$STABLE_WAIT"
 check_bg_pings
 all_alive
-if log_since "$mark" | grep -Eq "reload: (removing|added)|dropping session|session for peer|will connect"; then
+if log_since "$mark" | grep -E "reload: (removing|added)|dropping session|session for peer|will connect" >/dev/null; then
     echo "[mixed] ERROR: the unchanged reload touched a link:"
     log_since "$mark" | sed 's/^/  /'
     exit 1
@@ -428,9 +428,9 @@ until [ "$(up_count "$SRV_NAME")" -gt "$UP_S" ]; do
     sleep 0.5
 done
 echo "[mixed] Server session re-established after $((SECONDS - start))s."
-log_since "$mark" | grep -q "reload: removing" \
+log_since "$mark" | grep "reload: removing" >/dev/null \
     || { echo "[mixed] ERROR: the server link was not removed"; exit 1; }
-log_since "$mark" | grep -q "reload: added" \
+log_since "$mark" | grep "reload: added" >/dev/null \
     || { echo "[mixed] ERROR: the server link was not re-added"; exit 1; }
 nrm=$(log_since "$mark" | grep -c "reload: removing" || true)
 nadd=$(log_since "$mark" | grep -c "reload: added" || true)
@@ -462,7 +462,7 @@ sleep "$STABLE_WAIT"
 check_bg_pings
 all_alive
 log_since "$mark" | grep -E "keeping current topology" | sed 's/^/  /'
-if log_since "$mark" | grep -Eq "reload: (reconciling|removing|added)|dropping session|session for peer|will connect"; then
+if log_since "$mark" | grep -E "reload: (reconciling|removing|added)|dropping session|session for peer|will connect" >/dev/null; then
     echo "[mixed] ERROR: the broken reload touched the topology:"
     log_since "$mark" | sed 's/^/  /'
     exit 1
@@ -486,7 +486,7 @@ hup_and_wait "reload: 'ifconfig' changed, which needs a restart: keeping current
 sleep "$STABLE_WAIT"
 check_bg_pings
 all_alive
-if log_since "$mark" | grep -Eq "reload: (reconciling|removing|added)|dropping session|session for peer|will connect"; then
+if log_since "$mark" | grep -E "reload: (reconciling|removing|added)|dropping session|session for peer|will connect" >/dev/null; then
     echo "[mixed] ERROR: the restart-only reload touched the topology:"
     log_since "$mark" | sed 's/^/  /'
     exit 1

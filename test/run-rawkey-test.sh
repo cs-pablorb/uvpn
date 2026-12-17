@@ -134,7 +134,7 @@ trap cleanup EXIT
 # OpenSSL-compat EVP layer does not.
 # Probe via --genkey; if the backend cannot generate a key, SKIP (exit 0)
 # rather than fail, so the whole-matrix run stays green on such a build.
-if ! "$UVPN" --genkey | grep -q '^privkey '; then
+if ! "$UVPN" --genkey | grep '^privkey ' >/dev/null; then
     echo "[rawkey] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi
