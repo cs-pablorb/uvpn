@@ -119,10 +119,10 @@ executable('uvpn',
     install              : true)
 
 # test/run-embed-test.sh: a host running the engine over libdco's packet
-# interface instead of a tun, as a NetworkExtension provider does; only
-# with a libdco that has one
-if meson.get_compiler('c').has_header_symbol('libdco.h',
-        'ldco_userspace_set_packet_io', dependencies : libdco)
+# interface instead of a tun, as a NetworkExtension provider does.  POSIX
+# only; no compiler check, which meson refuses when libdco is a subproject
+# of the same build (uvpn-windows)
+if host_machine.system() != 'windows'
     executable('embed-host',
         sources              : 'test/embed-host.c',
         dependencies         : uvpn_dep)
