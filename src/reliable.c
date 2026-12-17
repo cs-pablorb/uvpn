@@ -63,7 +63,8 @@ int reliable_enqueue(struct reliable *rel, const uint8_t *buf, size_t len,
 		e->packet_id = rel->send_next_id++;
 		e->opcode = opcode;
 		e->len = len;
-		memcpy(e->buf, buf, len);
+		if (len)
+			memcpy(e->buf, buf, len);
 		e->sent_ms = now_ms();
 		e->timeout_ms = initial_timeout(rel);
 		e->next_retx_ms = e->sent_ms + e->timeout_ms;
@@ -140,7 +141,8 @@ enum rel_recv reliable_recv(struct reliable *rel, uint32_t packet_id,
 		e->packet_id = packet_id;
 		e->opcode = opcode;
 		e->len = len;
-		memcpy(e->buf, buf, len);
+		if (len)
+			memcpy(e->buf, buf, len);
 		return REL_RECV_KEPT;
 	}
 	return REL_RECV_DROPPED;
