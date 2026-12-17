@@ -177,7 +177,7 @@ wait_log "local IP $C1_VPN/24" "$CONNECT_TIMEOUT" \
 echo "[resolve] S1 up"
 
 # the name resolves at all, through S1's tunnel (a check of the setup)
-ip netns exec "$CLI_NS" getent ahostsv4 s2.test | grep -q "$S2_TRANSPORT" \
+ip netns exec "$CLI_NS" getent ahostsv4 s2.test | grep "$S2_TRANSPORT" >/dev/null \
     || { echo "[resolve] ERROR: s2.test does not resolve through S1"; exit 1; }
 
 # Check 1: a reload adds S2 by name

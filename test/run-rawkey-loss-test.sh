@@ -86,7 +86,7 @@ trap cleanup EXIT
 
 [ -x "$UVPN" ] || { echo "[loss] ERROR: $UVPN not found — run ninja first"; exit 1; }
 [ -c /dev/net/tun ] || { echo "[loss] ERROR: /dev/net/tun missing"; exit 1; }
-if ! "$UVPN" --genkey | grep -q '^privkey '; then
+if ! "$UVPN" --genkey | grep '^privkey ' >/dev/null; then
     echo "[loss] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi

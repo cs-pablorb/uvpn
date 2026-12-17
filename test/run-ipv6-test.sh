@@ -175,7 +175,7 @@ wait_for_tunnel() {
 wait_route() {
     local ns=$1 addr=$2 start=$SECONDS
     while [ $((SECONDS - start)) -lt 5 ]; do
-        ip netns exec "$ns" ip -6 route show dev tun0 | grep -q "^$addr " \
+        ip netns exec "$ns" ip -6 route show dev tun0 | grep "^$addr " >/dev/null \
             && return 0
         sleep 1
     done
@@ -190,7 +190,7 @@ route_checks() {
     wait_route "$B_NS" "$A_VPN6" \
         || { echo "[ipv6] ERROR: B missing /128 route to $A_VPN6"; return 1; }
     # Sanity: there must be no IPv4 anywhere in this IPv6-only setup
-    if ip netns exec "$A_NS" ip -4 addr show dev tun0 | grep -q "inet "; then
+    if ip netns exec "$A_NS" ip -4 addr show dev tun0 | grep "inet " >/dev/null; then
         echo "[ipv6] ERROR: unexpected IPv4 address on tun0 (should be v6-only)"
         return 1
     fi

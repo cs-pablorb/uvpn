@@ -185,7 +185,7 @@ for want in "addr=$PLACEHOLDER_V4/32" "route=10.96.0.0/24" "route=$SRV_VPN/32" \
     grep -qxF "$want" <<<"$first_set" \
         || { echo "[embed] ERROR: '$want' not committed:"; echo "$first_set"; exit 1; }
 done
-grep -m1 "^embed-host: commit " "$CLI_LOG" | grep -q "commit 0$" \
+grep -m1 "^embed-host: commit " "$CLI_LOG" | grep "commit 0$" >/dev/null \
     || { echo "[embed] ERROR: the first set was not the empty one"; exit 1; }
 echo "[embed] the set: placeholder address, server subnet, pushed route."
 

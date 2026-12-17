@@ -331,7 +331,7 @@ push_checks() {
     fi
     for addr in "$C1_VPN" "$C2_VPN"; do
         if ! ip netns exec "$CLI_NS" ip -4 addr show dev tun0 \
-                | grep -q "inet $addr/24"; then
+                | grep "inet $addr/24" >/dev/null; then
             echo "[multi-srv] ERROR: $addr not configured on tun0"
             ip netns exec "$CLI_NS" ip -4 addr show || true
             return 1
@@ -358,8 +358,8 @@ data_plane_check() {
 routed_subnet_check() {
     echo
     echo "[multi-srv] --- Per-peer routing (networks behind each server) ---"
-    ip netns exec "$CLI_NS" ip route show | grep -q "198.51.100.0/24" \
-        && ip netns exec "$CLI_NS" ip route show | grep -q "203.0.113.0/24" \
+    ip netns exec "$CLI_NS" ip route show | grep "198.51.100.0/24" >/dev/null \
+        && ip netns exec "$CLI_NS" ip route show | grep "203.0.113.0/24" >/dev/null \
         || { echo "[multi-srv] ERROR: pushed routes not installed"; return 1; }
     ping_tunnel "$CLI_NS" "$S1_BEHIND_HOST" 3 \
         || { echo "[multi-srv] ERROR: host behind S1 ($S1_BEHIND_HOST) unreachable"; return 1; }

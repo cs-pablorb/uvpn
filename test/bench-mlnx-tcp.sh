@@ -102,7 +102,7 @@ setup_link() {
 
     local up=0
     for _ in $(seq 1 30); do
-        if ip -n "$A_NS" link show "$MLNX0" | grep -q "state UP" &&
+        if ip -n "$A_NS" link show "$MLNX0" | grep "state UP" >/dev/null &&
            ip netns exec "$A_NS" ping -c1 -W1 "$B_XPORT" >/dev/null 2>&1; then
             up=1; break
         fi

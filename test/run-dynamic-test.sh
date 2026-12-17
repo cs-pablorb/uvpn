@@ -186,7 +186,7 @@ done
 ping_t "$CLI_NS" "$S2_VPN" 3 || { echo "[dyn] ERROR: S2 broke when S1 was removed"; exit 1; }
 grep -q "reload: removing" "$CLI_LOG" || { echo "[dyn] ERROR: no 'reload: removing' log"; exit 1; }
 # S1's pushed address must be gone from the shared tun0
-if ip netns exec "$CLI_NS" ip -4 addr show dev tun0 | grep -q "inet 10.95.0.2"; then
+if ip netns exec "$CLI_NS" ip -4 addr show dev tun0 | grep "inet 10.95.0.2" >/dev/null; then
     echo "[dyn] ERROR: S1's pulled address still on tun0"; exit 1
 fi
 echo "[dyn] S1 removed (address withdrawn, unreachable); S2 unaffected."

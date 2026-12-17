@@ -169,7 +169,7 @@ wait_for_tunnel() {
 wait_route() {
     local ns=$1 addr=$2 start=$SECONDS
     while [ $((SECONDS - start)) -lt 5 ]; do
-        ip netns exec "$ns" ip route show dev tun0 | grep -q "^$addr " \
+        ip netns exec "$ns" ip route show dev tun0 | grep "^$addr " >/dev/null \
             && return 0
         sleep 1
     done

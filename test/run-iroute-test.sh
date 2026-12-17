@@ -109,7 +109,7 @@ trap cleanup EXIT
 [ -c /dev/net/tun ] || fail "/dev/net/tun missing"
 [ -f "$CERTS_DIR/tc.key" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 
-if ! "$UVPN" --genkey | grep -q '^privkey '; then
+if ! "$UVPN" --genkey | grep '^privkey ' >/dev/null; then
     echo "[iroute] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi
@@ -224,9 +224,9 @@ wait_ping B "${VPN[C]}"
 wait_ping B "$H4"
 wait_ping B "$H6"
 echo "[iroute] B -> H ($H4, $H6) through A."
-b_route "$NET4" | grep -q "via ${VPN[A]} dev tun0" \
+b_route "$NET4" | grep "via ${VPN[A]} dev tun0" >/dev/null \
     || fail "$NET4 is not routed via ${VPN[A]}: $(b_route "$NET4")"
-b_route "$NET6" | grep -q "via ${VPN6[A]} dev tun0" \
+b_route "$NET6" | grep "via ${VPN6[A]} dev tun0" >/dev/null \
     || fail "$NET6 is not routed via ${VPN6[A]}: $(b_route "$NET6")"
 b_route "$NET4" | sed 's/^/  /'
 b_route "$NET6" | sed 's/^/  /'
@@ -254,7 +254,7 @@ done
 wait_ping B "$A_NEW"
 [ -z "$(ip -n uvpn-B route show "$NET4")" ] \
     || fail "$NET4 still routed after the reload: $(b_route "$NET4")"
-b_route "$NEW4" | grep -q "via ${VPN[A]} dev tun0" \
+b_route "$NEW4" | grep "via ${VPN[A]} dev tun0" >/dev/null \
     || fail "$NEW4 is not routed via ${VPN[A]}: $(b_route "$NEW4")"
 ping_ok B "$H6" || fail "B lost $H6 behind A in the reload"
 rx=$(b_tun_rx)

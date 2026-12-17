@@ -183,7 +183,7 @@ last_set() {
 # --- wait for uvpn to commit the pushed settings ---------------------- #
 echo "[managed-tun] Waiting for the pushed settings (up to ${CONNECT_TIMEOUT}s)..."
 deadline=$(( $(date +%s) + CONNECT_TIMEOUT ))
-until last_set | grep -q "^route=172.16.99.0/24"; do
+until last_set | grep "^route=172.16.99.0/24" >/dev/null; do
     [ "$(date +%s)" -lt "$deadline" ] \
         || { echo "[managed-tun] ERROR: no committed settings within ${CONNECT_TIMEOUT}s"; exit 1; }
     kill -0 "$CLI_PID" 2>/dev/null \
@@ -200,7 +200,7 @@ grep -q "managed-tun: socket-created [0-9]" "$CLI_LOG" \
 echo "[managed-tun] socket-created hook fired."
 
 # uvpn must NOT have configured the system itself
-if ip netns exec "$CLI_NS" ip addr show dev "$TUN_IF" | grep -q "inet "; then
+if ip netns exec "$CLI_NS" ip addr show dev "$TUN_IF" | grep "inet " >/dev/null; then
     echo "[managed-tun] ERROR: an address appeared without the embedder installing it"
     exit 1
 fi
@@ -230,7 +230,7 @@ grep -q "leaving out DNS fd00:97::53" "$CLI_LOG" \
     || { echo "[managed-tun] ERROR: the left-out DNS server was not logged"; exit 1; }
 # the empty set at the start (no static address), then the session's
 [ "$(grep -c "managed-tun: commit " "$CLI_LOG")" = 2 ] \
-    && grep -m1 "managed-tun: commit " "$CLI_LOG" | grep -q "commit 0$" \
+    && grep -m1 "managed-tun: commit " "$CLI_LOG" | grep "commit 0$" >/dev/null \
     || { echo "[managed-tun] ERROR: commits:"; grep "managed-tun: commit " "$CLI_LOG"; exit 1; }
 echo "[managed-tun] the set committed once, complete."
 
@@ -259,15 +259,15 @@ echo "[managed-tun] --- Peer status ---"
 ok=0
 for _ in $(seq 1 6); do
     line=$(grep "managed-tun: peer-status " "$CLI_LOG" | tail -1 || true)
-    if echo "$line" | grep -q "state=up server=1 " &&
-       ! echo "$line" | grep -q "rx_bytes=0 \|tx_bytes=0 "; then
+    if echo "$line" | grep "state=up server=1 " >/dev/null &&
+       ! echo "$line" | grep "rx_bytes=0 \|tx_bytes=0 " >/dev/null; then
         ok=1
         break
     fi
     sleep 2
 done
 [ "$ok" = 1 ] || { echo "[managed-tun] ERROR: no peer-status up line: $line"; exit 1; }
-echo "$line" | grep -q " addr=$CLI_VPN/24 dns=10.97.0.54,10.97.0.53,fd00:97::53 domains=corp.example,vpn.example routes=172.16.99.0/24,fd00:99::/64$" \
+echo "$line" | grep " addr=$CLI_VPN/24 dns=10.97.0.54,10.97.0.53,fd00:97::53 domains=corp.example,vpn.example routes=172.16.99.0/24,fd00:99::/64$" >/dev/null \
     || { echo "[managed-tun] ERROR: peer-status pushed settings: $line"; exit 1; }
 echo "[managed-tun] Peer status reported."
 
@@ -282,6 +282,6 @@ done
 kill -0 "$CLI_PID" 2>/dev/null \
     && { echo "[managed-tun] ERROR: uvpn did not exit on SIGTERM"; exit 1; }
 CLI_PID=""
-grep "managed-tun: commit " "$CLI_LOG" | tail -1 | grep -q "commit 0$" \
+grep "managed-tun: commit " "$CLI_LOG" | tail -1 | grep "commit 0$" >/dev/null \
     || { echo "[managed-tun] ERROR: the empty set not committed at teardown"; exit 1; }
 echo "[managed-tun] teardown committed the empty set."

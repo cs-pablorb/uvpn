@@ -86,7 +86,7 @@ trap cleanup EXIT
 [ -c /dev/net/tun ] || { echo "[peer] ERROR: /dev/net/tun missing"; exit 1; }
 [ -f "$CERTS_DIR/nodeA.crt" ] || bash "$SCRIPT_DIR/gen-certs.sh"
 
-if ! "$UVPN" --genkey | grep -q '^privkey '; then
+if ! "$UVPN" --genkey | grep '^privkey ' >/dev/null; then
     echo "[peer] SKIP: crypto backend has no ML-DSA-65 keygen (OpenSSL-only)"
     exit 0
 fi
