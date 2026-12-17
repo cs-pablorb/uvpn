@@ -22,6 +22,8 @@
 #define P_CONTROL_HARD_RESET_CLIENT_V2 7
 #define P_CONTROL_HARD_RESET_SERVER_V2 8
 #define P_DATA_V2 9
+/* HARD_RESET_CLIENT_V2 with a tls-crypt-v2 wrapped client key appended */
+#define P_CONTROL_HARD_RESET_CLIENT_V3 10
 
 #define P_OPCODE_SHIFT 3
 #define P_KEY_ID_MASK 0x07u
@@ -47,6 +49,21 @@
  * OpenVPN uses 1500 by default; we keep the same limit.
  */
 #define MAX_PKT_SIZE 1500
+
+/*
+ * Largest control-packet datagram we send: the IPv6 minimum MTU (1280)
+ * minus the IPv6 and UDP headers, so it crosses any path unfragmented.
+ * A fragmented chunk is easily overtaken by the next one, and a stock
+ * server drops a new client's packets that arrive before its first.
+ */
+#define CTL_MAX_WIRE 1232
+
+/*
+ * Worst-case bytes around the TLS payload of a control packet:
+ *   plaintext framing: ack_block_max(1+8*4+8) + pkt_id(4)      = 45 bytes
+ *   tls-crypt wire:    opcode(1) + sid(8) + pid(8) + tag(32)   = 49 bytes
+ */
+#define CTL_MAX_OVERHEAD 94
 
 /* Encode the first byte of a control packet */
 static inline uint8_t pkt_header_encode(uint8_t opcode, uint8_t key_id)

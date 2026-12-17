@@ -9,7 +9,7 @@
 #
 #   [uvpn-ms1] openvpn --server 10.95.0.0/24   transport 192.168.95.1
 #   [uvpn-ms2] openvpn --server 10.94.0.0/24   transport 192.168.94.1
-#   [uvpn-msc] uvpn --pull, remotes: S1 S2
+#   [uvpn-msc] uvpn: bare remote S1, <pull> block S2
 #
 # Both servers assign their first client peer-id 0 and stamp it on the
 # data packets they send.  Both sessions live on the ONE MP ovpn device
@@ -97,6 +97,7 @@ S2_RENEG=18
 S1_LOG="/tmp/uvpn-msrv-s1-$$.log"
 S2_LOG="/tmp/uvpn-msrv-s2-$$.log"
 CLI_LOG="/tmp/uvpn-msrv-cli-$$.log"
+CLI_CONF="/tmp/uvpn-msrv-cli-$$.conf"
 S1_PID=""
 S2_PID=""
 CLI_PID=""
@@ -127,7 +128,7 @@ cleanup() {
             cat "$f" 2>/dev/null || echo "  (empty)"
         done
     fi
-    rm -f "$S1_LOG" "$S2_LOG" "$CLI_LOG"
+    rm -f "$S1_LOG" "$S2_LOG" "$CLI_LOG" "$CLI_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -248,19 +249,24 @@ start_servers() {
 }
 
 start_client() {
-    echo "[multi-srv] Starting uvpn (--pull, remotes: S1 S2)..."
+    # S1 is the server of the bare remote; S2, a second simultaneous
+    # server, needs its own <pull> block (several bare remotes would be
+    # failover addresses of ONE server).  Both use the global credentials.
+    printf '<pull>\nname s2\nremote %s %s\n</pull>\n' \
+        "$S2_TRANSPORT" "$VPN_PORT" > "$CLI_CONF"
+    chmod 600 "$CLI_CONF"
+    echo "[multi-srv] Starting uvpn (servers: S1 bare remote, S2 <pull>)..."
     ip netns exec "$CLI_NS" \
         "$UVPN" \
+            --config    "$CLI_CONF" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
             --remote    "$S1_TRANSPORT" "$VPN_PORT" \
-            --remote    "$S2_TRANSPORT" "$VPN_PORT" \
             --tls-crypt "$CERTS_DIR/tc.key" \
             --cert      "$CERTS_DIR/nodeA.crt" \
             --key       "$CERTS_DIR/nodeA.key" \
             --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
             --peer-fingerprint "$(cat "$CERTS_DIR/nodeC.fp")" \
-            --pull \
             --keepalive 2 10 \
             --reneg-sec 0 \
         >>"$CLI_LOG" 2>&1 &
@@ -365,7 +371,7 @@ routed_subnet_check() {
 
 # Each server renegotiates its own session on its own schedule; the
 # rekey-complete log lines carry the local peer id for attribution
-# (sessions are created in remote order: S1 = peer 1, S2 = peer 2 —
+# (sessions are created in server order: S1 = peer 1, S2 = peer 2 —
 # the LOCAL kernel handles, distinct from the pushed peer-id 0).
 rekey_check() {
     echo

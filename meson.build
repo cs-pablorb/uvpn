@@ -46,13 +46,40 @@ uvpn_sources = [
     'src/tls_wrap.c',
     'src/crypto.c',
     'src/rawkey.c',
+    'src/resolve.c',
     'src/session.c',
     'src/log.c',
+    'src/netconf.c',
+    'src/netset.c',
 ]
 
+# The network settings as one set, for an embedder that applies uvpn's
+# net-set itself (uvpn-windows' helper): built with the embedder's code,
+# which links the socket library (ws2_32 on Windows)
+netset_dep = declare_dependency(sources : files('src/netset.c'),
+                                include_directories : include_directories('src'))
+
 uvpn_c_args = ['-DUVPN_VERSION="@0@"'.format(meson.project_version())] + crypto_c_args
+uvpn_c_args += '-DMAX_SESSIONS=@0@'.format(get_option('max-sessions'))
 if get_option('trace')
     uvpn_c_args += '-DUVPN_TRACE'
+endif
+
+# Windows: libdco drives ovpn-dco-win; src/compat.h covers the POSIX calls,
+# src/platform_win.c configures the adapter (IP Helper API) and src/win.c
+# has the event loop's helpers.
+platform_deps = []
+if host_machine.system() == 'windows'
+    uvpn_sources += ['src/platform_win.c', 'src/win.c', 'src/helper_win.c']
+    cc = meson.get_compiler('c')
+    # the POSIX names (strdup, …) are fine; MSVC deprecates them
+    uvpn_c_args += ['-D_WIN32_WINNT=0x0A00', '-DWIN32_LEAN_AND_MEAN',
+                    '-D_CRT_SECURE_NO_WARNINGS', '-D_CRT_NONSTDC_NO_WARNINGS']
+    # mingw-w64: C99 printf (%zu) instead of msvcrt's
+    if cc.get_id() != 'msvc'
+        uvpn_c_args += '-D__USE_MINGW_ANSI_STDIO=1'
+    endif
+    platform_deps += [cc.find_library('ws2_32'), cc.find_library('iphlpapi')]
 endif
 
 # Stamp the running binary with the current git commit id.  vcs_tag()
@@ -65,9 +92,69 @@ version_h = vcs_tag(
     output   : 'version.h',
 )
 
-executable('uvpn',
+# the build root for version.h; include/ for uvpn.h, the embedders' header
+uvpn_inc = include_directories('.', 'include')
+
+# The engine, for an application that links it and runs it itself
+# (include/uvpn.h); the daemon is a main() around it
+libuvpn = static_library('uvpn',
     sources              : uvpn_sources + [version_h],
     c_args               : uvpn_c_args,
-    include_directories  : include_directories('.'),
-    dependencies         : [libdco] + crypto_deps,
+    include_directories  : uvpn_inc,
+    dependencies         : [libdco, dependency('threads')] + crypto_deps +
+                           platform_deps)
+uvpn_dep = declare_dependency(
+    link_with            : libuvpn,
+    include_directories  : include_directories('include'),
+    dependencies         : [libdco, dependency('threads')] + crypto_deps +
+                           platform_deps)
+
+executable('uvpn',
+    sources              : 'src/daemon.c',
+    dependencies         : uvpn_dep,
     install              : true)
+
+# test/run-embed-test.sh: a host running the engine over libdco's packet
+# interface instead of a tun, as a NetworkExtension provider does; only
+# with a libdco that has one
+if meson.get_compiler('c').has_header_symbol('libdco.h',
+        'ldco_userspace_set_packet_io', dependencies : libdco)
+    executable('embed-host',
+        sources              : 'test/embed-host.c',
+        dependencies         : uvpn_dep)
+endif
+
+# Unit tests (meson test).  A test may include the source file it covers, to
+# reach its static helpers; it then links every other source.
+unit_tests = {
+    'config'   : ['src/config.c', 'src/log.c'],
+    'main'     : uvpn_sources,
+    'netconf'  : uvpn_sources,
+    'netset'   : ['src/netset.c', 'src/log.c'],
+    'rawkey'   : ['src/rawkey.c', 'src/log.c'],
+    'reliable' : ['src/reliable.c', 'src/log.c'],
+    'session'  : uvpn_sources,
+    'tls_wrap' : ['src/tls_wrap.c', 'src/log.c'],
+}
+if host_machine.system() == 'windows'
+    unit_tests = {} # they need POSIX
+endif
+foreach name, srcs : unit_tests
+    covered = name == 'config' ? [] : ['src/@0@.c'.format(name)]
+    linked = []
+    foreach s : srcs
+        if s not in covered and s != 'src/main.c'
+            linked += s
+        endif
+    endforeach
+    test(name,
+        executable('test-' + name,
+            sources             : ['test/unit/test-@0@.c'.format(name)] +
+                                  linked + [version_h],
+            c_args              : uvpn_c_args,
+            include_directories : uvpn_inc,
+            dependencies        : [libdco, dependency('threads')] +
+                                  crypto_deps,
+            build_by_default    : false),
+        suite : 'unit')
+endforeach

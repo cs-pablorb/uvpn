@@ -8,8 +8,8 @@
 # Topology: two uvpn nodes on a veth pair; A initiates to B, and also to
 # 10.0.0.3, where nothing answers (that session sits in RESET_SENT):
 #
-#   [uvpn-spa] uvpn  transport 10.0.0.1  VPN 172.16.0.1  remotes: B, .3
-#   [uvpn-spb] uvpn  transport 10.0.0.2  VPN 172.16.0.2  (listens)
+#   [uvpn-spa] uvpn  transport 10.0.0.1  VPN 172.16.0.1  <peer>s: B, dead (.3)
+#   [uvpn-spb] uvpn  transport 10.0.0.2  VPN 172.16.0.2  <peer> A (listens)
 #
 # An attacker without the tls-crypt key forges datagrams with arbitrary
 # source addresses (raw sockets, test/spoof.py); an on-path one replays
@@ -25,6 +25,9 @@
 #      authenticated session ("superseded"), tunnel back up
 #   6. replaying the previous incarnation's HARD_RESET (authentic, but
 #      stale) does not affect the new session
+#   7. a holder of the tls-crypt key flooding B with authentic resets from
+#      many spoofed hosts gets the surplus refused, while the established
+#      tunnel keeps passing traffic and its session stays up
 #
 # Runs UNPRIVILEGED, like the other tests (unshare -r -m -n).
 #
@@ -121,24 +124,40 @@ setup_namespaces() {
         || { echo "[spoof] ERROR: transport link failed"; return 1; }
 }
 
+# peer_conf <file> <name> <fp-node> [remote-addr]: append a <peer> block
+peer_conf() {
+    {
+        echo "<peer>"
+        echo "name $2"
+        echo "peer-fingerprint $(cat "$CERTS_DIR/node$3.fp")"
+        [ -z "${4:-}" ] || echo "remote $4 $VPN_PORT"
+        echo "</peer>"
+    } >> "$1"
+    chmod 600 "$1"
+}
+
 start_a() {
+    # Two separate <peer>s: B, and a "dead" one nothing answers for
+    rm -f "$TMP/a.conf"
+    peer_conf "$TMP/a.conf" node-B B "$B_TRANSPORT"
+    peer_conf "$TMP/a.conf" dead C "$DEAD_TRANSPORT"
     ip netns exec "$A_NS" "$UVPN" \
+        --config "$TMP/a.conf" \
         --port "$VPN_PORT" --dev tun0 --ifconfig "$A_VPN" \
-        --remote "$B_TRANSPORT" "$VPN_PORT" \
-        --remote "$DEAD_TRANSPORT" "$VPN_PORT" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
         --keepalive 2 10 >>"$A_LOG" 2>&1 &
     A_PID=$!
 }
 
 start_b() {
+    rm -f "$TMP/b.conf"
+    peer_conf "$TMP/b.conf" node-A A
     ip netns exec "$B_NS" "$UVPN" \
+        --config "$TMP/b.conf" \
         --port "$VPN_PORT" --dev tun0 --ifconfig "$B_VPN" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeB.crt" --key "$CERTS_DIR/nodeB.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeA.fp")" \
         --keepalive 2 10 >>"$B_LOG" 2>&1 &
     B_PID=$!
 }
@@ -208,6 +227,9 @@ wait_file "$TMP/reset1.hex"
 wait_for_tunnel
 
 echo "[spoof] --- forged reset vs. RESET_SENT initiator (role flip) ---"
+# the check below is only meaningful while A dials the dead address
+grep -q "dead: connecting to $DEAD_TRANSPORT:$VPN_PORT" "$A_LOG" ||
+    { echo "[spoof] ERROR: A never dialed the dead <peer>"; exit 1; }
 for _ in 1 2 3 4 5 6; do
     ip netns exec "$B_NS" $SPOOF reset "$DEAD_TRANSPORT" "$VPN_PORT" \
         "$A_TRANSPORT" "$VPN_PORT" 1 0000000000000000
@@ -263,3 +285,20 @@ ping_both "after stale replay"
 expect_count "$B_LOG" 'superseded' 1 "stale replay superseded the session"
 [ "$(ups "$B_LOG")" -eq 2 ] || { echo "[spoof] ERROR: B's session bounced"; exit 1; }
 echo "[spoof] Stale replay did not affect the live session."
+
+echo "[spoof] --- authentic resets from many spoofed hosts ---"
+if python3 -c 'import cryptography' 2>/dev/null; then
+    ip netns exec "$A_NS" ping -c20 -i0.2 -W2 "$B_VPN" > "$TMP/flood-ping" &
+    PING_PID=$!
+    ip netns exec "$A_NS" $SPOOF keyreset "$CERTS_DIR/tc.key" 10.0.0 \
+        "$B_TRANSPORT" "$VPN_PORT" 150
+    wait "$PING_PID" || { cat "$TMP/flood-ping"; echo "[spoof] ERROR: tunnel stalled during the flood"; exit 1; }
+    both_alive
+    ping_both "after the flood"
+    grep -q 'session table full' "$B_LOG" \
+        || { echo "[spoof] ERROR: the flood was not refused"; exit 1; }
+    [ "$(ups "$B_LOG")" -eq 2 ] || { echo "[spoof] ERROR: B's session bounced"; exit 1; }
+    echo "[spoof] Flood refused, tunnel unaffected."
+else
+    echo "[spoof] SKIP (partial): python3 cryptography missing, no flood check"
+fi

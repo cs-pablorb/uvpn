@@ -55,6 +55,7 @@ command -v iperf3 >/dev/null || { echo "[mlnx] ERROR: iperf3 not found"; exit 1;
 
 A_PID=""; B_PID=""
 SRV_LOG="/tmp/mlnx-srv-$$.log"; CLI_LOG="/tmp/mlnx-cli-$$.log"
+A_PEERS="/tmp/mlnx-A-$$.conf"; B_PEERS="/tmp/mlnx-B-$$.conf"   # <peer> blocks
 
 teardown_ns() {
     # return the physical ports to the host, then drop the namespaces
@@ -70,7 +71,7 @@ cleanup() {
     [ -n "$B_PID" ] && kill "$B_PID" 2>/dev/null || true
     sleep 0.3
     teardown_ns
-    rm -f "$SRV_LOG" "$CLI_LOG"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$A_PEERS" "$B_PEERS"
 }
 trap cleanup EXIT
 
@@ -147,18 +148,22 @@ bench() {
 run_backend() {
     local label=$1; shift
     clean_tun
+    # mesh peers live in <peer> blocks: A dials node-B, B accepts node-A
+    printf '<peer>\nname node-B\npeer-fingerprint %s\nremote %s %s\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeB.fp")" "$B_XPORT" "$VPN_PORT" >"$A_PEERS"
+    printf '<peer>\nname node-A\npeer-fingerprint %s\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeA.fp")" >"$B_PEERS"
+    chmod 600 "$A_PEERS" "$B_PEERS"
     ip netns exec "$A_NS" env "$@" "$UVPN" --port "$VPN_PORT" --dev tun0 \
-        --ifconfig "$A_VPN" --remote "$B_XPORT" "$VPN_PORT" \
+        --ifconfig "$A_VPN" --config "$A_PEERS" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
         --keepalive 10 60 --reneg-sec 0 >/dev/null 2>&1 &
     A_PID=$!
     ip netns exec "$B_NS" env "$@" "$UVPN" --port "$VPN_PORT" --dev tun0 \
-        --ifconfig "$B_VPN" \
+        --ifconfig "$B_VPN" --config "$B_PEERS" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeB.crt" --key "$CERTS_DIR/nodeB.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/nodeA.fp")" \
         --keepalive 10 60 --reneg-sec 0 >/dev/null 2>&1 &
     B_PID=$!
 

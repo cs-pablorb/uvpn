@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
-# run-reorder-test.sh — uvpn --pull to a stock --server across a link
+# run-reorder-test.sh — uvpn pulling from a stock --server across a link
 # that REORDERS packets.
 #
 # A stock OpenVPN server (>= 2.6) defends its control channel with the
@@ -30,7 +30,7 @@
 # locally built 2.6.14).
 #
 #   [uvpn-rosrv] openvpn --server   192.168.97.1:1194
-#   [uvpn-rocli] uvpn --pull --remote 127.0.0.1:1195
+#   [uvpn-rocli] uvpn --remote 127.0.0.1:1195
 #                 reorder-relay 127.0.0.1:1195 -> 192.168.97.1:1194
 #
 # Runs UNPRIVILEGED (unshare -r -m -n).  Usage: bash test/run-reorder-test.sh
@@ -76,7 +76,6 @@ SRV_LOG="/tmp/uvpn-reorder-srv-$$.log"
 CLI_LOG="/tmp/uvpn-reorder-cli-$$.log"
 RELAY_LOG="/tmp/uvpn-reorder-relay-$$.log"
 RELAY_PY="/tmp/uvpn-reorder-relay-$$.py"
-CLI_CONF="/tmp/uvpn-reorder-cli-$$.conf"
 SRV_PID=""; CLI_PID=""; RELAY_PID=""
 
 cleanup() {
@@ -95,7 +94,7 @@ cleanup() {
         grep -E "Unroutable|Peer Connection Initiated" "$SRV_LOG" 2>/dev/null | tail -8
         echo "=== uvpn ==="; tail -8 "$CLI_LOG" 2>/dev/null || echo "  (empty)"
     fi
-    rm -f "$SRV_LOG" "$CLI_LOG" "$RELAY_LOG" "$RELAY_PY" "$CLI_CONF"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$RELAY_LOG" "$RELAY_PY"
     exit $rc
 }
 trap cleanup EXIT
@@ -169,9 +168,8 @@ start_all() {
         "$SRV_TRANSPORT" "$VPN_PORT" >>"$RELAY_LOG" 2>&1 &
     RELAY_PID=$!
     sleep 0.5
-    echo "client" > "$CLI_CONF"
-    echo "[reorder] Starting uvpn (--pull through the relay)..."
-    ip netns exec "$CLI_NS" "$UVPN" --config "$CLI_CONF" \
+    echo "[reorder] Starting uvpn (pulling through the relay)..."
+    ip netns exec "$CLI_NS" "$UVPN" \
         --port "$VPN_PORT" --dev tun0 --remote "127.0.0.1" "$RELAY_PORT" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \

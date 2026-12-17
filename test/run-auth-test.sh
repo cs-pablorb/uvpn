@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # run-auth-test.sh — auth-user-pass + auth-token against a stock server
 #
-# Topology as in run-server-interop-test.sh (stock --server, uvpn --pull
+# Topology as in run-server-interop-test.sh (stock --server, uvpn pulling
 # over a veth pair), but the server additionally requires username/password
 # authentication and issues renegotiation tokens:
 #
@@ -11,15 +11,18 @@
 #   --reneg-sec 15                            force rekeys quickly
 #
 # Checks:
-#   1. uvpn authenticates with the configured credentials (file form) and
-#      the tunnel comes up
+#   1. uvpn authenticates with the configured credentials (file form, with
+#      CRLF line ends) and the tunnel comes up
 #   2. server-driven renegotiations succeed using the PUSHED TOKEN: the
 #      verify script must have run exactly ONCE (token renegs bypass it),
 #      the session must not bounce, and the tunnel must still work
 #   3. the credentials stay with the server: an inbound mesh peer of the
 #      pulling uvpn (a second uvpn dialing its --port) completes a session
 #      but never receives them (it would log "sent auth-user-pass")
-#   4. wrong credentials are rejected: uvpn reports AUTH_FAILED and never
+#   4. the pushed token stays out of uvpn's log: uvpn logs the push as
+#      'auth-token [redacted]', and no token the server generated (it
+#      logs them at --verb 7) appears anywhere in uvpn's log
+#   5. wrong credentials are rejected: uvpn reports AUTH_FAILED and never
 #      gets a data plane
 #
 # Runs UNPRIVILEGED (unshare -r -m -n).
@@ -71,6 +74,8 @@ MESH_LOG="/tmp/uvpn-auth-mesh-$$.log"
 VERIFY="/tmp/uvpn-auth-verify-$$.sh"
 COUNTER="/tmp/uvpn-auth-count-$$"
 CREDS="/tmp/uvpn-auth-creds-$$"
+CLI_CONF="/tmp/uvpn-auth-cli-$$.conf"
+MESH_CONF="/tmp/uvpn-auth-mesh-$$.conf"
 SRV_PID=""
 CLI_PID=""
 MESH_PID=""
@@ -93,7 +98,8 @@ cleanup() {
         echo; echo "=== uvpn log (tail) ==="; tail -25 "$CLI_LOG" 2>/dev/null || true
         echo; echo "=== mesh peer log (tail) ==="; tail -25 "$MESH_LOG" 2>/dev/null || true
     fi
-    rm -f "$SRV_LOG" "$CLI_LOG" "$MESH_LOG" "$VERIFY" "$COUNTER" "$CREDS"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$MESH_LOG" "$VERIFY" "$COUNTER" "$CREDS" \
+        "$CLI_CONF" "$MESH_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -123,18 +129,22 @@ start_server() {
         --keepalive 2 10 \
         --reneg-sec "$SRV_RENEG" \
         --disable-dco \
-        --verb 3 \
+        --verb 7 \
         >>"$SRV_LOG" 2>&1 &
     SRV_PID=$!
 }
 
 start_client() {  # $1 = password
     : > "$CLI_LOG"
-    printf '%s\n%s\n' "$AUTH_USER" "$1" > "$CREDS"
+    printf '%s\r\n%s\r\n' "$AUTH_USER" "$1" > "$CREDS"
+    # the mesh peer of phase 3 (nodeB identity), which dials us
+    printf '<peer>\nname mesh\npeer-fingerprint %s\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeB.fp")" > "$CLI_CONF"
+    chmod 600 "$CLI_CONF"
     ip netns exec "$CLI_NS" "$UVPN" \
+        --config "$CLI_CONF" \
         --port "$VPN_PORT" \
         --dev tun0 \
-        --pull \
         --remote "$SRV_TRANSPORT" "$VPN_PORT" \
         --auth-user-pass "$CREDS" \
         --tls-crypt "$CERTS_DIR/tc.key" \
@@ -185,7 +195,6 @@ done
 [ "$up" = 1 ] || { echo "[auth] ERROR: tunnel did not come up with valid credentials"; exit 1; }
 [ "$(wc -l < "$COUNTER" 2>/dev/null)" = 1 ] \
     || { echo "[auth] ERROR: verify script ran $(wc -l < "$COUNTER" 2>/dev/null || echo 0) times after connect (expected 1)"; exit 1; }
-grep -q "push.*auth-token\|auth-token" "$CLI_LOG" 2>/dev/null || true  # informational
 echo "[auth] Authenticated; tunnel up."
 
 # --- phase 2: token renegotiations ------------------------------------ #
@@ -210,20 +219,43 @@ ip netns exec "$CLI_NS" ping -c3 -W2 -i0.3 "$SRV_VPN" >/dev/null \
     || { echo "[auth] ERROR: tunnel dead after rekeys"; exit 1; }
 echo "[auth] $rekeys rekeys completed on the pushed token (verify script ran once); tunnel OK."
 
+# the token is a credential: uvpn must log the push only in redacted form
+grep -q "pull: server pushed 'auth-token \[redacted\]'" "$CLI_LOG" \
+    || { echo "[auth] ERROR: no redacted auth-token push in uvpn's log"; exit 1; }
+if grep -a "auth-token" "$CLI_LOG" | grep -av "auth-token\(-user\)\? \[redacted\]" \
+        | grep -aq "auth-token"; then
+    echo "[auth] ERROR: uvpn logged an auth-token line without redaction"
+    exit 1
+fi
+# every token the server generated (initial and renewals), from its log
+mapfile -t tokens < <(grep -ao "Generated token for client: [^ ]*" "$SRV_LOG" \
+    | awk '{ print $NF }' | sort -u)
+[ "${#tokens[@]}" -ge 1 ] \
+    || { echo "[auth] ERROR: the server did not log its generated tokens (needs --verb 7 and a debug-enabled build)"; exit 1; }
+for t in "${tokens[@]}"; do
+    if grep -aqF -- "$t" "$CLI_LOG"; then
+        echo "[auth] ERROR: auth-token value $t found in uvpn's log"
+        exit 1
+    fi
+done
+echo "[auth] auth-token redacted: none of the ${#tokens[@]} server-generated token(s) in uvpn's log."
+
 # --- phase 3: credentials never reach a mesh peer --------------------- #
 # A uvpn mesh peer next to the server (own port, nodeB identity, which the
 # pulling uvpn trusts) dials the pulling uvpn's --port.  As the responder of
 # that session the pulling uvpn used to put its server credentials into the
 # key_method_2 it sends; the peer logs it if any arrive.
 echo "[auth] Starting a mesh peer dialing the pulling uvpn..."
+printf '<peer>\nname pulling\npeer-fingerprint %s\nremote %s %s\n</peer>\n' \
+    "$(cat "$CERTS_DIR/nodeA.fp")" "$CLI_TRANSPORT" "$VPN_PORT" > "$MESH_CONF"
+chmod 600 "$MESH_CONF"
 ip netns exec "$SRV_NS" "$UVPN" \
+    --config "$MESH_CONF" \
     --port $((VPN_PORT + 1)) --dev tun1 \
     --ifconfig 10.96.0.9 \
-    --remote "$CLI_TRANSPORT" "$VPN_PORT" \
     --tls-crypt "$CERTS_DIR/tc.key" \
     --cert "$CERTS_DIR/nodeB.crt" \
     --key "$CERTS_DIR/nodeB.key" \
-    --peer-fingerprint "$(cat "$CERTS_DIR/nodeA.fp")" \
     --keepalive 2 10 \
     >>"$MESH_LOG" 2>&1 &
 MESH_PID=$!

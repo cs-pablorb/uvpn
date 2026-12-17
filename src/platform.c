@@ -1,114 +1,186 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uvpn — platform operations: default ip(8) implementation and the
- * managed-tun (embedder-owned device) implementation
+ * uvpn: platform operations, the default ip(8) implementation and the
+ * managed-tun (embedder-owned device) implementation.  On Windows the
+ * default table sets addresses and routes through the IP Helper API
+ * instead of ip(8) (platform_win.c).
  *
  * Copyright (C) 2026 Clavenza Srl
  * Author: Antonio Quartulli <antonio@clavenza.it>
  */
+#define _POSIX_C_SOURCE 200809L /* popen */
 
+#include "compat.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "log.h"
+#include "netset.h"
 #include "platform.h"
+#ifdef _WIN32
+#include "platform_win.h"
+#endif
 
-/* ------------------------------------------------------------------ */
-/* Default ops: shell out to ip(8), the standalone-daemon behaviour     */
-/* ------------------------------------------------------------------ */
+static char dev[64];
 
-static int run(const char *cmd)
+void platform_set_ifname(const char *ifname)
 {
-	int ret = system(cmd);
+	snprintf(dev, sizeof(dev), "%s", ifname);
+}
 
+/* ------------------------------------------------------------------ */
+/* Default ops: shell out to ip(8), the standalone daemon               */
+/* ------------------------------------------------------------------ */
+
+#ifndef _WIN32
+static int run(const char *fmt, ...)
+{
+	char cmd[320];
+	va_list ap;
+	int ret;
+
+	va_start(ap, fmt);
+	vsnprintf(cmd, sizeof(cmd), fmt, ap);
+	va_end(ap);
+	ret = system(cmd);
 	if (ret != 0)
 		logmsg("uvpn: failed: %s\n", cmd);
 	return ret == 0 ? 0 : -1;
 }
 
-static int ip_link_up(const char *ifname)
+/* Whether the command @fmt prints anything */
+static bool shows(const char *fmt, ...)
 {
-	char cmd[160];
+	char cmd[320], line[256];
+	va_list ap;
+	FILE *f;
+	bool any;
 
-	snprintf(cmd, sizeof(cmd), "ip link set dev %s up", ifname);
-	return run(cmd);
+	va_start(ap, fmt);
+	vsnprintf(cmd, sizeof(cmd), fmt, ap);
+	va_end(ap);
+	f = popen(cmd, "r");
+	if (!f)
+		return false;
+	any = fgets(line, sizeof(line), f) != NULL;
+	pclose(f);
+	return any;
 }
 
-static int ip_addr_add(const char *ifname, const char *addr, int prefix)
-{
-	char cmd[192];
+/* "add" fails on what is there already: uvpn never takes over an
+ * address or route it did not add, and leaves out one the system has
+ */
+static const char *const ip_verb[] = { "del", "add", "replace" };
 
-	snprintf(cmd, sizeof(cmd), "ip addr add %s/%d dev %s", addr, prefix,
-		 ifname);
-	return run(cmd);
+static int left_out(const char *what, const char *ip, int prefix)
+{
+	logmsg("uvpn: %s %s/%d is the system's: left out\n", what, ip, prefix);
+	return 1;
 }
 
-static int ip_addr_del(const char *ifname, const char *addr, int prefix)
+static int ip_addr(void *ctx, enum netset_op op, const struct netset_addr *a)
 {
-	char cmd[192];
+	char s[NETSET_ADDRLEN];
 
-	snprintf(cmd, sizeof(cmd), "ip addr del %s/%d dev %s", addr, prefix,
-		 ifname);
-	return run(cmd);
+	(void)ctx;
+	netset_ip_str(&a->ip, s);
+	if (run("ip addr %s %s/%d dev %s", ip_verb[op], s, a->prefix, dev) == 0)
+		return 0;
+	if (op == NETSET_ADD &&
+	    shows("ip -o addr show dev %s to %s/%d", dev, s,
+		  a->ip.fam == AF_INET6 ? 128 : 32))
+		return left_out("address", s, a->prefix);
+	return -1;
 }
 
-static int ip_route_add(const char *ifname, const char *dst, int prefix,
-			const char *gateway, const char *src)
+/* "via <gateway>" lets the kernel ovpn MP path resolve a routed subnet to
+ * a peer (next hop: the peer's VPN address); "src" picks this session's
+ * own address when the device carries one per server
+ */
+static int ip_route(void *ctx, enum netset_op op,
+		    const struct netset_route *r)
 {
-	char cmd[256];
+	char d[NETSET_ADDRLEN], g[NETSET_ADDRLEN], s[NETSET_ADDRLEN];
 
-	/* via <gateway> is what lets the kernel ovpn MP path resolve a
-	 * routed subnet to a peer (next-hop = the peer's VPN address); an
-	 * on-link route to the peer itself passes gateway == NULL.
-	 */
-	snprintf(cmd, sizeof(cmd), "ip route add %s/%d%s%s dev %s%s%s", dst,
-		 prefix, gateway ? " via " : "", gateway ? gateway : "",
-		 ifname, src ? " src " : "", src ? src : "");
-	return run(cmd);
+	(void)ctx;
+	netset_ip_str(&r->dst, d);
+	if (op == NETSET_REMOVE)
+		return run("ip route del %s/%d dev %s", d, r->prefix, dev);
+	if (run("ip route %s %s/%d%s%s dev %s%s%s", ip_verb[op], d, r->prefix,
+		r->gw.fam ? " via " : "",
+		r->gw.fam ? netset_ip_str(&r->gw, g) : "", dev,
+		r->src.fam ? " src " : "",
+		r->src.fam ? netset_ip_str(&r->src, s) : "") == 0)
+		return 0;
+	if (op == NETSET_ADD &&
+	    shows("ip -%d route show exact %s/%d",
+		  r->dst.fam == AF_INET6 ? 6 : 4, d, r->prefix))
+		return left_out("route", d, r->prefix);
+	return -1;
+}
+#endif /* !_WIN32 */
+
+/* Replacing the host's default route and its resolver is not done by the
+ * daemon
+ */
+static int ip_redirect(void *ctx, enum netset_op op,
+		       const struct netset_redirect *r)
+{
+	char g[NETSET_ADDRLEN];
+
+	(void)ctx;
+	if (op != NETSET_REMOVE)
+		logmsg("uvpn: redirect-gateway IPv%d via %s: not supported here, ignored\n",
+		       r->fam == AF_INET6 ? 6 : 4, netset_ip_str(&r->gw, g));
+	return 0;
 }
 
-static int ip_route_del(const char *ifname, const char *dst, int prefix)
+static int ip_dns(void *ctx, enum netset_op op, const struct netset_dns *d)
 {
-	char cmd[192];
+	char s[NETSET_ADDRLEN];
 
-	snprintf(cmd, sizeof(cmd), "ip route del %s/%d dev %s", dst, prefix,
-		 ifname);
-	return run(cmd);
+	(void)ctx;
+	if (op != NETSET_REMOVE)
+		logmsg("uvpn: ignoring DNS %s%s%s (unsupported here)\n",
+		       netset_ip_str(&d->servers[0], s),
+		       d->ndomains ? " for " : "",
+		       d->ndomains ? d->domains[0] : "");
+	return 0;
+}
+
+static const struct netset_ops ip_netops = {
+#ifdef _WIN32
+	.addr = win_addr,
+	.route = win_route,
+#else
+	.addr = ip_addr,
+	.route = ip_route,
+#endif
+	.redirect = ip_redirect,
+	.dns = ip_dns,
+};
+
+static int ip_commit(const struct uvpn_netset *s)
+{
+	static struct uvpn_netset cur, none;
+
+	/* nothing in effect: a new device, at the start of a run */
+	netset_init(&none);
+#ifdef _WIN32
+	if (netset_equal(&cur, &none) && win_link_up(dev) < 0)
+		return -1;
+#else
+	if (netset_equal(&cur, &none) && run("ip link set dev %s up", dev) < 0)
+		return -1;
+#endif
+	return netset_apply(&cur, s, &ip_netops, dev) < 0 ? -1 : 0;
 }
 
 static void ip_socket_created(int fd)
 {
 	(void)fd; /* nothing to do on plain Linux */
-}
-
-static void ip_dns_add(const char *addr)
-{
-	/* resolv.conf/resolved integration is out of scope for the
-	 * standalone daemon */
-	logmsg("uvpn: ignoring pushed DNS %s (unsupported here)\n", addr);
-}
-
-static void ip_redirect_gateway(const char *ifname, bool ipv4, bool ipv6)
-{
-	/* replacing the host's default route (incl. the bypass route to
-	 * the VPN server) is deliberately not done by the daemon */
-	logmsg("uvpn: ignoring pushed redirect-gateway via %s (ipv4=%d ipv6=%d, unsupported here)\n",
-	       ifname, ipv4, ipv6);
-}
-
-static void ip_configured(const char *ifname)
-{
-	(void)ifname; /* the device is configured in place; nothing to do */
-}
-
-static void ip_stats(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
-		     uint64_t tx_pkts)
-{
-	/* the standalone daemon does not surface periodic counters */
-	(void)rx_bytes;
-	(void)tx_bytes;
-	(void)rx_pkts;
-	(void)tx_pkts;
 }
 
 static void ip_auth_pending(const char *peer, const char *extra,
@@ -120,60 +192,35 @@ static void ip_auth_pending(const char *peer, const char *extra,
 	       peer, timeout_secs, extra);
 }
 
-static const struct platform_ops ip_ops = {
-	.link_up = ip_link_up,
-	.addr_add = ip_addr_add,
-	.addr_del = ip_addr_del,
-	.route_add = ip_route_add,
-	.route_del = ip_route_del,
-	.dns_add = ip_dns_add,
-	.redirect_gateway = ip_redirect_gateway,
-	.configured = ip_configured,
-	.stats = ip_stats,
+static const struct uvpn_platform_ops ip_ops = {
+	.commit = ip_commit,
 	.socket_created = ip_socket_created,
 	.auth_pending = ip_auth_pending,
 };
 
 /* ------------------------------------------------------------------ */
-/* Managed-tun ops: the embedder owns the device — report, don't act    */
+/* Managed-tun ops: the embedder owns the device, report, don't act     */
 /* ------------------------------------------------------------------ */
 
 /*
- * One parseable line per event.  An embedder watching the log (or a JNI
- * bridge overriding the table) translates these into its own facility,
- * e.g. VpnService.Builder.addAddress()/addRoute() on Android.
+ * Parseable lines.  A commit is "managed-tun: set <record>" per record,
+ * in the wire form of src/netset.h, then "managed-tun: commit <count>":
+ * the embedder (re-)establishes its device with that set, none when it
+ * is empty.
  */
-
-static int mt_link_up(const char *ifname)
+static int mt_commit(const struct uvpn_netset *s)
 {
-	logmsg("managed-tun: link-up %s\n", ifname);
-	return 0;
-}
+	static char buf[UVPN_NETSET_TEXT_MAX];
+	int n = 0;
 
-static int mt_addr_add(const char *ifname, const char *addr, int prefix)
-{
-	logmsg("managed-tun: addr-add %s %s/%d\n", ifname, addr, prefix);
-	return 0;
-}
-
-static int mt_addr_del(const char *ifname, const char *addr, int prefix)
-{
-	logmsg("managed-tun: addr-del %s %s/%d\n", ifname, addr, prefix);
-	return 0;
-}
-
-static int mt_route_add(const char *ifname, const char *dst, int prefix,
-			const char *gateway, const char *src)
-{
-	logmsg("managed-tun: route-add %s %s/%d%s%s%s%s\n", ifname, dst, prefix,
-	       gateway ? " via " : "", gateway ? gateway : "",
-	       src ? " src " : "", src ? src : "");
-	return 0;
-}
-
-static int mt_route_del(const char *ifname, const char *dst, int prefix)
-{
-	logmsg("managed-tun: route-del %s %s/%d\n", ifname, dst, prefix);
+	if (netset_format(s, buf, sizeof(buf)) < 0)
+		return -1;
+	for (char *l = buf, *e; *l; l = e + 1, n++) {
+		e = strchr(l, '\n');
+		*e = '\0';
+		logmsg("managed-tun: set %s\n", l);
+	}
+	logmsg("managed-tun: commit %d\n", n);
 	return 0;
 }
 
@@ -185,35 +232,23 @@ static void mt_socket_created(int fd)
 	logmsg("managed-tun: socket-created %d\n", fd);
 }
 
-static void mt_dns_add(const char *addr)
+static void mt_peer_status(const struct uvpn_peer *peers, int count)
 {
-	logmsg("managed-tun: dns-add %s\n", addr);
-}
+	static const char *const state[] = { "down", "connecting", "up",
+					     "waiting" };
 
-static void mt_redirect_gateway(const char *ifname, bool ipv4, bool ipv6)
-{
-	logmsg("managed-tun: redirect-gateway %s ipv4=%d ipv6=%d\n", ifname,
-	       ipv4, ipv6);
-}
+	for (int i = 0; i < count; i++) {
+		const struct uvpn_peer *p = &peers[i];
 
-static void mt_configured(const char *ifname)
-{
-	logmsg("managed-tun: configured %s\n", ifname);
-}
-
-static void mt_server_info(const char *server, const char *addr,
-			   const char *routes, const char *dns)
-{
-	logmsg("managed-tun: server-info %s addr=[%s] routes=[%s] dns=[%s]\n",
-	       server, addr, routes, dns);
-}
-
-static void mt_stats(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
-		     uint64_t tx_pkts)
-{
-	logmsg("managed-tun: stats rx_bytes=%llu tx_bytes=%llu rx_pkts=%llu tx_pkts=%llu\n",
-	       (unsigned long long)rx_bytes, (unsigned long long)tx_bytes,
-	       (unsigned long long)rx_pkts, (unsigned long long)tx_pkts);
+		logmsg("managed-tun: peer-status %s remote=%s proto=%s state=%s server=%d redirect4=%d redirect6=%d uptime=%u retry=%u rx_bytes=%llu tx_bytes=%llu addr=%s dns=%s domains=%s routes=%s\n",
+		       p->name, p->remote, p->proto, state[p->state], p->server,
+		       p->redirect4, p->redirect6, p->uptime_secs,
+		       p->retry_secs, (unsigned long long)p->rx_bytes,
+		       (unsigned long long)p->tx_bytes, p->addr ? p->addr : "",
+		       p->dns ? p->dns : "",
+		       p->domains ? p->domains : "",
+		       p->routes ? p->routes : "");
+	}
 }
 
 static void mt_auth_pending(const char *peer, const char *extra,
@@ -223,36 +258,42 @@ static void mt_auth_pending(const char *peer, const char *extra,
 	logmsg("managed-tun: auth-pending %s %u %s\n", peer, timeout_secs, extra);
 }
 
-static const struct platform_ops managed_tun_ops = {
-	.link_up = mt_link_up,
-	.addr_add = mt_addr_add,
-	.addr_del = mt_addr_del,
-	.route_add = mt_route_add,
-	.route_del = mt_route_del,
-	.dns_add = mt_dns_add,
-	.redirect_gateway = mt_redirect_gateway,
-	.configured = mt_configured,
-	.server_info = mt_server_info,
-	.stats = mt_stats,
+static const struct uvpn_platform_ops managed_tun_ops = {
+	.commit = mt_commit,
+	.peer_status = mt_peer_status,
 	.socket_created = mt_socket_created,
 	.auth_pending = mt_auth_pending,
 };
 
 /* ------------------------------------------------------------------ */
 
-const struct platform_ops *platform = &ip_ops;
+const struct uvpn_platform_ops *platform = &ip_ops;
+static bool platform_helper; /* platform_use_helper() */
 
 void platform_use_managed_tun(void)
 {
 	platform = &managed_tun_ops;
+	platform_helper = false;
 }
 
-void platform_set_ops(const struct platform_ops *ops)
+void uvpn_set_platform_ops(const struct uvpn_platform_ops *ops)
 {
 	platform = ops ? ops : &ip_ops;
+	platform_helper = false;
+}
+
+void platform_use_helper(const struct uvpn_platform_ops *ops)
+{
+	platform = ops;
+	platform_helper = true;
+}
+
+int uvpn_netset_format(const struct uvpn_netset *s, char *buf, size_t len)
+{
+	return netset_format(s, buf, len);
 }
 
 bool platform_is_managed_tun(void)
 {
-	return platform != &ip_ops;
+	return platform != &ip_ops && !platform_helper;
 }
