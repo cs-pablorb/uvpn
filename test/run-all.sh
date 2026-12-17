@@ -24,6 +24,20 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Under pipefail, "cmd | grep -q PATTERN" fails now and then although grep
+# matched: grep exits at the match, and the producer, still writing, dies
+# of SIGPIPE.  Where a match means failure, the check passes instead.
+# Without -q grep reads to the end, so the scripts use "grep PATTERN
+# >/dev/null".
+quiet=$(grep -nE '(^|[^|])\|[[:space:]]*grep([[:space:]]+-[a-zA-Z]+)*[[:space:]]+(-[a-zA-Z]*q|--quiet|--silent)' \
+            "$SCRIPT_DIR"/*.sh | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#')
+if [ -n "$quiet" ]; then
+    echo "run-all.sh: a script pipes into grep -q; use grep ... >/dev/null:" >&2
+    echo "$quiet" >&2
+    exit 1
+fi
+
 TESTS=(
     run-test
     run-tcp-test
