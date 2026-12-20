@@ -1159,6 +1159,40 @@ static void test_helper_dev(void)
 	CHECK(helper_parse("dev-type tun\ndev tap0\n") < 0);
 }
 
+/* How a profile from the helper is read: what is a line, a blank and a
+ * block.  A check that read these differently let an option through
+ */
+static void test_helper_reading(void)
+{
+	/* a closing line may be indented: the block ends there */
+	CHECK(helper_parse("<ca>\nA\n  </ca>\nca some.file\n") < 0);
+	CHECK_LOG("config-handle:4: in option 'ca'");
+	CHECK(helper_parse("<ca>\nA\n</ca> ca some.file\n") < 0);
+	CHECK_LOG("config-handle:1: text after </ca>");
+	/* a tag is matched as written: <PULL> is a block uvpn skips whole,
+	 * and only </PULL> ends it */
+	CHECK(helper_parse("<PULL>\nca some.file\n</PULL>\n") == 0);
+	CHECK(helper_parse("<PULL>\nremote 192.0.2.1\n</pull>\n") < 0);
+	CHECK_LOG("unterminated <PULL> block");
+	/* <> is a block, with no name */
+	CHECK(helper_parse("<>\nca some.file\n</>\n") == 0);
+	CHECK(helper_parse("<>\nremote 192.0.2.1\n") < 0);
+	CHECK_LOG("unterminated <> block");
+	/* \v and \f are blanks around a line, and in a block's line */
+	CHECK(helper_parse("\v\fca some.file\f\n") < 0);
+	CHECK_LOG("'ca FILE' is not allowed");
+	CHECK(helper_parse("<pull>\nremote 192.0.2.1\nca\vsome.file\n"
+			   "</pull>\n") < 0);
+	CHECK_LOG("<pull>: 'ca FILE' is not allowed");
+	/* a block in a block does not end the outer one */
+	CHECK(helper_parse("<pull>\nremote 192.0.2.1\n<ca>\nA\n</ca>\n"
+			   "key some.file\n</pull>\n") < 0);
+	CHECK_LOG("<pull>: 'key FILE' is not allowed");
+	/* no option in a comment or in a block's content */
+	CHECK(helper_parse("# ca some.file\n; key some.file\n"
+			   "<ca>\nca some.file\n</ca>\n") == 0);
+}
+
 int main(void)
 {
 	unit_init();
@@ -1195,6 +1229,7 @@ int main(void)
 	RUN(test_helper_tls_crypt);
 	RUN(test_helper_own_options);
 	RUN(test_helper_dev);
+	RUN(test_helper_reading);
 	RUN(test_peer_identity_halves);
 	RUN(test_peer_body_whitespace);
 	RUN(test_peer_table_full);
