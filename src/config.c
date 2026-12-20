@@ -515,6 +515,19 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		if (!strcmp(opt, "config") ||
 		    names_file(opt, nrest ? rest[0] : ""))
 			return refuse_in_handle_profile(NULL, opt);
+		/* The device is the one the helper opened, whatever it is
+		 * called here: but a tap it cannot be.  Said for the helper,
+		 * whose own check of a profile said it before.  A name is
+		 * judged alone: "tap0" is refused with "dev-type tun" too.
+		 */
+		if (nrest && ((!strcmp(opt, "dev-type") &&
+			       strcmp(rest[0], "tun")) ||
+			      (!strcmp(opt, "dev") &&
+			       !strncmp(rest[0], "tap", 3)))) {
+			logmsg("config: '%s %s' is not supported: uvpn is tun only\n",
+			       opt, rest[0]);
+			return -1;
+		}
 	}
 
 	if (!strcmp(opt, "config")) {

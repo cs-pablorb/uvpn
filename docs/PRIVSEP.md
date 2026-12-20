@@ -72,7 +72,9 @@ option that names a file: `config`, and the one-line forms of `ca`,
 taken as a key only, base64 of a 32-byte seed (as `--genkey-tls-crypt`
 prints it) or of a 256-byte key, and never as a path. It also
 refuses `tun-fd`, which is an embedder's, and `helper`, `config-handle`
-and `dco-handle`, which are the helper's. An inline block ends at a
+and `dco-handle`, which are the helper's, and a tap device: a `dev-type`
+other than `tun`, or a `dev` named `tap...`, whatever its `dev-type` (an
+option is judged by its own line). An inline block ends at a
 line that is `</tag>`, with nothing after it but blanks; anything else
 on that line is an error, not an option. The helper also checks the
 profile before it starts uvpn, as a second line of defence.

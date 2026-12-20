@@ -1146,6 +1146,19 @@ static void test_helper_own_options(void)
 	}
 }
 
+/* The helper's device is a tun, whatever its name */
+static void test_helper_dev(void)
+{
+	CHECK(helper_parse("dev tun\n") == 0);
+	CHECK(helper_parse("dev vpn0\ndev-type tun\n") == 0);
+	CHECK(helper_parse("dev tap0\n") < 0);
+	CHECK_LOG("'dev tap0' is not supported: uvpn is tun only");
+	CHECK(helper_parse("dev vpn0\ndev-type tap\n") < 0);
+	CHECK_LOG("'dev-type tap' is not supported: uvpn is tun only");
+	/* a name is judged alone */
+	CHECK(helper_parse("dev-type tun\ndev tap0\n") < 0);
+}
+
 int main(void)
 {
 	unit_init();
@@ -1181,6 +1194,7 @@ int main(void)
 	RUN(test_peer_tls_crypt_required);
 	RUN(test_helper_tls_crypt);
 	RUN(test_helper_own_options);
+	RUN(test_helper_dev);
 	RUN(test_peer_identity_halves);
 	RUN(test_peer_body_whitespace);
 	RUN(test_peer_table_full);
