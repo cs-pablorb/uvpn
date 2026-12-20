@@ -82,9 +82,13 @@ with the profile open for reading (a file, not a pipe), checks it as a
 start with `--config-handle` would (it is parsed, and its keys and
 certificates are read), prints what it has to say to its standard
 output (errors and warnings, one per line, no timestamps, 4 KiB at
-most; nothing goes to the log), and exits: with 0, or with 1 if the
-profile is refused. `--check` is not Windows': it takes
-any options, `--config FILE` among them. Any other end, a timeout included, is a refusal too.
+most; nothing goes to the log), and exits: with 0, with 1 if the
+profile is refused, or with 2 if it could not be read. `--check` is not
+Windows': it takes any options, `--config FILE` among them.
+
+Only 1 is a refusal. On any other end, a timeout included, the profile
+was not checked: the helper adds it and says so, and the start judges
+it, as it does anyway.
 
 The helper does not parse a profile itself, for two reasons. A parser
 is code that meets hostile text, and a fault in it would be SYSTEM's in

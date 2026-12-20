@@ -1542,6 +1542,18 @@ static void test_check_config(void)
 	said = unit_capture_stdout(run_check, &ret);
 	CHECK(ret == 1 && strstr(said, "unreadable key"));
 	CHECK(!unit_log[0]);
+	/* 2: not checked, its config could not be read */
+	char *unread[] = { "uvpn", "--check", "--config", "/nonexistent.conf",
+			   NULL };
+
+	check_argc = 4;
+	check_argv = unread;
+	said = unit_capture_stdout(run_check, &ret);
+	CHECK(ret == 2 && strstr(said, "/nonexistent.conf"));
+	/* a file it names is its own fault */
+	unread[3] = (char *)unit_write_file("config /nonexistent.conf\n");
+	(void)unit_capture_stdout(run_check, &ret);
+	CHECK(ret == 1);
 	unlink(tc);
 	unlink(crt);
 	unlink(key);

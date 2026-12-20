@@ -216,7 +216,8 @@ void usage(const char *prog)
 		"  --check OPTIONS             check OPTIONS, a --config FILE among\n"
 		"                              them, as a start with them would,\n"
 		"                              print what there is to say of them,\n"
-		"                              and exit: with 1 if they are refused\n"
+		"                              and exit: with 1 if they are refused,\n"
+		"                              2 if they could not be checked\n"
 		"  --genkey                    print a fresh ML-DSA-65 key as\n"
 		"                              'privkey'/'pubkey' config directives\n"
 		"                              and exit\n"
@@ -1209,6 +1210,7 @@ static int config_load_depth(const char *path, struct args *a, int depth)
 
 	if (!fp) {
 		logmsg("%s: %s\n", path, strerror(errno));
+		a->unread = depth == 1;
 		return -1;
 	}
 
@@ -1231,6 +1233,7 @@ static int config_load_handle(const char *s, struct args *a)
 
 	if (!fp) {
 		logmsg("config: bad --config-handle %s\n", s);
+		a->unread = true;
 		if (fd >= 0)
 			_close(fd);
 		return -1;
@@ -1286,6 +1289,7 @@ static char *config_read_fp(FILE *fp, const char *path, struct args *a)
 
 	if (!buf || fread(buf, 1, (size_t)size, fp) != (size_t)size) {
 		logmsg("config: failed to read %s\n", path);
+		a->unread = true;
 		if (buf)
 			OPENSSL_cleanse(buf, (size_t)size); /* a part of it */
 		free(buf);

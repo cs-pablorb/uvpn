@@ -228,6 +228,10 @@ struct args {
 	 * never a file
 	 */
 	bool keys_only;
+	/* the config named on the command line could not be read: nothing
+	 * was said of what it holds
+	 */
+	bool unread;
 	/* the buffers of the config files read, which the pointers above
 	 * reference: kept for as long as the config is in use */
 	struct config_files files;

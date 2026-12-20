@@ -3856,7 +3856,8 @@ static bool pems_ok(const struct args *a, const struct reload_plan *p)
 }
 
 /* The check uvpn_check_config() describes, of a command line (@argv[0]
- * is not read).  What it has to say, it logs.
+ * is not read).  What it has to say, it logs.  Returns 0, -1 if it is
+ * refused, -2 if it could not be checked: its config was not read.
  */
 static int check_args(int argc, char **argv)
 {
@@ -3865,12 +3866,16 @@ static int check_args(int argc, char **argv)
 	struct reload_plan *p = calloc(1, sizeof(*p));
 	int ret = -1;
 
-	if (!a || !g || !p)
+	if (!a || !g || !p) {
 		logmsg("uvpn: out of memory\n");
-	else if (parse_args(argc, argv, a) == 0 && keys_valid(a) &&
-		 wire_ok(a) && link_globals_load(g, a) == 0 &&
-		 plan_links(g, p) == 0 && pems_ok(a, p))
+		ret = -2;
+	} else if (parse_args(argc, argv, a) < 0) {
+		ret = a->unread ? -2 : -1;
+	} else if (keys_valid(a) && wire_ok(a) &&
+		   link_globals_load(g, a) == 0 && plan_links(g, p) == 0 &&
+		   pems_ok(a, p)) {
 		ret = 0;
+	}
 	if (p) {
 		plan_wipe(p);
 		free(p);
@@ -3898,7 +3903,7 @@ static int check_main(int argc, char **argv)
 	ret = check_args(argc, argv);
 	log_capture(NULL, 0);
 	fputs(out, stdout);
-	return ret < 0;
+	return ret == -2 ? 2 : ret < 0;
 }
 
 /*
@@ -3929,7 +3934,7 @@ int uvpn_check_config(const char *path, char *out, size_t outlen)
 		ret = check_args(3, (char *[]){ "uvpn", "--config",
 						(char *)path, NULL });
 	log_capture(NULL, 0);
-	return ret;
+	return ret < 0 ? -1 : 0;
 }
 
 /* Embedding API (JNI bridge): hand a crtext challenge response (the plaintext
