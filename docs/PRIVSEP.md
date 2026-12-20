@@ -80,8 +80,10 @@ on that line is an error, not an option.
 `uvpn.exe --check --config-handle HANDLE`, started as uvpn always is,
 with the profile open for reading (a file, not a pipe), checks it as a
 start with `--config-handle` would (it is parsed, and its keys and
-certificates are read), logs what it has to say, and exits: with 0, or
-with 1 if the profile is refused. `--check` is not Windows': it takes
+certificates are read), prints what it has to say to its standard
+output (errors and warnings, one per line, no timestamps, 4 KiB at
+most; nothing goes to the log), and exits: with 0, or with 1 if the
+profile is refused. `--check` is not Windows': it takes
 any options, `--config FILE` among them. Any other end, a timeout included, is a refusal too.
 
 The helper does not parse a profile itself, for two reasons. A parser
@@ -95,11 +97,10 @@ The check is not a gate. Every start reads the profile with the same
 code and refuses the same things, and that, with uvpn's token, is what
 the safety rests on; a uvpn that a profile took over could answer 0, and
 would gain nothing. The check is there to tell the user at once, with
-uvpn's own words, of which the helper shows the last lines as it shows
-all that uvpn says: as text, bounded and made printable (they quote the
-profile), from a process that may be compromised. The helper keeps what
-needs no parsing, such as a limit on
-the size.
+uvpn's own words, which the helper shows as it shows all that uvpn
+says: as text, bounded and made printable (they quote the profile), from
+a process that may be compromised. The helper keeps what needs no
+parsing, such as a limit on the size.
 
 **The adapter** is persistent: the installer creates it once, and the
 helper uses that one adapter. It clears the adapter's addresses before

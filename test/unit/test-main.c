@@ -1431,6 +1431,14 @@ static void pem_pair(char *crt, size_t crtlen, char *key, size_t keylen)
 	EVP_PKEY_free(k);
 }
 
+static char **check_argv;
+static int check_argc;
+
+static int run_check(void)
+{
+	return uvpn_run(check_argc, check_argv);
+}
+
 static void test_check_config(void)
 {
 	char conf[2048], tc[96], out[512], crt[96], key[96];
@@ -1516,16 +1524,24 @@ static void test_check_config(void)
 	CHECK_LOG("after the check");
 	CHECK(!strstr(out, "after the check"));
 
-	/* --check: the same of a command line, logged; 1 if refused */
+	/* --check: the same of a command line, printed; 1 if refused */
 	char *ok[] = { "uvpn", "--check", "--tls-crypt", tc, "--cert", crt,
 		       "--key", key, "--ca", crt, "--remote", "h", NULL };
 	char *bad[] = { "uvpn", "--check", "--tls-crypt", tc, "--cert", crt,
 			"--key", crt, "--ca", crt, "--remote", "h", NULL };
 
-	CHECK(uvpn_run(12, ok) == 0);
+	const char *said;
+	int ret;
+
+	check_argc = 12;
+	check_argv = ok;
 	unit_log_reset();
-	CHECK(uvpn_run(12, bad) == 1);
-	CHECK_LOG("unreadable key");
+	said = unit_capture_stdout(run_check, &ret);
+	CHECK(ret == 0 && !said[0]);
+	check_argv = bad;
+	said = unit_capture_stdout(run_check, &ret);
+	CHECK(ret == 1 && strstr(said, "unreadable key"));
+	CHECK(!unit_log[0]);
 	unlink(tc);
 	unlink(crt);
 	unlink(key);

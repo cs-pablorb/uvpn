@@ -215,6 +215,7 @@ void usage(const char *prog)
 		"One-shot:\n"
 		"  --check OPTIONS             check OPTIONS, a --config FILE among\n"
 		"                              them, as a start with them would,\n"
+		"                              print what there is to say of them,\n"
 		"                              and exit: with 1 if they are refused\n"
 		"  --genkey                    print a fresh ML-DSA-65 key as\n"
 		"                              'privkey'/'pubkey' config directives\n"

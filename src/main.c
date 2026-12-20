@@ -3162,7 +3162,7 @@ static ldco_context_t *dco_new(struct app_ctx *ctx, const char *dev,
 }
 #endif
 
-static int check_args(int argc, char **argv);
+static int check_main(int argc, char **argv);
 
 /*
  * One run of the engine.  Credentials never outlive a run: each one loads
@@ -3200,11 +3200,9 @@ static int uvpn_run(int argc, char **argv)
 		return tls_wrap_genkey_main();
 	if (argc == 2 && !strcmp(argv[1], "--tls-crypt-export"))
 		return tls_wrap_export_main();
-	/* One-shot: check the options after it as a start with them would,
-	 * logging why they are refused
-	 */
+	/* One-shot: check the options after it as a start with them would */
 	if (argc >= 2 && !strcmp(argv[1], "--check"))
-		return check_args(argc - 1, argv + 1) < 0;
+		return check_main(argc - 1, argv + 1);
 
 	logmsg("uvpn " UVPN_VERSION "+" UVPN_GIT
 	       " starting up — mesh OpenVPN-compatible control channel over DCO\n");
@@ -3886,6 +3884,21 @@ static int check_args(int argc, char **argv)
 		free(a);
 	}
 	return ret;
+}
+
+/* --check: what the check has to say goes to stdout, as
+ * uvpn_check_config() gives it, and not to the log
+ */
+static int check_main(int argc, char **argv)
+{
+	static char out[4096];
+	int ret;
+
+	log_capture(out, sizeof(out));
+	ret = check_args(argc, argv);
+	log_capture(NULL, 0);
+	fputs(out, stdout);
+	return ret < 0;
 }
 
 /*
