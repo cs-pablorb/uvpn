@@ -163,6 +163,7 @@ struct args {
 	int port;
 	int proto; /* enum uvpn_proto; global default, UNSET = UDP */
 	const char *dev;
+	const char *dev_type;
 	/* dev as configured: dev becomes the device in use, named by uvpn
 	 * when none is configured */
 	const char *dev_conf;

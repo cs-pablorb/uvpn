@@ -1146,17 +1146,16 @@ static void test_helper_own_options(void)
 	}
 }
 
-/* The helper's device is a tun, whatever its name */
-static void test_helper_dev(void)
+/* A tap device is refused, told as stock tells it */
+static void test_tap(void)
 {
-	CHECK(helper_parse("dev tun\n") == 0);
-	CHECK(helper_parse("dev vpn0\ndev-type tun\n") == 0);
-	CHECK(helper_parse("dev tap0\n") < 0);
-	CHECK_LOG("'dev tap0' is not supported: uvpn is tun only");
-	CHECK(helper_parse("dev vpn0\ndev-type tap\n") < 0);
-	CHECK_LOG("'dev-type tap' is not supported: uvpn is tun only");
-	/* a name is judged alone */
-	CHECK(helper_parse("dev-type tun\ndev tap0\n") < 0);
+	CHECK(parse(TC RAWKEY "dev tun\n") == 0);
+	CHECK(parse(TC RAWKEY "dev vpn0\ndev-type tun\n") == 0);
+	CHECK(parse(TC RAWKEY "dev-type tun\ndev tap0\n") == 0);
+	REJECT(TC RAWKEY "dev tap0\n",
+	       "'dev tap0' is not supported: uvpn is tun only");
+	REJECT(TC RAWKEY "dev tun0\ndev-type tap\n",
+	       "'dev-type tap' is not supported: uvpn is tun only");
 }
 
 /* How a profile from the helper is read: what is a line, a blank and a
@@ -1228,7 +1227,7 @@ int main(void)
 	RUN(test_peer_tls_crypt_required);
 	RUN(test_helper_tls_crypt);
 	RUN(test_helper_own_options);
-	RUN(test_helper_dev);
+	RUN(test_tap);
 	RUN(test_helper_reading);
 	RUN(test_peer_identity_halves);
 	RUN(test_peer_body_whitespace);

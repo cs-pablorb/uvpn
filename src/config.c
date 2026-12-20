@@ -519,19 +519,6 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 		if (!strcmp(opt, "config") ||
 		    names_file(opt, nrest ? rest[0] : ""))
 			return refuse_in_handle_profile(NULL, opt);
-		/* The device is the one the helper opened, whatever it is
-		 * called here: but a tap it cannot be.  Said for the helper,
-		 * whose own check of a profile said it before.  A name is
-		 * judged alone: "tap0" is refused with "dev-type tun" too.
-		 */
-		if (nrest && ((!strcmp(opt, "dev-type") &&
-			       strcmp(rest[0], "tun")) ||
-			      (!strcmp(opt, "dev") &&
-			       !strncmp(rest[0], "tap", 3)))) {
-			logmsg("config: '%s %s' is not supported: uvpn is tun only\n",
-			       opt, rest[0]);
-			return -1;
-		}
 	}
 
 	if (!strcmp(opt, "config")) {
@@ -575,6 +562,10 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 	} else if (!strcmp(opt, "dev")) {
 		NEED(1);
 		a->dev = rest[0];
+		return 1;
+	} else if (!strcmp(opt, "dev-type")) {
+		NEED(1);
+		a->dev_type = rest[0];
 		return 1;
 	} else if (!strcmp(opt, "tls-crypt")) {
 		NEED(1);
@@ -1526,6 +1517,15 @@ int parse_args(int argc, char **argv, struct args *a)
 		if (used < 0)
 			return -1;
 		i += used;
+	}
+
+	/* tun only.  As stock tells a tap: by dev-type, else by the name */
+	if (a->dev_type ? strcmp(a->dev_type, "tun") :
+			  a->dev && !strncmp(a->dev, "tap", 3)) {
+		logmsg("uvpn: '%s %s' is not supported: uvpn is tun only\n",
+		       a->dev_type ? "dev-type" : "dev",
+		       a->dev_type ? a->dev_type : a->dev);
+		return -1;
 	}
 
 	/* The server's failover remotes: bare 'remote's or <connection>
