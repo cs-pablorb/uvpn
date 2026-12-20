@@ -210,6 +210,10 @@ void usage(const char *prog)
 		"  --helper H                  the channel to the helper\n"
 		"  --config-handle H           the config file, opened by it\n"
 		"  --dco-handle H              the ovpn-dco device, opened by it\n"
+		"  --check-profile H           alone: check the config file\n"
+		"                              behind H as a start with\n"
+		"                              --config-handle would, and exit:\n"
+		"                              with 1 if it is refused\n"
 		"\n"
 #endif
 		"One-shot:\n"

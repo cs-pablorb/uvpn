@@ -3162,6 +3162,8 @@ static ldco_context_t *dco_new(struct app_ctx *ctx, const char *dev,
 }
 #endif
 
+static int check_config(const char *how, const char *what);
+
 /*
  * One run of the engine.  Credentials never outlive a run: each one loads
  * its own into its links and wipes them on every exit path, so a profile
@@ -3198,6 +3200,13 @@ static int uvpn_run(int argc, char **argv)
 		return tls_wrap_genkey_main();
 	if (argc == 2 && !strcmp(argv[1], "--tls-crypt-export"))
 		return tls_wrap_export_main();
+#ifdef _WIN32
+	/* One-shot, for the helper (docs/PRIVSEP.md): check the profile
+	 * behind a handle as a start would, logging why it is refused
+	 */
+	if (argc == 3 && !strcmp(argv[1], "--check-profile"))
+		return check_config("--config-handle", argv[2]) < 0;
+#endif
 
 	logmsg("uvpn " UVPN_VERSION "+" UVPN_GIT
 	       " starting up — mesh OpenVPN-compatible control channel over DCO\n");
@@ -3850,6 +3859,38 @@ static bool pems_ok(const struct args *a, const struct reload_plan *p)
 	return ok;
 }
 
+/* The check uvpn_check_config() describes, of the config that option @how
+ * names with @what.  What it has to say, it logs.
+ */
+static int check_config(const char *how, const char *what)
+{
+	char *argv[] = { "uvpn", (char *)how, (char *)what, NULL };
+	struct args *a = calloc(1, sizeof(*a));
+	struct link_globals *g = calloc(1, sizeof(*g));
+	struct reload_plan *p = calloc(1, sizeof(*p));
+	int ret = -1;
+
+	if (!a || !g || !p)
+		logmsg("uvpn: out of memory\n");
+	else if (parse_args(3, argv, a) == 0 && keys_valid(a) &&
+		 wire_ok(a) && link_globals_load(g, a) == 0 &&
+		 plan_links(g, p) == 0 && pems_ok(a, p))
+		ret = 0;
+	if (p) {
+		plan_wipe(p);
+		free(p);
+	}
+	if (g) {
+		OPENSSL_cleanse(g, sizeof(*g));
+		free(g);
+	}
+	if (a) {
+		config_release(a);
+		free(a);
+	}
+	return ret;
+}
+
 /*
  * Embedding API: check the config file @path as a start would, without
  * starting anything: parse it, validate its raw keys, find its wire
@@ -3863,10 +3904,6 @@ static bool pems_ok(const struct args *a, const struct reload_plan *p)
  */
 int uvpn_check_config(const char *path, char *out, size_t outlen)
 {
-	char *argv[] = { "uvpn", "--config", (char *)path, NULL };
-	struct args *a = calloc(1, sizeof(*a));
-	struct link_globals *g = calloc(1, sizeof(*g));
-	struct reload_plan *p = calloc(1, sizeof(*p));
 	/* the log goes here until log_capture(NULL, 0) below */
 	/* cppcheck-suppress variableScope */
 	char discard[256];
@@ -3878,25 +3915,9 @@ int uvpn_check_config(const char *path, char *out, size_t outlen)
 		log_capture(discard, sizeof(discard));
 	if (!path)
 		logmsg("uvpn: no config file\n");
-	else if (!a || !g || !p)
-		logmsg("uvpn: out of memory\n");
-	else if (parse_args(3, argv, a) == 0 && keys_valid(a) &&
-		 wire_ok(a) && link_globals_load(g, a) == 0 &&
-		 plan_links(g, p) == 0 && pems_ok(a, p))
-		ret = 0;
+	else
+		ret = check_config("--config", path);
 	log_capture(NULL, 0);
-	if (p) {
-		plan_wipe(p);
-		free(p);
-	}
-	if (g) {
-		OPENSSL_cleanse(g, sizeof(*g));
-		free(g);
-	}
-	if (a) {
-		config_release(a);
-		free(a);
-	}
 	return ret;
 }
 

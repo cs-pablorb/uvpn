@@ -38,7 +38,7 @@ user, and the interactive service sets addresses, routes and DNS for it.
 
 uvpn-service is the helper. It:
 
-- opens the profile, and checks it, but leaves parsing it to uvpn.
+- opens the profile, and has it checked, but leaves parsing it to uvpn.
   Profiles hold private keys: they are readable only by SYSTEM and
   administrators, only Administrators and Network Configuration
   Operators (S-1-5-32-556) may add or remove one, and a connection
@@ -76,8 +76,31 @@ and `dco-handle`, which are the helper's, and a tap device: a `dev-type`
 other than `tun`, or a `dev` named `tap...`, whatever its `dev-type` (an
 option is judged by its own line). An inline block ends at a
 line that is `</tag>`, with nothing after it but blanks; anything else
-on that line is an error, not an option. The helper also checks the
-profile before it starts uvpn, as a second line of defence.
+on that line is an error, not an option.
+
+**Checking a profile** when it is added is uvpn's work too:
+`uvpn.exe --check-profile HANDLE`, started as uvpn always is, with the
+profile open for reading (a file, not a pipe), checks it as a start with
+`--config-handle` would (it is parsed, and its keys and certificates are
+read), logs what it has to say, and exits: with 0, or with 1 if the
+profile is refused. Any other end, a timeout included, is a refusal too.
+
+The helper does not parse a profile itself, for two reasons. A parser
+is code that meets hostile text, and a fault in it would be SYSTEM's in
+the helper, where in uvpn it has a restricted token and low integrity.
+And a second parser reads some profile differently from the first,
+sooner or later: what one takes for a block's content, the other takes
+for an option.
+
+The check is not a gate. Every start reads the profile with the same
+code and refuses the same things, and that, with uvpn's token, is what
+the safety rests on; a uvpn that a profile took over could answer 0, and
+would gain nothing. The check is there to tell the user at once, with
+uvpn's own words, of which the helper shows the last lines as it shows
+all that uvpn says: as text, bounded and made printable (they quote the
+profile), from a process that may be compromised. The helper keeps what
+needs no parsing, such as a limit on
+the size.
 
 **The adapter** is persistent: the installer creates it once, and the
 helper uses that one adapter. It clears the adapter's addresses before
