@@ -1158,6 +1158,23 @@ static void test_tap(void)
 	       "'dev-type tap' is not supported: uvpn is tun only");
 }
 
+/* A file with a NUL in it is refused: what follows would go unread */
+static void test_nul(void)
+{
+	static const char text[] = TC RAWKEY "verb 3\n\0remote h\n";
+	char *argv[] = { "uvpn", "--config", (char *)unit_write_file(""),
+			 NULL };
+	FILE *f = fopen(argv[2], "w");
+
+	CHECK(f && fwrite(text, 1, sizeof(text) - 1, f) == sizeof(text) - 1);
+	if (f)
+		fclose(f);
+	unit_log_reset();
+	CHECK(parse_args(3, argv, &A) < 0);
+	CHECK_LOG("a NUL byte in it");
+	unlink(argv[2]);
+}
+
 /* How a profile from the helper is read: what is a line, a blank and a
  * block.  A check that read these differently let an option through
  */
@@ -1228,6 +1245,7 @@ int main(void)
 	RUN(test_helper_tls_crypt);
 	RUN(test_helper_own_options);
 	RUN(test_tap);
+	RUN(test_nul);
 	RUN(test_helper_reading);
 	RUN(test_peer_identity_halves);
 	RUN(test_peer_body_whitespace);

@@ -1297,6 +1297,12 @@ static char *config_read_fp(FILE *fp, const char *path, struct args *a)
 	a->files.file[a->files.count].data = buf;
 	a->files.file[a->files.count++].len = (size_t)size + 1;
 
+	/* what follows a NUL would go unread */
+	if (memchr(buf, '\0', (size_t)size)) {
+		logmsg("config: %s: a NUL byte in it\n", path);
+		return NULL;
+	}
+
 	/* CRLF line ends, as a config written on Windows has: drop the CRs */
 	char *w = buf;
 
