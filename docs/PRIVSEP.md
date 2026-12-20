@@ -77,11 +77,12 @@ line that is `</tag>`, with nothing after it but blanks; anything else
 on that line is an error, not an option.
 
 **Checking a profile** when it is added is uvpn's work too:
-`uvpn.exe --check-profile HANDLE`, started as uvpn always is, with the
-profile open for reading (a file, not a pipe), checks it as a start with
-`--config-handle` would (it is parsed, and its keys and certificates are
-read), logs what it has to say, and exits: with 0, or with 1 if the
-profile is refused. Any other end, a timeout included, is a refusal too.
+`uvpn.exe --check --config-handle HANDLE`, started as uvpn always is,
+with the profile open for reading (a file, not a pipe), checks it as a
+start with `--config-handle` would (it is parsed, and its keys and
+certificates are read), logs what it has to say, and exits: with 0, or
+with 1 if the profile is refused. `--check` is not Windows': it takes
+any options, `--config FILE` among them. Any other end, a timeout included, is a refusal too.
 
 The helper does not parse a profile itself, for two reasons. A parser
 is code that meets hostile text, and a fault in it would be SYSTEM's in

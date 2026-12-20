@@ -1515,6 +1515,17 @@ static void test_check_config(void)
 	logmsg("after the check\n");
 	CHECK_LOG("after the check");
 	CHECK(!strstr(out, "after the check"));
+
+	/* --check: the same of a command line, logged; 1 if refused */
+	char *ok[] = { "uvpn", "--check", "--tls-crypt", tc, "--cert", crt,
+		       "--key", key, "--ca", crt, "--remote", "h", NULL };
+	char *bad[] = { "uvpn", "--check", "--tls-crypt", tc, "--cert", crt,
+			"--key", crt, "--ca", crt, "--remote", "h", NULL };
+
+	CHECK(uvpn_run(12, ok) == 0);
+	unit_log_reset();
+	CHECK(uvpn_run(12, bad) == 1);
+	CHECK_LOG("unreadable key");
 	unlink(tc);
 	unlink(crt);
 	unlink(key);
