@@ -1129,6 +1129,23 @@ static void test_helper_tls_crypt(void)
 	CHECK(!A.keys_only);
 }
 
+/* The helper's own options, and an embedder's, are no profile's */
+static void test_helper_own_options(void)
+{
+	static const char *const own[] = { "tun-fd", "helper", "config-handle",
+					   "dco-handle" };
+	char text[64], why[96];
+
+	for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+		snprintf(text, sizeof(text), "%s 7\n", own[i]);
+		snprintf(why, sizeof(why),
+			 "'%s' is not allowed in a profile from the helper",
+			 own[i]);
+		CHECK(helper_parse(text) < 0);
+		CHECK_LOG(why);
+	}
+}
+
 int main(void)
 {
 	unit_init();
@@ -1163,6 +1180,7 @@ int main(void)
 	RUN(test_link_count);
 	RUN(test_peer_tls_crypt_required);
 	RUN(test_helper_tls_crypt);
+	RUN(test_helper_own_options);
 	RUN(test_peer_identity_halves);
 	RUN(test_peer_body_whitespace);
 	RUN(test_peer_table_full);

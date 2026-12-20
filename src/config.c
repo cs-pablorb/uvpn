@@ -504,8 +504,12 @@ static int apply_option(struct args *a, const char *opt, char *const *rest,
 	} while (0)
 
 	if (handle_profile) {
-		if (!strcmp(opt, "tun-fd")) {
-			logmsg("config: 'tun-fd' is not allowed in a profile from the helper\n");
+		/* an embedder's, and the helper's own: never a profile's */
+		if (!strcmp(opt, "tun-fd") || !strcmp(opt, "helper") ||
+		    !strcmp(opt, "config-handle") ||
+		    !strcmp(opt, "dco-handle")) {
+			logmsg("config: '%s' is not allowed in a profile from the helper\n",
+			       opt);
 			return -1;
 		}
 		if (!strcmp(opt, "config") ||
