@@ -405,19 +405,17 @@ ninja -C build-win
 Ship `uvpn.exe` with `libdco-0.dll` and OpenSSL's `libcrypto-3-x64.dll` and
 `libssl-3-x64.dll`.
 
-Run `uvpn.exe --config node.conf` from an elevated prompt. uvpn does not
-create an adapter: it opens an existing ovpn-dco adapter, the one `dev`
-names (friendly name or GUID) or, without `dev`, the first one no other
-process is using, so leave `dev uvpn0` out of a config written for Linux.
-Addresses and routes are set on the adapter through the IP Helper API, and
-cleared when it is next opened. Pushed DNS and `redirect-gateway` are logged
-and ignored, unless uvpn runs under uvpn-service, which applies them (see
-[docs/PRIVSEP.md](docs/PRIVSEP.md)) and, when a server's DNS is for all
-names, blocks DNS outside the tunnel, in a split tunnel too, as stock's
-`block-outside-dns` does; uvpn ignores that option and does it always.
-So a profile without the option, whose server pushes DNS for all names,
-loses DNS on port 53 to anything but the tunnel's servers. Ctrl+C stops
-uvpn.
+`uvpn.exe` does not run a tunnel alone: uvpn-service, of
+[uvpn-windows](https://github.com/microvpn/uvpn-windows), starts it (see
+[docs/PRIVSEP.md](docs/PRIVSEP.md)), opens the ovpn-dco adapter for it, and
+sets the addresses, routes, DNS and `redirect-gateway` uvpn asks for.
+Started without `--helper`, uvpn says so and exits; its one-shot modes
+(`--check`, `--genkey`...) need no service. When a server's DNS is
+for all names, uvpn-service blocks DNS outside the tunnel, in a split
+tunnel too, as stock's `block-outside-dns` does; uvpn ignores that option
+and does it always. So a profile without the option, whose server pushes
+DNS for all names, loses DNS on port 53 to anything but the tunnel's
+servers.
 
 With `LIBDCO_BACKEND=userspace` uvpn runs libdco's userspace data plane on
 the adapter uvpn-service passes it (`--helper`, `--dco-handle`), which
@@ -438,8 +436,8 @@ passes too.
 namespaces; `bash test/run-all.sh` runs each on both data-plane backends. The
 interop tests need an OpenVPN-compatible reference binary, release 2.7.0 or
 later. Kernel-backend runs need an `ovpn` module that accepts
-namespace-local `CAP_NET_ADMIN`. The suite runs on Linux only; Windows has
-been tested by hand, in a mesh of Windows and Linux nodes.
+namespace-local `CAP_NET_ADMIN`. The suite runs on Linux only; Windows is
+tested in uvpn-windows, under uvpn-service.
 
 `run-all.sh` takes test names to run only those, and `BACKENDS`, `SHARD`,
 `SKIP_UNIT` and `UVPN_CI` from the environment (see its header).

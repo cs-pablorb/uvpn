@@ -140,7 +140,7 @@ How each handle is opened:
   inheritable, as libdco opens it (the device interface of the
   session's adapter with the reference string `ovpn-dco`).
 
-Without `--helper`, uvpn runs in-process (see
+Without `--helper`, uvpn does not start on Windows (see
 [In-process mode](#in-process-mode)). `--helper` without `--dco-handle`
 makes uvpn open the adapter itself, which needs privileges: that is for
 tests.
@@ -502,11 +502,16 @@ with it than a malicious server already can. A per-profile
 ## In-process mode
 
 Without `--helper`, uvpn does it all itself, through its default
-`uvpn_platform_ops` table, so `uvpn --config ...` run as an administrator,
-and the test suite, keep working. On Windows that is the interface, its
-addresses and its routes. DNS and redirect-gateway change the whole
-system and are the helper's: without one, uvpn logs them and ignores
-them, as on Linux, and blocks no DNS.
+`uvpn_platform_ops` table, so `uvpn --config ...` run as root on Linux,
+and the test suite, keep working: the interface, its addresses and its
+routes. DNS and redirect-gateway change the whole system and are the
+helper's: without one, uvpn logs them and ignores them, and blocks no
+DNS.
+
+Not on Windows. There the default table has no way to set an address or
+a route, the helper being the one place that does: started without
+`--helper`, and without an embedder's table, uvpn says so and exits. Its
+one-shot modes (`--check`, `--genkey`...) need no helper.
 
 With `--helper`, uvpn swaps in the channel's table
 (`platform_use_helper()`). Its `commit()` sends the set as `net-set`,

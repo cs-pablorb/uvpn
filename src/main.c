@@ -3236,6 +3236,14 @@ static int uvpn_run(int argc, char **argv)
 		config_release(&a);
 		return 1;
 	}
+	/* nothing here sets addresses and routes: the helper does, or an
+	 * embedder's platform table
+	 */
+	if (!a.helper && !platform_is_managed_tun()) {
+		logmsg("uvpn: on Windows uvpn runs under uvpn-service, which sets up the network (docs/PRIVSEP.md)\n");
+		config_release(&a);
+		return 1;
+	}
 #endif
 
 #ifdef _WIN32

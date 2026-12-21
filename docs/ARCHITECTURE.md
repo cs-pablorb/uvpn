@@ -73,7 +73,6 @@ device carries every session, mesh peer and pulled server alike.
 | `src/platform.c/.h` | `struct uvpn_platform_ops`: committing the network settings, shelled to `ip(8)` by default, delegated to an embedder in managed-tun mode |
 | `src/netset.c/.h` | The network settings as one set: builders, rules (`netset_check`), wire form, applying a difference |
 | `src/netconf.c/.h` | The network settings of the sessions: what each one adds to the set, and what each server pushed for `peer_status` |
-| `src/platform_win.c/.h` | Windows: the default `uvpn_platform_ops` effects on the ovpn-dco adapter through the IP Helper API |
 | `src/win.c/.h`, `src/compat.h` | Windows: the event loop's helpers, and the POSIX calls the rest of uvpn uses |
 | `src/helper.h`, `src/helper_win.c` | Windows: the channel to a privileged helper (`docs/PRIVSEP.md`) |
 | `src/proto.h` | opcodes and packet-header helpers |
@@ -707,14 +706,12 @@ it, and passes to the next when that one goes. When the platform cannot
 apply a set as a session's settings go in, that session fails; any other
 failed commit is retried on the next tick. The default implementation
 applies the difference to what is in effect (`netset_apply`) with `ip(8)`,
-with no rollback: what went in before a failure stays until the retry. On
-Windows (`platform_win.c`) it sets the addresses and routes through the IP
-Helper API on the ovpn-dco adapter libdco opened, and clears what a
-previous run left on the adapter the first time it touches it. Run by
-uvpn-service as its helper (`docs/PRIVSEP.md`), uvpn sends each set over the
-channel as one `net-set`, which the service checks and applies, DNS and
-redirect-gateway included; without it, uvpn logs pushed DNS and
-redirect-gateway and ignores them, as on Linux.
+with no rollback: what went in before a failure stays until the retry;
+pushed DNS and redirect-gateway it logs and ignores. On Windows uvpn sets
+nothing itself: run by uvpn-service, its helper (`docs/PRIVSEP.md`), it
+sends each set over the channel as one `net-set`, which the service checks
+and applies, DNS and redirect-gateway included. Without the helper it does
+not start there.
 Managed-tun mode (`--tun-fd`, selected by an Android-style embedder) swaps in
 an implementation that logs each set as `managed-tun: set` lines instead of
 touching the host, and forces the udco backend over the embedder's fd.

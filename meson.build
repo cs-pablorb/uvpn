@@ -57,12 +57,11 @@ if host_machine.system() == 'darwin'
     uvpn_c_args += '-D_DARWIN_C_SOURCE'
 endif
 
-# Windows: libdco drives ovpn-dco-win; src/compat.h covers the POSIX calls,
-# src/platform_win.c configures the adapter (IP Helper API) and src/win.c
-# has the event loop's helpers.
+# Windows: libdco drives ovpn-dco-win; src/compat.h covers the POSIX calls
+# and src/win.c has the event loop's helpers.
 platform_deps = []
 if host_machine.system() == 'windows'
-    uvpn_sources += ['src/platform_win.c', 'src/win.c', 'src/helper_win.c']
+    uvpn_sources += ['src/win.c', 'src/helper_win.c']
     cc = meson.get_compiler('c')
     # the POSIX names (strdup, …) are fine; MSVC deprecates them
     uvpn_c_args += ['-D_WIN32_WINNT=0x0A00', '-DWIN32_LEAN_AND_MEAN',
@@ -71,7 +70,7 @@ if host_machine.system() == 'windows'
     if cc.get_id() != 'msvc'
         uvpn_c_args += '-D__USE_MINGW_ANSI_STDIO=1'
     endif
-    platform_deps += [cc.find_library('ws2_32'), cc.find_library('iphlpapi')]
+    platform_deps += [cc.find_library('ws2_32')]
 endif
 # dlopen(), for plugins; in libc on recent glibc and elsewhere
 platform_deps += dependency('dl', required : false)

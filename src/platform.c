@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
  * uvpn: platform operations, the default ip(8) implementation and the
- * managed-tun (embedder-owned device) implementation.  On Windows the
- * default table sets addresses and routes through the IP Helper API
- * instead of ip(8) (platform_win.c).  Elsewhere it has none to set them
- * with: there uvpn runs embedded, with the embedder's table.
+ * managed-tun (embedder-owned device) implementation.  Off Linux the
+ * default table has no way to set addresses and routes: there uvpn runs
+ * embedded, with the embedder's table, or on Windows under its helper,
+ * which sets them (docs/PRIVSEP.md).
  *
  * Copyright (C) 2026 Clavenza Srl
  * Author: Antonio Quartulli <antonio@clavenza.it>
@@ -20,9 +20,6 @@
 #include "log.h"
 #include "netset.h"
 #include "platform.h"
-#ifdef _WIN32
-#include "platform_win.h"
-#endif
 
 static char dev[64];
 
@@ -121,7 +118,7 @@ static int ip_route(void *ctx, enum netset_op op,
 		return left_out("route", d, r->prefix);
 	return -1;
 }
-#elif !defined(_WIN32)
+#else
 static int no_way(enum netset_op op)
 {
 	if (op == NETSET_REMOVE)
@@ -174,10 +171,7 @@ static int ip_dns(void *ctx, enum netset_op op, const struct netset_dns *d)
 }
 
 static const struct netset_ops ip_netops = {
-#ifdef _WIN32
-	.addr = win_addr,
-	.route = win_route,
-#elif defined(__linux__)
+#ifdef __linux__
 	.addr = ip_addr,
 	.route = ip_route,
 #else
@@ -194,10 +188,7 @@ static int ip_commit(const struct uvpn_netset *s)
 
 	/* nothing in effect: a new device, at the start of a run */
 	netset_init(&none);
-#ifdef _WIN32
-	if (netset_equal(&cur, &none) && win_link_up(dev) < 0)
-		return -1;
-#elif defined(__linux__)
+#ifdef __linux__
 	if (netset_equal(&cur, &none) && run("ip link set dev %s up", dev) < 0)
 		return -1;
 #endif
