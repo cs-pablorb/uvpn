@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * uvpn: platform operations, the default ip(8) implementation and the
- * managed-tun (embedder-owned device) implementation.  Off Linux the
- * default table has no way to set addresses and routes: there uvpn runs
- * embedded, with the embedder's table, or on Windows under its helper,
- * which sets them (docs/PRIVSEP.md).
+ * uvpn: platform operations, the default implementation (ip(8) on Linux,
+ * ifconfig(8) and route(8) on Darwin) and the managed-tun (embedder-owned
+ * device) implementation.  Elsewhere the default table has no way to set
+ * addresses and routes: there uvpn runs embedded, with the embedder's
+ * table, or on Windows under its helper, which sets them
+ * (docs/PRIVSEP.md).
  *
  * Copyright (C) 2026 Clavenza Srl
  * Author: Antonio Quartulli <antonio@clavenza.it>
@@ -32,7 +33,7 @@ void platform_set_ifname(const char *ifname)
 /* Default ops: shell out to ip(8), the standalone daemon               */
 /* ------------------------------------------------------------------ */
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static int run(const char *fmt, ...)
 {
 	char cmd[320];
@@ -67,16 +68,18 @@ static bool shows(const char *fmt, ...)
 	return any;
 }
 
-/* "add" fails on what is there already: uvpn never takes over an
- * address or route it did not add, and leaves out one the system has
- */
-static const char *const ip_verb[] = { "del", "add", "replace" };
-
 static int left_out(const char *what, const char *ip, int prefix)
 {
 	logmsg("uvpn: %s %s/%d is the system's: left out\n", what, ip, prefix);
 	return 1;
 }
+#endif
+
+#ifdef __linux__
+/* "add" fails on what is there already: uvpn never takes over an
+ * address or route it did not add, and leaves out one the system has
+ */
+static const char *const ip_verb[] = { "del", "add", "replace" };
 
 static int ip_addr(void *ctx, enum netset_op op, const struct netset_addr *a)
 {
@@ -117,6 +120,116 @@ static int ip_route(void *ctx, enum netset_op op,
 		  r->dst.fam == AF_INET6 ? 6 : 4, d, r->prefix))
 		return left_out("route", d, r->prefix);
 	return -1;
+}
+#elif defined(__APPLE__)
+/*
+ * A utun device is point-to-point: an IPv4 address on it brings no route
+ * to its subnet, so uvpn adds that route itself.  A route goes to the
+ * device, never via a gateway: udco picks the peer from the packet's
+ * destination, so the next hop the kernel path needs means nothing here.
+ * -ifa stands for ip(8)'s "src".
+ */
+static const char *fam_flag(int fam)
+{
+	return fam == AF_INET6 ? "-inet6" : "-inet";
+}
+
+/* The subnet of @ip/@prefix as text into @buf */
+static const char *subnet_str(const struct netset_ip *ip, int prefix,
+			      char *buf)
+{
+	struct netset_ip net = *ip;
+	int bytes = ip->fam == AF_INET6 ? 16 : 4;
+
+	for (int i = 0; i < bytes; i++) {
+		int keep = prefix - i * 8;
+
+		net.b[i] &= keep >= 8 ? 0xff :
+			    keep <= 0 ? 0 : (unsigned char)(0xff << (8 - keep));
+	}
+	return netset_ip_str(&net, buf);
+}
+
+static bool route_shown(int fam, const char *dst, int prefix)
+{
+	return shows("route -n get %s -net %s/%d 2>/dev/null | grep -qx '  destination: %s' && echo y",
+		     fam_flag(fam), dst, prefix, dst);
+}
+
+static int subnet_route(enum netset_op op, const struct netset_addr *a)
+{
+	char n[NETSET_ADDRLEN];
+	int full = a->ip.fam == AF_INET6 ? 128 : 32;
+
+	if (a->prefix >= full)
+		return 0;
+	subnet_str(&a->ip, a->prefix, n);
+	if (op == NETSET_REMOVE)
+		return run("route -q -n delete %s -net %s/%d -interface %s",
+			   fam_flag(a->ip.fam), n, a->prefix, dev);
+	if (run("route -q -n add %s -net %s/%d -interface %s",
+		fam_flag(a->ip.fam), n, a->prefix, dev) == 0 ||
+	    route_shown(a->ip.fam, n, a->prefix))
+		return 0;
+	return -1;
+}
+
+static int ip_addr(void *ctx, enum netset_op op, const struct netset_addr *a)
+{
+	char s[NETSET_ADDRLEN];
+	int ret;
+
+	(void)ctx;
+	netset_ip_str(&a->ip, s);
+	if (op == NETSET_REMOVE) {
+		subnet_route(op, a);
+		return run("ifconfig %s %s %s -alias", dev,
+			   a->ip.fam == AF_INET6 ? "inet6" : "inet", s);
+	}
+	if (op == NETSET_ADD &&
+	    shows("ifconfig %s | grep -E '^[[:space:]]inet6? %s[ %%]'", dev, s))
+		return left_out("address", s, a->prefix);
+	if (a->ip.fam == AF_INET6) {
+		ret = run("ifconfig %s inet6 %s prefixlen %d alias", dev, s,
+			  a->prefix);
+	} else {
+		struct netset_ip mask = { .fam = AF_INET };
+		char m[NETSET_ADDRLEN];
+
+		memset(mask.b, 0xff, 4);
+		subnet_str(&mask, a->prefix, m);
+		ret = run("ifconfig %s inet %s %s netmask %s alias", dev, s, s,
+			  m);
+	}
+	if (ret < 0)
+		return -1;
+	return subnet_route(op, a);
+}
+
+static int ip_route(void *ctx, enum netset_op op,
+		    const struct netset_route *r)
+{
+	char d[NETSET_ADDRLEN], s[NETSET_ADDRLEN];
+	const char *f = fam_flag(r->dst.fam);
+
+	(void)ctx;
+	netset_ip_str(&r->dst, d);
+	if (op == NETSET_REMOVE)
+		return run("route -q -n delete %s -net %s/%d -interface %s", f,
+			   d, r->prefix, dev);
+	if (op == NETSET_ADD && route_shown(r->dst.fam, d, r->prefix))
+		return left_out("route", d, r->prefix);
+	if (r->src.fam)
+		netset_ip_str(&r->src, s);
+	/* "change" needs the route there: a replaced one may have gone */
+	if (op == NETSET_REPLACE &&
+	    run("route -q -n change %s -net %s/%d -interface %s%s%s", f, d,
+		r->prefix, dev, r->src.fam ? " -ifa " : "",
+		r->src.fam ? s : "") == 0)
+		return 0;
+	return run("route -q -n add %s -net %s/%d -interface %s%s%s", f, d,
+		   r->prefix, dev, r->src.fam ? " -ifa " : "",
+		   r->src.fam ? s : "");
 }
 #else
 static int no_way(enum netset_op op)
@@ -171,7 +284,7 @@ static int ip_dns(void *ctx, enum netset_op op, const struct netset_dns *d)
 }
 
 static const struct netset_ops ip_netops = {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 	.addr = ip_addr,
 	.route = ip_route,
 #else
@@ -190,6 +303,9 @@ static int ip_commit(const struct uvpn_netset *s)
 	netset_init(&none);
 #ifdef __linux__
 	if (netset_equal(&cur, &none) && run("ip link set dev %s up", dev) < 0)
+		return -1;
+#elif defined(__APPLE__)
+	if (netset_equal(&cur, &none) && run("ifconfig %s up", dev) < 0)
 		return -1;
 #endif
 	return netset_apply(&cur, s, &ip_netops, dev) < 0 ? -1 : 0;
