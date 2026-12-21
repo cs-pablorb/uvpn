@@ -107,17 +107,21 @@ static int refuse_in_handle_profile(const char *what, const char *dir)
 static int block_end(char *content, const char *tag, char **end, char **next)
 {
 	char closing[40];
+	size_t len;
 
 	snprintf(closing, sizeof(closing), "</%s>", tag);
-	for (char *q = content; (q = strstr(q, closing)) != NULL; q++) {
-		char *b = q;
+	len = strlen(closing);
+	/* a line at a time: a search of all the text left, for each block,
+	 * is quadratic in the size of the file */
+	for (char *b = content; b; b = strchr(b, '\n'), b = b ? b + 1 : NULL) {
+		char *q = b;
 
-		while (b > content && (b[-1] == ' ' || b[-1] == '\t'))
-			b--;
-		if (b != content && b[-1] != '\n')
+		while (*q == ' ' || *q == '\t')
+			q++;
+		if (strncmp(q, closing, len))
 			continue;
 
-		char *r = q + strlen(closing);
+		char *r = q + len;
 
 		while (*r == ' ' || *r == '\t')
 			r++;
