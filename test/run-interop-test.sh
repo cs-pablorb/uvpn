@@ -9,13 +9,16 @@
 #
 #   [uvpn-osrv] stock openvpn   transport 192.168.97.1, VPN 10.97.0.1
 #   [uvpn-ocli] uvpn           transport 192.168.97.2, VPN 10.97.0.2
-#                                (initiates the connection)
+#                                (initiates the connection; the stock
+#                                node is a mesh <peer> it dials)
 #
 # Since stock announces no IV_ID / IV_IPV4, this exercises uvpn's
 # interop fallbacks: the p2p DATA_V2 peer-id derived from the TLS
 # exporter and the static peer VPN IP from "ifconfig LOCAL PEER".
 # Addressing is configured statically and compatibly on both sides
-# (stock p2p "--ifconfig local remote", mirrored on uvpn).
+# (stock p2p "--ifconfig local remote", mirrored on uvpn).  uvpn's
+# tls-crypt key is a seed from --genkey-tls-crypt; stock gets the static
+# key --tls-crypt-export prints for it.
 #
 # Checks performed:
 #   1. handshake completes on both sides (TLS + key_method_2 interop)
@@ -92,6 +95,9 @@ CLI_RENEG=12                    # uvpn's timer; the faster side wins
 SRV_LOG="/tmp/uvpn-interop-srv-$$.log"
 CLI_LOG="/tmp/uvpn-interop-cli1-$$.log"
 CLI_LOG2="/tmp/uvpn-interop-cli2-$$.log"
+CLI_CONF="/tmp/uvpn-interop-cli-$$.conf"
+TC_SEED="/tmp/uvpn-interop-seed-$$"
+TC_PEM="/tmp/uvpn-interop-tc-$$.key"
 SRV_PID=""
 CLI_PID=""
 
@@ -123,7 +129,7 @@ cleanup() {
         echo "=== uvpn log (phase 2) ==="
         cat "$CLI_LOG2" 2>/dev/null || echo "  (empty)"
     fi
-    rm -f "$SRV_LOG" "$CLI_LOG" "$CLI_LOG2"
+    rm -f "$SRV_LOG" "$CLI_LOG" "$CLI_LOG2" "$CLI_CONF" "$TC_SEED" "$TC_PEM"
     exit $rc
 }
 trap cleanup EXIT
@@ -164,6 +170,12 @@ ensure_certs() {
     else
         echo "[interop] Using existing credentials in $CERTS_DIR/"
     fi
+    # a fresh tls-crypt seed, and the static key it stands for
+    "$UVPN" --genkey-tls-crypt | awk '/^tls-crypt /{print $2}' > "$TC_SEED"
+    "$UVPN" --tls-crypt-export < "$TC_SEED" > "$TC_PEM"
+    chmod 600 "$TC_SEED" "$TC_PEM"
+    grep -q 'BEGIN OpenVPN Static key V1' "$TC_PEM" \
+        || { echo "[interop] ERROR: --tls-crypt-export printed no static key"; return 1; }
 }
 
 # ------------------------------------------------------------------ #
@@ -218,7 +230,7 @@ start_server() {
         --cert "$CERTS_DIR/nodeB.crt" \
         --key  "$CERTS_DIR/nodeB.key" \
         --peer-fingerprint "$(sed 's/^SHA256://' "$CERTS_DIR/nodeA.fp")" \
-        --tls-crypt "$CERTS_DIR/tc.key" \
+        --tls-crypt "$TC_PEM" \
         --ifconfig "$SRV_VPN" "$CLI_VPN" \
         --cipher AES-256-GCM --data-ciphers AES-256-GCM \
         --auth SHA256 \
@@ -236,16 +248,20 @@ start_server() {
 start_client() {
     local reneg=$1 log=$2
 
+    # the stock node is a mesh <peer> that uvpn dials
+    printf '<peer>\nname stock\npeer-fingerprint %s\nremote %s %s\n</peer>\n' \
+        "$(cat "$CERTS_DIR/nodeB.fp")" "$SRV_TRANSPORT" "$VPN_PORT" >"$CLI_CONF"
+    chmod 600 "$CLI_CONF"
+
     echo "[interop] Starting uvpn (initiator, reneg-sec $reneg)..."
     ip netns exec "$CLI_NS" \
         "$UVPN" \
             --port      "$VPN_PORT" \
             --dev       tun0 \
-            --remote    "$SRV_TRANSPORT" "$VPN_PORT" \
-            --tls-crypt "$CERTS_DIR/tc.key" \
+            --config    "$CLI_CONF" \
+            --tls-crypt "$(cat "$TC_SEED")" \
             --cert      "$CERTS_DIR/nodeA.crt" \
             --key       "$CERTS_DIR/nodeA.key" \
-            --peer-fingerprint "$(cat "$CERTS_DIR/nodeB.fp")" \
             --ifconfig  "$CLI_VPN" "$SRV_VPN" \
             --keepalive 2 10 \
             --reneg-sec "$reneg" \

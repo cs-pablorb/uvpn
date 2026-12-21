@@ -12,6 +12,8 @@
 #ifndef UVPN_LOG_H
 #define UVPN_LOG_H
 
+#include <stddef.h>
+
 void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /*
@@ -31,5 +33,12 @@ void plogmsg(const char *peer, const char *fmt, ...)
  */
 typedef void (*log_sink_fn)(const char *line, void *user_data);
 void log_set_sink(log_sink_fn fn, void *user_data);
+
+/*
+ * Capture this thread's log lines into @buf (@len bytes, NUL-terminated,
+ * lines without timestamps, truncated when full) instead of logging them;
+ * other threads log as before.  A NULL @buf ends the capture.
+ */
+void log_capture(char *buf, size_t len);
 
 #endif /* UVPN_LOG_H */

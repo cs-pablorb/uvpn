@@ -30,6 +30,27 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+enum platform_peer_state {
+	PLATFORM_PEER_DOWN,
+	PLATFORM_PEER_CONNECTING,
+	PLATFORM_PEER_UP,
+};
+
+/* One peer, as the embedder shows it.  The byte counters restart from 0
+ * when the peer reconnects (uptime restarts with them).
+ */
+struct platform_peer {
+	const char *name; /* display name, the same as in the log */
+	const char *remote; /* transport address, "host:port" */
+	const char *proto; /* "udp" or "tcp" */
+	enum platform_peer_state state;
+	bool server; /* a server we pull from, else a mesh peer */
+	bool redirect4, redirect6; /* default route(s) through this peer */
+	unsigned int uptime_secs; /* time UP */
+	unsigned int retry_secs; /* DOWN: time to the next attempt, 0 if none */
+	uint64_t rx_bytes, tx_bytes; /* tunnel payload while UP */
+};
+
 struct platform_ops {
 	/* bring the tunnel device up */
 	int (*link_up)(const char *ifname);
@@ -48,20 +69,33 @@ struct platform_ops {
 			 const char *gateway, const char *src);
 	int (*route_del)(const char *ifname, const char *dst, int prefix);
 
-	/* a server-pushed DNS server (no teardown counterpart: Linux ops
-	 * ignore it, an embedder's device dies with its fd)
+	/* a server-pushed DNS server, for the space-separated @domains, or
+	 * for all names when @domains is "" (no teardown counterpart: Linux
+	 * ops ignore it, an embedder's device dies with its fd)
 	 */
-	void (*dns_add)(const char *addr);
+	void (*dns_add)(const char *addr, const char *domains);
 
 	/* server pushed redirect-gateway: send the default route through the
 	 * tunnel for the requested families (@ipv4 and/or @ipv6)
 	 */
 	void (*redirect_gateway)(const char *ifname, bool ipv4, bool ipv6);
 
-	/* one-shot per session: address/routes/DNS are all reported — the
-	 * signal an embedder establishes its device on
+	/* address/routes/DNS are all reported — the signal an embedder
+	 * (re-)establishes its device on: once per session, at startup when
+	 * there is a static address (no session up yet), and after a reload
+	 * removed a link
 	 */
 	void (*configured)(const char *ifname);
+
+	/* managed-tun, once at startup, before anything else is reported: the
+	 * one address of each family the embedder's device must carry — the
+	 * static ifconfig / ifconfig-ipv6 one, else a placeholder never
+	 * reported otherwise.  Every other address reported is a server's,
+	 * to be routed into the device, not added: uvpn source-NATs the
+	 * servers' traffic from these.  Optional (may be NULL).
+	 */
+	void (*tun_address)(const char *ifname, const char *v4,
+			    const char *v6);
 
 	/* one-shot per session: a summary of what THIS server pushed — its VPN
 	 * address(es), routes and DNS, as space-separated token strings (empty
@@ -78,6 +112,12 @@ struct platform_ops {
 	 */
 	void (*stats)(uint64_t rx_bytes, uint64_t tx_bytes, uint64_t rx_pkts,
 		      uint64_t tx_pkts);
+
+	/* periodic, with stats: every configured remote and every other live
+	 * session, in a stable order.  The array and its strings are valid
+	 * only during the call.  Optional (may be NULL).
+	 */
+	void (*peer_status)(const struct platform_peer *peers, int count);
 
 	/* a transport socket (UDP, TCP listener or connection) was created */
 	void (*socket_created)(int fd);

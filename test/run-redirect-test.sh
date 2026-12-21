@@ -8,7 +8,7 @@
 #
 # A dual-stack stock --server (--server + --server-ipv6) assigns the client
 # both a v4 and a v6 VPN address, and pushes a redirect-gateway variant.
-# uvpn --pull logs the parsed decision
+# uvpn (pulling) logs the parsed decision
 #   "... redirect-gateway via <dev> (ipv4=<0|1> ipv6=<0|1> ...)"
 # (the standalone daemon reports it and otherwise leaves the host's default
 # route alone), which this test asserts for each variant:
@@ -119,7 +119,7 @@ check_variant() {
     SRV_PID=$!
 
     ip netns exec "$CLI_NS" "$UVPN" \
-        --pull --port "$VPN_PORT" --dev tun0 \
+        --port "$VPN_PORT" --dev tun0 \
         --remote "$SRV_TRANSPORT" "$VPN_PORT" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/nodeA.crt" --key "$CERTS_DIR/nodeA.key" \

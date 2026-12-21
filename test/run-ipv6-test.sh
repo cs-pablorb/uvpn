@@ -4,7 +4,7 @@
 #
 # Topology: two uvpn nodes on a veth pair with an IPv6-only (ULA)
 # transport segment — there is NO IPv4 address on any interface.  Node A
-# initiates to node B via an IPv6 literal --remote.  Each node announces
+# initiates to node B via an IPv6 literal <peer> remote.  Each node announces
 # only an IPv6 VPN address in-band (IV_IPV6, --ifconfig-ipv6), so the
 # peer installs a /128 host route and the kernel DCO inner-IP map for
 # IPv6.  This exercises IPv6 as a first-class, standalone transport and
@@ -57,6 +57,8 @@ A_LOG="/tmp/uvpn-ipv6-a-$$.log"
 B_LOG="/tmp/uvpn-ipv6-b-$$.log"
 A_PID=""
 B_PID=""
+A_CONF="/tmp/uvpn-ipv6-a-$$.conf"
+B_CONF="/tmp/uvpn-ipv6-b-$$.conf"
 
 cleanup() {
     local rc=$?
@@ -72,7 +74,7 @@ cleanup() {
         echo; echo "=== node A log ==="; cat "$A_LOG" 2>/dev/null || echo "  (empty)"
         echo; echo "=== node B log ==="; cat "$B_LOG" 2>/dev/null || echo "  (empty)"
     fi
-    rm -f "$A_LOG" "$B_LOG"
+    rm -f "$A_LOG" "$B_LOG" "$A_CONF" "$B_CONF"
     exit $rc
 }
 trap cleanup EXIT
@@ -118,27 +120,33 @@ setup_namespaces() {
     echo "[ipv6] IPv6 transport link OK."
 }
 
-# start_node <ns> <vpn6> <remote-xport|-> <cert-node> <peer-fp-node> <log>
+# start_node <ns> <vpn6> <remote-xport|-> <cert-node> <peer-fp-node> <log> <conf>
+# The other node is a <peer> (config file only); the rest stays on the CLI.
 start_node() {
-    local ns=$1 v6=$2 raddr=$3 node=$4 fp=$5 log=$6
-    local remote=()
-    [ "$raddr" != "-" ] && remote=(--remote "$raddr" "$VPN_PORT")
+    local ns=$1 v6=$2 raddr=$3 node=$4 fp=$5 log=$6 conf=$7
+    {
+        echo "<peer>"
+        echo "name node-$fp"
+        echo "peer-fingerprint $(cat "$CERTS_DIR/node$fp.fp")"
+        [ "$raddr" != "-" ] && echo "remote $raddr $VPN_PORT"
+        echo "</peer>"
+    } > "$conf"
+    chmod 600 "$conf"
     ip netns exec "$ns" "$UVPN" \
+        --config "$conf" \
         --port "$VPN_PORT" --dev tun0 \
         --ifconfig-ipv6 "$v6" \
-        "${remote[@]}" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$CERTS_DIR/node$node.crt" \
         --key  "$CERTS_DIR/node$node.key" \
-        --peer-fingerprint "$(cat "$CERTS_DIR/node$fp.fp")" \
         --keepalive 2 10 \
         >>"$log" 2>&1 &
 }
 
 start_both() {
     echo "[ipv6] Starting both nodes (A initiates to B over IPv6-only)..."
-    start_node "$A_NS" "$A_VPN6" "$B_XPORT" A B "$A_LOG"; A_PID=$!
-    start_node "$B_NS" "$B_VPN6" "-"       B A "$B_LOG"; B_PID=$!
+    start_node "$A_NS" "$A_VPN6" "$B_XPORT" A B "$A_LOG" "$A_CONF"; A_PID=$!
+    start_node "$B_NS" "$B_VPN6" "-"       B A "$B_LOG" "$B_CONF"; B_PID=$!
     echo "[ipv6] PIDs: A=$A_PID B=$B_PID"
 }
 

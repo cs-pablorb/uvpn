@@ -76,17 +76,21 @@ struct session_cfg {
 	 */
 	bool remote_cert_tls_server;
 
-	/* Raw-key (WireGuard-style) authentication.  When privkey_b64 is set
-	 * this mode is active (mutually exclusive with the cert/ca fields
-	 * above): our Ed25519 keypair is wrapped in an in-memory self-signed
-	 * cert, and the peer is authenticated by matching its presented
-	 * public key against @peers (any match accepted), adopting that
-	 * peer's name as the session identity.  All base64 DER.
+	/* Raw-key (WireGuard-style) identity.  When privkey_b64 is set our
+	 * ML-DSA-65 key is presented to <peer>s as an RFC 7250 raw public
+	 * key, instead of the cert/key fields above.  Both are 44
+	 * base64 characters: the seed and the hash of the public key.
 	 */
 	const char *privkey_b64;
 	const char *pubkey_b64;
+	/* Mesh peers (<peer> blocks): when @peer_count points at a non-zero
+	 * count, the peer is authenticated by its public key or certificate
+	 * fingerprint against @peers (any match accepted), adopting that
+	 * peer's name as the session identity.  The count is read live: a
+	 * reload rewrites the table in place.
+	 */
 	const struct peer_id *peers;
-	int peer_count;
+	const int *peer_count;
 
 	/* auth-user-pass credentials announced in key_method_2 (pull mode);
 	 * NULL = send empty strings.  A server-pushed auth-token replaces
@@ -124,6 +128,10 @@ struct session_cfg {
 	const char *local_vpn_ip4;
 	const char *local_vpn_ip6;
 
+	/* managed-tun: the tun's own address of each family, which a
+	 * pulled server's traffic is source-NAT'd from */
+	const char *tun_addr4, *tun_addr6;
+
 	/* Static fallback for the peer's VPN IP (the optional second
 	 * --ifconfig / --ifconfig-ipv6 argument, OpenVPN p2p style): used
 	 * when the peer announces no IV_IPV4 / IV_IPV6, e.g. stock OpenVPN.
@@ -139,7 +147,12 @@ struct session_cfg {
 	/* Periodic data-channel key renegotiation (seconds; 0 = disabled) */
 	int reneg_sec;
 
-	/* Pull mode (--pull), for connecting to an OpenVPN server in
+	/* The key-exchange groups to offer (tls-groups); NULL = the hybrid
+	 * ML-KEM ones.  A session on a group outside those is logged.
+	 */
+	const char *tls_groups;
+
+	/* Pull mode, for a server (a 'remote' or <pull> block) in
 	 * --mode server: after key_method_2 send PUSH_REQUEST and apply the
 	 * server's PUSH_REPLY (ifconfig, peer-id, cipher, route-gateway,
 	 * keepalive) before installing keys.  Initiated sessions only.
@@ -162,6 +175,12 @@ struct session_cfg {
 	 * NULL = no hook.
 	 */
 	int (*pre_activate)(struct session *sess, void *arg);
+	/* Called once on a responder, when its initiator has echoed our
+	 * session id and right before the first TLS data is taken in: the
+	 * point where answering starts to cost.  False fails the session.
+	 * NULL = no hook.
+	 */
+	bool (*tls_start)(struct session *sess, void *arg);
 	void *hook_arg;
 };
 
@@ -186,6 +205,13 @@ typedef enum {
 	SESS_ERROR,
 } sess_state_t;
 
+/* What a session's pinned identity is */
+enum session_id_kind {
+	SESSION_ID_NONE, /* none: a CA-verified server, or not yet */
+	SESSION_ID_CERT, /* the SHA-256 fingerprint of a certificate */
+	SESSION_ID_RAWKEY, /* the SHA-256 of a raw key's DER SPKI */
+};
+
 struct session {
 	sess_state_t state;
 	struct session_cfg cfg;
@@ -194,6 +220,11 @@ struct session {
 	uint8_t session_id[SESSION_ID_SIZE];
 	uint8_t peer_session_id[SESSION_ID_SIZE];
 	bool peer_session_id_known;
+	/* Responder: the initiator has acknowledged our reset under our
+	 * session id, so it sees what we send to its address */
+	bool peer_echoed_sid;
+	/* Responder: the tls_start hook has let the handshake begin */
+	bool tls_started;
 
 	/* Remote's IP/hostname, prefixed to this session's log messages.
 	 * In raw-key mode it is replaced, once the handshake completes, by
@@ -208,12 +239,14 @@ struct session {
 	bool rawkey_mode;
 	char matched_peer_name[64];
 
-	/* Cert mode: the peer-fingerprint this session authenticated against
-	 * (recorded by the verify callback), so a runtime trust revocation can
-	 * find and tear down the affected session.
+	/* The pinned identity this session authenticated against (recorded
+	 * by the verify callback): a certificate fingerprint or a raw-key
+	 * hash, never confused for one another.  It lets a rekey be held to
+	 * the same identity and a runtime trust revocation find the affected
+	 * session.
 	 */
-	bool matched_fp_set;
-	uint8_t matched_fp[32];
+	enum session_id_kind matched_id_kind;
+	uint8_t matched_id[32];
 
 	/* OpenSSL context */
 	SSL_CTX *ssl_ctx;
@@ -306,13 +339,13 @@ struct session {
 	char route6_dst[INET6_ADDRSTRLEN];
 
 	/* The identity the peer authenticated as on the initial negotiation
-	 * (raw-key <peer> name / matched fingerprint); every rekey handshake
-	 * must present the same one.
+	 * (<peer> name and matched identity); every rekey handshake must
+	 * present the same one.
 	 */
 	bool auth_identity_set;
 	char auth_peer_name[64];
-	bool auth_fp_set;
-	uint8_t auth_fp[32];
+	enum session_id_kind auth_id_kind;
+	uint8_t auth_id[32];
 
 	/* Server-pushed auth-token (and optional auth-token-user): used in
 	 * place of the configured password (username) in the key_method_2
@@ -323,10 +356,17 @@ struct session {
 	char auth_token_user[128];
 	bool auth_token_user_set;
 
+	/* A PUSH_REPLY split by the server into parts ("push-continuation 2"
+	 * on every part but the last): the options gathered so far, applied
+	 * as one reply once the last part arrives.  Heap; NULL when idle.
+	 */
+	char *push_acc;
+	size_t push_acc_len;
+
 	/* Server-pushed routes ("route"/"route-ipv6"), installed with the
 	 * data channel and removed at teardown
 	 */
-#define MAX_PUSHED_ROUTES 16
+#define MAX_PUSHED_ROUTES 256
 	struct pushed_route {
 		char dst[INET6_ADDRSTRLEN];
 		int prefix;
@@ -337,7 +377,10 @@ struct session {
 	/* server-pushed DNS resolvers, kept so the per-session summary
 	 * (platform->server_info) can report what this server pushed
 	 */
-	char pushed_dns[MAX_PUSHED_DNS][INET6_ADDRSTRLEN];
+	struct pushed_dns {
+		char addr[INET6_ADDRSTRLEN];
+		char domains[512]; /* the names it is for; "" for all */
+	} pushed_dns[MAX_PUSHED_DNS];
 	int pushed_dns_count;
 	/* server pushed redirect-gateway: which default route(s) to send
 	 * through the tunnel.  Per OpenVPN: redirect-gateway alone means IPv4
@@ -351,6 +394,11 @@ struct session {
 	 * for handshake-age timeouts
 	 */
 	time_t created_at;
+
+	/* first reached ACTIVE (0 before); rekeys keep it */
+	time_t up_since;
+	/* tunnel payload, refreshed by each stats poll */
+	uint64_t rx_bytes, tx_bytes;
 };
 
 /* ------------------------------------------------------------------ */
@@ -362,6 +410,11 @@ struct session {
  * Returns 0 on success, -1 on error.
  */
 int session_init(struct session *sess, const struct session_cfg *cfg);
+
+/* Whether @groups is a tls-groups list of plain group names the TLS
+ * library takes: 0, or -1
+ */
+int session_check_groups(const char *groups);
 
 /*
  * session_free - release all resources.
@@ -395,6 +448,13 @@ int session_start(struct session *sess);
 int session_rekey_start(struct session *sess);
 
 /*
+ * session_set_wrap_keys - give a session that has not exchanged a packet
+ * yet its tls-crypt keys: @ini and @resp, the initiator and responder views.
+ */
+void session_set_wrap_keys(struct session *sess, const struct tls_wrap_key *ini,
+			   const struct tls_wrap_key *resp);
+
+/*
  * session_recv_packet - process one incoming UDP payload.
  * @buf / @len: raw UDP payload (including tls-crypt header)
  * @src: source address of the UDP datagram
@@ -406,7 +466,8 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 
 /*
  * session_tick - drive retransmission timers and flush pending TLS output.
- * Should be called on every event-loop iteration (or at least every second).
+ * Should be called on every event-loop iteration, which must come at least
+ * every second and by the earliest control retransmission deadline.
  */
 void session_tick(struct session *sess);
 
@@ -423,6 +484,14 @@ int session_send_cr_response(struct session *sess, const char *text);
 static inline bool session_is_active(const struct session *sess)
 {
 	return sess->state == SESS_ACTIVE;
+}
+
+/* Data-channel keys are installed: ACTIVE, or renegotiating from it (the
+ * data plane keeps the current keys until the new ones are in).
+ */
+static inline bool session_has_keys(const struct session *sess)
+{
+	return sess->state == SESS_ACTIVE || sess->rekeying;
 }
 
 /*

@@ -9,6 +9,7 @@
 #ifndef UVPN_CLOCK_H
 #define UVPN_CLOCK_H
 
+#include <stdint.h>
 #include <time.h>
 
 /*
@@ -42,6 +43,19 @@ static inline time_t now_secs(void)
 #endif
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec + 1;
+}
+
+/* now_ms - the same clock in milliseconds, for sub-second timers */
+static inline int64_t now_ms(void)
+{
+	struct timespec ts;
+
+#ifdef CLOCK_BOOTTIME
+	if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
+		return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 1000;
+#endif
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 1000;
 }
 
 #endif /* UVPN_CLOCK_H */

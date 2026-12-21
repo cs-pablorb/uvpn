@@ -26,11 +26,22 @@
  * Separate enc/dec fields carry the two halves so wrap() and unwrap() can
  * use the correct key without needing to know the direction at call time.
  */
+#define TLS_CRYPT_V2_MAX_WKC_LEN 1024
+
+/* A tls-crypt key may be given as a seed of this many bytes, from which
+ * the static key is derived */
+#define TLS_CRYPT_SEED_LEN 32
+
 struct tls_wrap_key {
 	uint8_t ka_enc[32]; /* HMAC key for outgoing (wrapping)   */
 	uint8_t ke_enc[32]; /* cipher key for outgoing            */
 	uint8_t ka_dec[32]; /* HMAC key for incoming (unwrapping) */
 	uint8_t ke_dec[32]; /* cipher key for incoming            */
+	/* tls-crypt-v2 client: the wrapped client key (WKc), sent with the
+	 * initial reset so the server can recover this key; 0 for tls-crypt
+	 */
+	uint16_t wkc_len;
+	uint8_t wkc[TLS_CRYPT_V2_MAX_WKC_LEN];
 };
 
 /*
@@ -70,7 +81,8 @@ int tls_wrap_key_load_both_mem(const char *data,
  * tls_wrap_key_load_both_auto - load from the "tls-crypt PARAM" argument.
  *
  * Tries to open PARAM as a key file; if that open fails, parses PARAM as a
- * base64-encoded key (either the static-key file text or the raw key bytes).
+ * base64-encoded key: the static-key file text, the raw key bytes, or a
+ * TLS_CRYPT_SEED_LEN-byte seed expanded into the key with HKDF-SHA256.
  * Fills both directional views like tls_wrap_key_load_both.
  *
  * Returns 0 on success, -1 on error.
@@ -80,17 +92,39 @@ int tls_wrap_key_load_both_auto(const char *param,
 				struct tls_wrap_key *responder_key);
 
 /*
+ * tls_wrap_key_load_v2 - load a tls-crypt-v2 client key, from a file or
+ * from the PEM text itself (an inline <tls-crypt-v2> block), into
+ * @initiator_key with the wrapped key (WKc) a client sends.  There is no
+ * responder view: a client key is only for connecting to a server.
+ * Returns 0 on success, -1 on error.
+ */
+int tls_wrap_key_load_v2(const char *param, struct tls_wrap_key *initiator_key);
+
+/*
  * tls_wrap_genkey_main - one-shot --genkey-tls-crypt: generate a fresh
  * tls-crypt static key and print it to stdout in the shortest inline form:
  *
  *   tls-crypt <base64>
  *
- * (256 random bytes — the two 128-byte key2 entries tls-crypt actually
- * uses — base64-encoded, ready to paste into a config file).
+ * (a random TLS_CRYPT_SEED_LEN-byte seed, base64-encoded: 44 characters,
+ * ready to paste into a config file).
  *
  * Returns 0 on success, non-zero on error.
  */
 int tls_wrap_genkey_main(void);
+
+/*
+ * tls_wrap_export_main - one-shot --tls-crypt-export: read a tls-crypt seed
+ * from stdin (alone or as a "tls-crypt <seed>" line) and print the static
+ * key derived from it as PEM, for peers that only take the full key.
+ *
+ * Returns 0 on success, non-zero on error.
+ */
+int tls_wrap_export_main(void);
+
+/* Free the calling thread's cached crypto contexts (they are set up
+ * again on next use) */
+void tls_wrap_release(void);
 
 /* Wire bytes tls-crypt adds around a payload: opcode/key_id (1),
  * session id (8), packet-id (8), auth tag (32).
