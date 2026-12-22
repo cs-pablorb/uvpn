@@ -3367,6 +3367,26 @@ static int uvpn_run(int argc, char **argv)
 	}
 	if (ctx.dco)
 		logmsg("uvpn: using adapter \"%s\"\n", a.dev);
+#elif defined(__APPLE__)
+	/* Darwin: udco over a utun device, the unit the kernel picks unless
+	 * --dev names one; or over the embedder's fd (--tun-fd)
+	 */
+	if (!a.dev)
+		a.dev = "utun";
+	if (a.tun_fd < 0 && strncmp(a.dev, "utun", 4) != 0) {
+		logmsg("uvpn: --dev %s: on Darwin the device is utun or utunN\n",
+		       a.dev);
+	} else {
+		ctx.dco = dco_new(&ctx, a.dev, &dco_cbs);
+		if (ctx.dco) {
+			if (a.tun_fd < 0)
+				a.dev = ldco_get_ifname(ctx.dco);
+			logmsg("uvpn: using interface %s\n", a.dev);
+		} else {
+			logmsg("uvpn: ldco_new(%s) failed: %s\n", a.dev,
+			       strerror(errno));
+		}
+	}
 #else
 	/* Create the ovpn interface in multi-peer mode */
 	if (a.dev) {
