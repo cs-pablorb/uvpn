@@ -217,3 +217,35 @@ jobs:
           uvpn/ci/build.sh
       - name: Unit tests
         run: meson test -C uvpn/build --suite unit --print-errorlogs
+
+  macos-e2e:
+    name: macos (e2e over utun)
+    runs-on: macos-15-intel
+    # The utun support is in the libdco fork until it lands upstream; then
+    # this job takes microvpn/libdco at LIBDCO_REF like the others.
+    env:
+      LIBDCO_UTUN_REPO: cs-pablorb/libdco
+      LIBDCO_UTUN_REF: darwin-utun
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: uvpn
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.LIBDCO_UTUN_REPO }}
+          ref: ${{ env.LIBDCO_UTUN_REF }}
+          path: libdco
+      - name: Install meson
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes \
+              -r uvpn/ci/meson-requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
+          uvpn/ci/build.sh
+      # the runner's passwordless sudo: utun devices, routes and tcpdump
+      # need root
+      - name: End-to-end test over utun
+        run: sudo bash uvpn/test/run-darwin-utun-test.sh
