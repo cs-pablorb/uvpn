@@ -15,7 +15,7 @@
  * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
-#include <arpa/inet.h>
+#include "compat.h"
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -24,9 +24,12 @@
 #include <time.h>
 
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
 #include <openssl/rand.h>
+#include <openssl/core_names.h>
+#include <openssl/params.h>
+#include <openssl/ssl.h> /* OPENSSL_cleanse */
 
+#include "cli.h"
 #include "log.h"
 #include "proto.h"
 #include "tls_wrap.h"
@@ -43,33 +46,21 @@
 /* ------------------------------------------------------------------ */
 
 /*
- * The static key file is a base64-ish PEM wrapper around 512 hex bytes.
- * Each hex line is exactly 64 characters (32 bytes).
- * Total: 16 lines × 32 bytes = 512 bytes.
- *
- * Layout (per OpenVPN static key convention):
- *   [  0.. 63]: not used for tls-crypt (legacy HMAC section, dir 0 + 1)
- *   [ 64..127]: not used
- *   Actual tls-crypt key extraction (from tls_crypt.h comments):
- *
- * OpenVPN splits the 512 bytes into 4 × 128-byte sections:
- *   section 0 [  0..127]: ka for key_direction 0
- *   section 1 [128..255]: ke for key_direction 0
- *   section 2 [256..383]: ka for key_direction 1
- *   section 3 [384..511]: ke for key_direction 1
- *
- * We only use the first 32 bytes of each 128-byte section.
+ * The static key file is a PEM-like wrapper around hex: 16 lines of 32
+ * characters, 16 bytes each, 256 bytes in all. key_split() says which of
+ * them are used, and for what.
  */
 /* Parse static key material from memory.  Returns 0 on success. */
 static int key_data_parse(const char *data, uint8_t raw[512])
 {
 	bool in_block = false;
 	const char *p = data;
+	char line[256];
 	int raw_len = 0;
+	int ret = -1;
 
 	while (*p) {
 		/* Carve out one line (bounded copy; input is read-only) */
-		char line[256];
 		size_t l = strcspn(p, "\n");
 		size_t cp = l < sizeof(line) - 1 ? l : sizeof(line) - 1;
 
@@ -96,18 +87,52 @@ static int key_data_parse(const char *data, uint8_t raw[512])
 			if (sscanf(line + i, "%02x", &byte) != 1) {
 				logmsg(
 					"tls_wrap: invalid hex in key material\n");
-				return -1;
+				goto out;
 			}
 			raw[raw_len++] = (uint8_t)byte;
 		}
 	}
 
-	if (raw_len < 256) {
+	if (raw_len < 256)
 		logmsg("tls_wrap: key material too short (%d bytes)\n",
 			raw_len);
-		return -1;
-	}
-	return 0;
+	else
+		ret = 0;
+out:
+	OPENSSL_cleanse(line, sizeof(line)); /* a line of the key */
+	return ret;
+}
+
+/* The text of a key file is read into this much: a tls-crypt key file
+ * is ~1.3 KB, a tls-crypt-v2 one less than twice that
+ */
+#define KEY_TEXT_MAX 8192
+
+/* Read the key file @fp, which it closes, into @data as a string, with
+ * no copy of it left in stdio's own buffer
+ */
+static void key_text_read(FILE *fp, char data[KEY_TEXT_MAX])
+{
+	size_t n;
+
+	setvbuf(fp, NULL, _IONBF, 0);
+	n = fread(data, 1, KEY_TEXT_MAX - 1, fp);
+	fclose(fp);
+	data[n] = '\0';
+}
+
+/* Parse the static key file @fp, which it closes, into its raw bytes,
+ * leaving no copy of its text behind. Returns 0 on success.
+ */
+static int key_stream_parse(FILE *fp, uint8_t raw[512])
+{
+	char data[KEY_TEXT_MAX];
+	int ret;
+
+	key_text_read(fp, data);
+	ret = key_data_parse(data, raw);
+	OPENSSL_cleanse(data, sizeof(data));
+	return ret;
 }
 
 /* Parse the static key file into its raw bytes.  Returns 0 on success. */
@@ -120,22 +145,14 @@ static int key_file_parse(const char *path, uint8_t raw[512])
 		return -1;
 	}
 
-	/* The key file is ~1.3 KB; 8 KB leaves ample headroom */
-	char data[8192];
-	size_t n = fread(data, 1, sizeof(data) - 1, fp);
-
-	fclose(fp);
-	data[n] = '\0';
-
-	return key_data_parse(data, raw);
+	return key_stream_parse(fp, raw);
 }
 
 /* Decode single-line base64 into @out (capacity @outcap); *outlen gets the
  * true decoded length.  Returns 0 on success, -1 on error.
  *
- * EVP_DecodeBlock writes inlen/4*3 bytes and reports the length differently
- * across OpenSSL (padding-rounded) and wolfSSL (de-padded), so derive the
- * true length from the input's padding instead of its return value. */
+ * EVP_DecodeBlock writes inlen/4*3 bytes and reports that length, padding
+ * included, so derive the true length from the input's padding. */
 static int b64_decode(const char *b64, uint8_t *out, size_t outcap,
 		      size_t *outlen)
 {
@@ -161,57 +178,69 @@ static int b64_decode(const char *b64, uint8_t *out, size_t outcap,
 	return 0;
 }
 
+static int seed_expand(const uint8_t seed[TLS_CRYPT_SEED_LEN],
+		       uint8_t out[256]);
+
 /*
  * Parse a tls-crypt key given as the "tls-crypt PARAM" argument: try to open
  * PARAM as a file first, and only if that open fails treat PARAM as a
- * base64-encoded key.  The base64 may encode either the static-key file text
- * (e.g. "base64 ta.key") or the raw key bytes; both are accepted.
+ * base64-encoded key.  The base64 may encode the static-key file text
+ * (e.g. "base64 ta.key"), the raw key bytes, or a 32-byte seed the key is
+ * derived from.
  * Returns 0 on success, -1 on error.
  */
+static int key_b64_parse(const char *param, uint8_t raw[512]);
+
 static int key_param_parse(const char *param, uint8_t raw[512])
 {
 	FILE *fp = fopen(param, "r");
 
-	if (fp) {
-		char data[8192];
-		size_t n = fread(data, 1, sizeof(data) - 1, fp);
-
-		fclose(fp);
-		data[n] = '\0';
-		return key_data_parse(data, raw);
-	}
-
+	if (fp)
+		return key_stream_parse(fp, raw);
 	/* Not a readable file: treat the argument as a base64-encoded key. */
+	return key_b64_parse(param, raw);
+}
+
+/* @param as a base64-encoded key, of the forms key_param_parse() takes */
+static int key_b64_parse(const char *param, uint8_t raw[512])
+{
 	uint8_t dec[8192];
 	size_t declen = 0;
+	int ret = -1;
 
 	if (b64_decode(param, dec, sizeof(dec) - 1, &declen) < 0) {
 		logmsg("tls_wrap: tls-crypt argument is neither a readable file nor valid base64\n");
-		return -1;
+		goto out;
 	}
 	dec[declen] = '\0';
 
-	/* base64 of the static-key file text (PEM/hex wrapper). */
-	if (strstr((const char *)dec, "-----BEGIN OpenVPN Static key"))
-		return key_data_parse((const char *)dec, raw);
-
-	/* base64 of the raw key bytes (key_split uses the first 256). */
-	if (declen >= 256 && declen <= 512) {
+	if (strstr((const char *)dec, "-----BEGIN OpenVPN Static key")) {
+		/* base64 of the static-key file text (PEM/hex wrapper). */
+		ret = key_data_parse((const char *)dec, raw);
+	} else if (declen == TLS_CRYPT_SEED_LEN) {
+		/* a seed, expanded into the first 256 bytes of a static key */
+		memset(raw, 0, 512);
+		ret = seed_expand(dec, raw);
+	} else if (declen >= 256 && declen <= 512) {
+		/* base64 of the raw key bytes (key_split uses the first 256). */
 		memset(raw, 0, 512);
 		memcpy(raw, dec, declen);
-		return 0;
+		ret = 0;
+	} else {
+		logmsg("tls_wrap: base64 tls-crypt key has unexpected size (%zu bytes)\n",
+		       declen);
 	}
-
-	logmsg("tls_wrap: base64 tls-crypt key has unexpected size (%zu bytes)\n",
-	       declen);
-	return -1;
+out:
+	/* whatever was decoded, a key in one form or another */
+	OPENSSL_cleanse(dec, sizeof(dec));
+	return ret;
 }
 
 /*
  * key2[0]: cipher = raw[0..63],   hmac = raw[64..127]
  * key2[1]: cipher = raw[128..191], hmac = raw[192..255]
  *
- * Direction mapping per stock OpenVPN tls_crypt_init_key():
+ * Direction mapping per stock tls_crypt_init_key():
  *   tls-server: KEY_DIRECTION_NORMAL  — enc=key2[0], dec=key2[1]
  *   tls-client: KEY_DIRECTION_INVERSE — enc=key2[1], dec=key2[0]
  */
@@ -240,23 +269,37 @@ int tls_wrap_key_load(const char *path, bool is_server,
 		      struct tls_wrap_key *key)
 {
 	uint8_t raw[512];
+	int ret = key_file_parse(path, raw);
 
-	if (key_file_parse(path, raw) < 0)
-		return -1;
-	key_split(raw, is_server, key);
-	return 0;
+	if (ret == 0)
+		key_split(raw, is_server, key);
+	OPENSSL_cleanse(raw, sizeof(raw));
+	return ret;
+}
+
+/* Give both views of the key @raw, if parsing it went well (@ret 0), and
+ * wipe it either way: a parse that failed may have filled part of it.
+ * Returns @ret.
+ */
+static int key_split_both(uint8_t raw[512], int ret,
+			  struct tls_wrap_key *initiator_key,
+			  struct tls_wrap_key *responder_key)
+{
+	if (ret == 0) {
+		key_split(raw, false, initiator_key);
+		key_split(raw, true, responder_key);
+	}
+	OPENSSL_cleanse(raw, 512);
+	return ret;
 }
 
 int tls_wrap_key_load_both(const char *path, struct tls_wrap_key *initiator_key,
 			   struct tls_wrap_key *responder_key)
 {
 	uint8_t raw[512];
+	int ret = key_file_parse(path, raw);
 
-	if (key_file_parse(path, raw) < 0)
-		return -1;
-	key_split(raw, false, initiator_key);
-	key_split(raw, true, responder_key);
-	return 0;
+	return key_split_both(raw, ret, initiator_key, responder_key);
 }
 
 int tls_wrap_key_load_both_mem(const char *data,
@@ -264,12 +307,9 @@ int tls_wrap_key_load_both_mem(const char *data,
 			       struct tls_wrap_key *responder_key)
 {
 	uint8_t raw[512];
+	int ret = key_data_parse(data, raw);
 
-	if (key_data_parse(data, raw) < 0)
-		return -1;
-	key_split(raw, false, initiator_key);
-	key_split(raw, true, responder_key);
-	return 0;
+	return key_split_both(raw, ret, initiator_key, responder_key);
 }
 
 int tls_wrap_key_load_both_auto(const char *param,
@@ -277,12 +317,101 @@ int tls_wrap_key_load_both_auto(const char *param,
 				struct tls_wrap_key *responder_key)
 {
 	uint8_t raw[512];
+	int ret = key_param_parse(param, raw);
 
-	if (key_param_parse(param, raw) < 0)
+	return key_split_both(raw, ret, initiator_key, responder_key);
+}
+
+int tls_wrap_key_load_both_b64(const char *param,
+			       struct tls_wrap_key *initiator_key,
+			       struct tls_wrap_key *responder_key)
+{
+	uint8_t raw[512];
+	int ret = key_b64_parse(param, raw);
+
+	return key_split_both(raw, ret, initiator_key, responder_key);
+}
+
+/* ------------------------------------------------------------------ */
+/* tls-crypt-v2 client key                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The key file is PEM: base64 of Kc (256 bytes, laid out like a tls-crypt
+ * key) followed by WKc, the client key wrapped by the server key, which
+ * ends with its own length (16 bits, network order).  Only the server can
+ * unwrap WKc; the client just sends it along (stock's
+ * doc/tls-crypt-v2.txt).
+ */
+#define V2_PEM_BEGIN "-----BEGIN OpenVPN tls-crypt-v2 client key-----"
+#define V2_PEM_END "-----END OpenVPN tls-crypt-v2 client key-----"
+#define V2_KC_LEN 256
+/* WKc: tag (32) || encrypted Kc (256) and metadata || length (2) */
+#define V2_WKC_MIN_LEN (32 + V2_KC_LEN + 2)
+
+static int v2_parse(const char *text, struct tls_wrap_key *initiator_key)
+{
+	const char *b = strstr(text, V2_PEM_BEGIN);
+	const char *e = b ? strstr(b, V2_PEM_END) : NULL;
+	char b64[2048];
+	uint8_t dec[V2_KC_LEN + TLS_CRYPT_V2_MAX_WKC_LEN + 4];
+	uint8_t raw[512] = { 0 };
+	size_t n = 0, declen = 0, wkc_len;
+	int ret = -1;
+
+	if (!e) {
+		logmsg("tls_wrap: no tls-crypt-v2 client key found\n");
 		return -1;
+	}
+	for (const char *p = b + strlen(V2_PEM_BEGIN); p < e; p++) {
+		if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			continue;
+		if (n == sizeof(b64) - 1)
+			goto bad;
+		b64[n++] = *p;
+	}
+	b64[n] = '\0';
+	if (b64_decode(b64, dec, sizeof(dec), &declen) < 0 ||
+	    declen < V2_KC_LEN + V2_WKC_MIN_LEN)
+		goto bad;
+	wkc_len = declen - V2_KC_LEN;
+	if (wkc_len > TLS_CRYPT_V2_MAX_WKC_LEN ||
+	    ((size_t)dec[declen - 2] << 8 | dec[declen - 1]) != wkc_len)
+		goto bad;
+
+	memcpy(raw, dec, V2_KC_LEN);
 	key_split(raw, false, initiator_key);
-	key_split(raw, true, responder_key);
-	return 0;
+	memcpy(initiator_key->wkc, dec + V2_KC_LEN, wkc_len);
+	initiator_key->wkc_len = (uint16_t)wkc_len;
+	ret = 0;
+	goto out;
+bad:
+	logmsg("tls_wrap: malformed tls-crypt-v2 client key\n");
+out:
+	OPENSSL_cleanse(b64, sizeof(b64));
+	OPENSSL_cleanse(raw, sizeof(raw));
+	OPENSSL_cleanse(dec, sizeof(dec));
+	return ret;
+}
+
+int tls_wrap_key_load_v2(const char *param, struct tls_wrap_key *initiator_key)
+{
+	char data[KEY_TEXT_MAX];
+	FILE *fp;
+	int ret;
+
+	if (strstr(param, V2_PEM_BEGIN))
+		return v2_parse(param, initiator_key);
+	fp = fopen(param, "r");
+	if (!fp) {
+		logmsg("tls_wrap: cannot open tls-crypt-v2 key %s: %s\n", param,
+		       strerror(errno));
+		return -1;
+	}
+	key_text_read(fp, data);
+	ret = v2_parse(data, initiator_key);
+	OPENSSL_cleanse(data, sizeof(data));
+	return ret;
 }
 
 /* ------------------------------------------------------------------ */
@@ -291,95 +420,180 @@ int tls_wrap_key_load_both_auto(const char *param,
 
 int tls_wrap_genkey_main(void)
 {
-	/* tls-crypt only uses the two 128-byte key2 entries (the first 256
-	 * bytes of OpenVPN's 512-byte static key — see key_split); generating
-	 * just those and base64-encoding them is the shortest inline form
-	 * key_param_parse accepts (it zero-pads to 512). */
-	uint8_t raw[256];
+	/* a seed is the shortest form the loader accepts */
+	uint8_t seed[TLS_CRYPT_SEED_LEN];
 
-	if (RAND_bytes(raw, sizeof(raw)) != 1) {
+	if (RAND_priv_bytes(seed, sizeof(seed)) != 1) {
 		logmsg("uvpn: --genkey-tls-crypt: random generation failed\n");
 		return 1;
 	}
 
 	/* 4 chars per 3 bytes + NUL, no embedded newlines. */
-	char b64[4 * ((sizeof(raw) + 2) / 3) + 1];
+	char b64[4 * ((sizeof(seed) + 2) / 3) + 1];
 
-	EVP_EncodeBlock((unsigned char *)b64, raw, (int)sizeof(raw));
+	EVP_EncodeBlock((unsigned char *)b64, seed, (int)sizeof(seed));
+	OPENSSL_cleanse(seed, sizeof(seed));
 
 	/* Ready-to-paste config directive on stdout (errors go to stderr via
 	 * logmsg, keeping stdout clean for piping). */
 	printf("tls-crypt %s\n", b64);
+	OPENSSL_cleanse(b64, sizeof(b64));
 	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* --tls-crypt-export                                                   */
+/* ------------------------------------------------------------------ */
+
+int tls_wrap_export_main(void)
+{
+	char b64[64];
+	uint8_t seed[TLS_CRYPT_SEED_LEN + 4], raw[256];
+	size_t len = 0;
+	int ret = 1;
+
+	if (cli_read_value("tls-crypt", b64, sizeof(b64)) < 0 ||
+	    b64_decode(b64, seed, sizeof(seed), &len) < 0 ||
+	    len != TLS_CRYPT_SEED_LEN) {
+		logmsg("uvpn: --tls-crypt-export: expected a tls-crypt seed (44 base64 characters) on stdin\n");
+		goto out;
+	}
+	if (seed_expand(seed, raw) < 0) {
+		logmsg("uvpn: --tls-crypt-export: key derivation failed\n");
+		goto out;
+	}
+
+	/* the layout stock implementations write: 16 lines of 16 bytes */
+	printf("-----BEGIN OpenVPN Static key V1-----\n");
+	for (size_t i = 0; i < sizeof(raw); i++)
+		printf("%02x%s", raw[i], i % 16 == 15 ? "\n" : "");
+	printf("-----END OpenVPN Static key V1-----\n");
+	ret = 0;
+out:
+	OPENSSL_cleanse(b64, sizeof(b64));
+	OPENSSL_cleanse(seed, sizeof(seed));
+	OPENSSL_cleanse(raw, sizeof(raw));
+	return ret;
 }
 
 /* ------------------------------------------------------------------ */
 /* AES-256-CTR helper                                                   */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Setting a context up (provider lookup, allocation) costs more
+ * than running it over a control packet, so each thread keeps one per
+ * primitive, set up once and re-keyed per call.
+ */
+static _Thread_local EVP_CIPHER_CTX *ctr_ctx;
+static _Thread_local EVP_MAC_CTX *mac_ctx;
+
+void tls_wrap_release(void)
+{
+	EVP_CIPHER_CTX_free(ctr_ctx);
+	ctr_ctx = NULL;
+	EVP_MAC_CTX_free(mac_ctx);
+	mac_ctx = NULL;
+}
+
 static int aes256ctr(const uint8_t *key, const uint8_t *iv, const uint8_t *in,
 		     size_t len, uint8_t *out)
 {
-	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	int outl = 0;
 
-	if (!ctx)
-		return -1;
+	if (!ctr_ctx) {
+		EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
 
-	int ok = EVP_EncryptInit_ex(ctx, EVP_aes_256_ctr(), NULL, key, iv);
-
-	if (ok) {
-		int outl = 0;
-
-		ok = EVP_EncryptUpdate(ctx, out, &outl, in, (int)len);
+		if (!c || !EVP_EncryptInit_ex(c, EVP_aes_256_ctr(), NULL, NULL,
+					      NULL)) {
+			EVP_CIPHER_CTX_free(c);
+			return -1;
+		}
+		ctr_ctx = c;
 	}
-	EVP_CIPHER_CTX_free(ctx);
-	return ok ? 0 : -1;
+	return EVP_EncryptInit_ex(ctr_ctx, NULL, NULL, key, iv) &&
+			       EVP_EncryptUpdate(ctr_ctx, out, &outl, in,
+						 (int)len) ?
+		       0 :
+		       -1;
 }
 
 /* ------------------------------------------------------------------ */
-/* HMAC-SHA256 helper (one-shot HMAC(): OpenSSL + wolfSSL, no deprec.)  */
+/* HMAC-SHA256 helper                                                   */
 /* ------------------------------------------------------------------ */
 
-/*
- * HMAC over data1 ‖ data2 ‖ data3.  We use the one-shot HMAC() (which,
- * unlike the HMAC_CTX incremental API, is not deprecated in OpenSSL 3 and
- * is provided by wolfSSL), so the three chunks are concatenated first.
- * The chunks are a 9-byte header, an 8-byte packet id and a control-channel
- * payload (at most one over-sized receive buffer).
- */
+/* HMAC over data1 ‖ data2 ‖ data3 (any may be NULL) */
 static int hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *data1,
 		       size_t dlen1, const uint8_t *data2, size_t dlen2,
 		       const uint8_t *data3, size_t dlen3, uint8_t *out)
 {
-	uint8_t buf[1 + SESSION_ID_SIZE + PID_SIZE + MAX_PKT_SIZE + 512];
-	size_t n = 0;
+	size_t outl = 0;
 
-	if (dlen1 + dlen2 + dlen3 > sizeof(buf))
+	if (!mac_ctx) {
+		EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+		EVP_MAC_CTX *c = mac ? EVP_MAC_CTX_new(mac) : NULL;
+		OSSL_PARAM p[] = {
+			OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST,
+							 "SHA256", 0),
+			OSSL_PARAM_construct_end(),
+		};
+
+		EVP_MAC_free(mac); /* the context holds its own reference */
+		if (!c || !EVP_MAC_CTX_set_params(c, p)) {
+			EVP_MAC_CTX_free(c);
+			return -1;
+		}
+		mac_ctx = c;
+	}
+	if (!EVP_MAC_init(mac_ctx, key, klen, NULL) ||
+	    (data1 && !EVP_MAC_update(mac_ctx, data1, dlen1)) ||
+	    (data2 && !EVP_MAC_update(mac_ctx, data2, dlen2)) ||
+	    (data3 && !EVP_MAC_update(mac_ctx, data3, dlen3)) ||
+	    !EVP_MAC_final(mac_ctx, out, &outl, 32))
 		return -1;
-	if (data1) {
-		memcpy(buf + n, data1, dlen1);
-		n += dlen1;
-	}
-	if (data2) {
-		memcpy(buf + n, data2, dlen2);
-		n += dlen2;
-	}
-	if (data3) {
-		memcpy(buf + n, data3, dlen3);
-		n += dlen3;
-	}
+	return outl == 32 ? 0 : -1;
+}
 
-	unsigned int outlen = 32;
+/* ------------------------------------------------------------------ */
+/* tls-crypt seed                                                       */
+/* ------------------------------------------------------------------ */
 
-	return HMAC(EVP_sha256(), key, (int)klen, buf, n, out, &outlen) ? 0 :
-									 -1;
+#define SEED_INFO "uvpn tls-crypt v1 key"
+
+/*
+ * Expand a seed into a 256-byte static key with HKDF-SHA256 (RFC 5869):
+ * empty salt, info SEED_INFO.  Returns 0 or -1.
+ */
+static int seed_expand(const uint8_t seed[TLS_CRYPT_SEED_LEN],
+		       uint8_t out[256])
+{
+	static const uint8_t zero_salt[32];
+	uint8_t prk[32], t[32];
+	int ret = -1;
+
+	if (hmac_sha256(zero_salt, sizeof(zero_salt), seed, TLS_CRYPT_SEED_LEN,
+			NULL, 0, NULL, 0, prk) < 0)
+		goto out;
+	for (uint8_t i = 1; i <= 256 / 32; i++) {
+		if (hmac_sha256(prk, sizeof(prk), i > 1 ? t : NULL,
+				i > 1 ? sizeof(t) : 0,
+				(const uint8_t *)SEED_INFO, strlen(SEED_INFO),
+				&i, 1, t) < 0)
+			goto out;
+		memcpy(out + (i - 1) * 32, t, 32);
+	}
+	ret = 0;
+out:
+	OPENSSL_cleanse(prk, sizeof(prk));
+	OPENSSL_cleanse(t, sizeof(t));
+	return ret;
 }
 
 /* ------------------------------------------------------------------ */
 /* Wrap / unwrap                                                        */
 /* ------------------------------------------------------------------ */
 
-int tls_crypt_wrap(struct tls_wrap_key *key, struct tls_crypt_pid *pid,
+int tls_crypt_wrap(const struct tls_wrap_key *key, struct tls_crypt_pid *pid,
 		   const uint8_t *plain, size_t plain_len, uint8_t *out,
 		   size_t out_max)
 {
@@ -439,13 +653,12 @@ int tls_crypt_wrap(struct tls_wrap_key *key, struct tls_crypt_pid *pid,
 	memcpy(out + pos, pid_buf, PID_SIZE);
 	pos += PID_SIZE;
 	memcpy(out + pos, tag, TAG_SIZE);
-	pos += TAG_SIZE;
-	/* ciph is already at out + pos */
+	/* ciph is already in place, after the tag */
 
 	return (int)(out_need);
 }
 
-int tls_crypt_unwrap(struct tls_wrap_key *key, const uint8_t *pkt,
+int tls_crypt_unwrap(const struct tls_wrap_key *key, const uint8_t *pkt,
 		     size_t pkt_len, uint8_t *plain_out, size_t *plain_len)
 {
 	if (pkt_len < MIN_CRYPT_PKT)

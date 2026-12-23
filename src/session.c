@@ -8,9 +8,8 @@
 
 #define _GNU_SOURCE
 
-#include <arpa/inet.h>
+#include "compat.h"
 #include <errno.h>
-#include <netdb.h>
 #ifdef UVPN_TRACE
 #include <stdarg.h>
 #endif
@@ -18,7 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 #include <openssl/err.h>
 #include <openssl/rand.h>
@@ -38,6 +36,38 @@
 /* The only key-exchange groups accepted: TLS 1.3 hybrid ML-KEM */
 #define TLS_PQ_GROUPS "X25519MLKEM768:SecP384r1MLKEM1024"
 
+/* The groups @sess offers: its tls-groups, else the hybrid ML-KEM ones */
+static const char *tls_groups(const struct session *sess)
+{
+	return sess->cfg.tls_groups ? sess->cfg.tls_groups : TLS_PQ_GROUPS;
+}
+
+int session_check_groups(const char *groups)
+{
+	/* plain names, ':'-separated: the negotiated group is checked
+	 * against them by name (tls_group_in), so the library's prefixes,
+	 * tuples, aliases and DEFAULT are refused here
+	 */
+	for (const char *p = groups;;) {
+		size_t len = strspn(p, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+				       "abcdefghijklmnopqrstuvwxyz0123456789_");
+
+		if (!len || (len == 7 && !strncasecmp(p, "DEFAULT", 7)))
+			return -1;
+		p += len;
+		if (!*p)
+			break;
+		if (*p++ != ':')
+			return -1;
+	}
+
+	SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+	int ok = ctx && SSL_CTX_set1_groups_list(ctx, groups) == 1;
+
+	SSL_CTX_free(ctx);
+	return ok ? 0 : -1;
+}
+
 /* Index used to attach the session pointer to the SSL_CTX */
 static int g_ssl_ctx_idx = -1;
 
@@ -53,6 +83,8 @@ static int link_send(struct session *sess, const uint8_t *buf, int len)
 				   (size_t)len,
 				   (const struct sockaddr *)&sess->cfg.peer_addr,
 				   sess->cfg.peer_addrlen);
+	/* test-session's stand-in never fails */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	return ret < 0 ? -1 : 0;
 }
 
@@ -109,6 +141,18 @@ static int send_control_pkt(struct session *sess, uint8_t opcode,
 			    uint8_t key_id, const uint8_t *payload,
 			    size_t payload_len, uint32_t packet_id)
 {
+	/* tls-crypt-v2: the initial reset (and its retransmits) is a
+	 * HARD_RESET_CLIENT_V3, with the wrapped client key appended after
+	 * the wrapped packet, so the server can recover our key.  Without
+	 * early negotiation (our first tls-crypt packet-id is 1), the server
+	 * keeps that key, so later packets need not carry it again.
+	 */
+	const struct tls_wrap_key *wk = &sess->cfg.wrap_key;
+	bool v3 = opcode == P_CONTROL_HARD_RESET_CLIENT_V2 && wk->wkc_len;
+
+	if (v3)
+		opcode = P_CONTROL_HARD_RESET_CLIENT_V3;
+
 	/*
 	 * Control packet structure before tls-crypt wrapping:
 	 *   [opcode/key_id(1)] [session_id(8)] [ack_block] [packet_id(4)] [payload]
@@ -167,17 +211,24 @@ static int send_control_pkt(struct session *sess, uint8_t opcode,
 	}
 
 	/* tls-crypt wrap */
-	uint8_t out[MAX_PKT_SIZE + 64];
+	uint8_t out[MAX_PKT_SIZE + 64 + TLS_CRYPT_V2_MAX_WKC_LEN];
 	int out_len = tls_crypt_wrap(&sess->cfg.wrap_key, &sess->wrap_pid,
-				     plain, pos, out, sizeof(out));
+				     plain, pos, out,
+				     sizeof(out) - TLS_CRYPT_V2_MAX_WKC_LEN);
 	if (out_len < 0) {
-		plogmsg(sess->peer_name, "tls_crypt_wrap failed\n");
+		plogmsg(sess->log_name, "tls_crypt_wrap failed\n");
 		return -1;
+	}
+	if (v3) {
+		memcpy(out + out_len, wk->wkc, wk->wkc_len);
+		out_len += wk->wkc_len;
 	}
 
 	/* Send over the transport (UDP datagram or framed onto the TCP stream) */
+	/* test-session's stand-in never fails */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	if (link_send(sess, out, out_len) < 0) {
-		plogmsg(sess->peer_name, "link send: %s\n", strerror(errno));
+		plogmsg(sess->log_name, "link send: %s\n", strerror(errno));
 		return -1;
 	}
 	trace("TX op=%u pid=%u payload=%zu wire=%d", opcode, packet_id,
@@ -220,17 +271,18 @@ static int send_ack_pkt(struct session *sess)
 /* Flush TLS output BIO → reliability layer → network                  */
 /* ------------------------------------------------------------------ */
 
+static size_t wire_overhead;
+
+void session_set_wire_overhead(size_t bytes)
+{
+	wire_overhead = bytes;
+}
+
 static void flush_tls_output(struct session *sess)
 {
-	/*
-	 * Maximum TLS bytes per UDP packet.  Each packet needs room for:
-	 *   plaintext framing: ack_block_max(1+8*4+8) + pkt_id(4)      = 45 bytes
-	 *   tls-crypt wire:    opcode(1) + sid(8) + pid(8) + tag(32)   = 49 bytes
-	 * i.e. 94 bytes of worst-case overhead.  Round up to 128 so the
-	 * wire size also stays below the 1472-byte UDP payload limit of a
-	 * 1500-MTU link (no IP fragmentation).
-	 */
-	const int chunk = MAX_PKT_SIZE - 128;
+	/* TLS bytes per packet, so the wire size, with what a wire filter
+	 * adds, stays within CTL_MAX_WIRE */
+	const int chunk = CTL_MAX_WIRE - CTL_MAX_OVERHEAD - (int)wire_overhead;
 
 	for (;;) {
 		/* Check window capacity BEFORE reading from the BIO so that
@@ -375,14 +427,17 @@ static int km2_write_buf(struct session *sess, uint8_t *buf)
 	 *                waiting for our PUSH_REQUEST; CC_EXIT_NOTIFY
 	 *                announces that we understand control-channel EXIT.
 	 *                When pulling, DROP NCP_P2P and add AUTH_PENDING_KW
-	 *                (16) -> 158: a --mode server that sees NCP_P2P
+	 *                (16) and DNS_OPTION_V2 (2048) -> 2206: a --mode
+	 *                server that sees NCP_P2P
 	 *                treats the peer as a point-to-point node ("will not
 	 *                negotiate ciphers with this server"), which mis-keys
 	 *                the data channel even though the control channel and
 	 *                PUSH succeed (observed against OpenVPN Access
 	 *                Server); without it we present as a normal pull
 	 *                client, and AUTH_PENDING_KW lets the server send
-	 *                "AUTH_PENDING,timeout N" for off-band MFA.
+	 *                "AUTH_PENDING,timeout N" for off-band MFA, and
+	 *                DNS_OPTION_V2 asks for "dns" rather than
+	 *                "dhcp-option" DNS settings.
 	 *   IV_ID        the peer-id the remote must stamp on data packets
 	 *                sent to us (our locally-chosen DCO peer id);
 	 *                uvpn extension, ignored by stock OpenVPN
@@ -396,7 +451,7 @@ static int km2_write_buf(struct session *sess, uint8_t *buf)
 	char peerinfo[320];
 	int pi = snprintf(peerinfo, sizeof(peerinfo),
 			  "IV_VER=2.7.0-micro\nIV_PLAT=linux\nIV_PROTO=%d\nIV_CIPHERS=AES-256-GCM:CHACHA20-POLY1305\nIV_ID=%u\n",
-			  pulling ? 158 : 174, sess->cfg.dco_peer_id);
+			  pulling ? 2206 : 174, sess->cfg.dco_peer_id);
 	if (pi < 0 || (size_t)pi >= sizeof(peerinfo))
 		return -1;
 	if (pulling) {
@@ -531,13 +586,14 @@ static bool addr_is(int af, const void *addr, const char *str)
  * another peer's address).
  *
  * - never a non-unicast/special address, nor one of our own;
- * - raw-key mode: if the matched <peer> pins its VPN IP(s) ('vpn-ip'),
+ * - if the matched <peer> pins its VPN IP(s) ('vpn-ip'),
  *   the pins are authoritative (WireGuard AllowedIPs style): a claim must
  *   equal the pin of its family, a family without a pin cannot be
  *   claimed, and a pinned address the peer does not announce is adopted.
  *
- * Uniqueness across sessions is enforced by the owner's pre_activate
- * hook.  Returns 0, or -1 (logged) to fail the negotiation.
+ * Uniqueness across sessions, and the pins and iroutes of the other
+ * <peer>s (a dialed session knows its own <peer> only), are enforced by the owner's
+ * pre_activate hook.  Returns 0, or -1 (logged) to fail the negotiation.
  */
 static int vpn_claim_resolve(struct session *sess, struct vpn_claim *c)
 {
@@ -546,31 +602,34 @@ static int vpn_claim_resolve(struct session *sess, struct vpn_claim *c)
 	if (c->has4 &&
 	    (!vpn4_routable(&c->a4) ||
 	     addr_is(AF_INET, &c->a4, sess->cfg.local_vpn_ip4))) {
-		plogmsg(sess->peer_name, "peer claims unacceptable VPN IP %s\n",
+		plogmsg(sess->log_name, "peer claims unacceptable VPN IP %s\n",
 			inet_ntop(AF_INET, &c->a4, s, sizeof(s)));
 		return -1;
 	}
 	if (c->has6 &&
 	    (!vpn6_routable(&c->a6) ||
 	     addr_is(AF_INET6, &c->a6, sess->cfg.local_vpn_ip6))) {
-		plogmsg(sess->peer_name, "peer claims unacceptable VPN IP %s\n",
+		plogmsg(sess->log_name, "peer claims unacceptable VPN IP %s\n",
 			inet_ntop(AF_INET6, &c->a6, s, sizeof(s)));
 		return -1;
 	}
 
 	const struct peer_id *pe = NULL;
 
-	if (sess->rawkey_mode && sess->matched_peer_name[0])
-		for (int i = 0; i < sess->cfg.peer_count; i++)
+	if (sess->matched_peer_name[0])
+		for (int i = 0;
+		     sess->cfg.peer_count && i < *sess->cfg.peer_count; i++)
 			if (!strcmp(sess->cfg.peers[i].name,
-				    sess->matched_peer_name))
+				    sess->matched_peer_name)) {
 				pe = &sess->cfg.peers[i];
+				break;
+			}
 	if (!pe || (!pe->vpn_ip4 && !pe->vpn_ip6))
 		return 0; /* nothing pinned */
 
 	if ((c->has4 && !addr_is(AF_INET, &c->a4, pe->vpn_ip4)) ||
 	    (c->has6 && !addr_is(AF_INET6, &c->a6, pe->vpn_ip6))) {
-		plogmsg(sess->peer_name,
+		plogmsg(sess->log_name,
 			"peer claims a VPN IP not pinned to <peer> '%s'\n",
 			pe->name);
 		return -1;
@@ -655,7 +714,7 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 		if (l > n - pos)
 			return -1;
 		if (i == 0 && l > 1 && buf[pos])
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"peer sent auth-user-pass credentials (ignored)\n");
 		pos += l;
 	}
@@ -680,7 +739,7 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 		unsigned long id = strtoul(val, &end, 10);
 
 		if (*end != '\0' || id > 16777215) {
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"peer sent invalid IV_ID '%s'\n", val);
 			return -1;
 		}
@@ -698,7 +757,7 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 
 		if (!peerinfo_get(pi, pi_len, "IV_PROTO=", val, sizeof(val)) ||
 		    (strtoul(val, NULL, 10) & need) != need) {
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"peer did not announce p2p NCP with TLS-EKM, refusing\n");
 			return -1;
 		}
@@ -711,7 +770,7 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 
 	if (peerinfo_get(pi, pi_len, "IV_IPV4=", val, sizeof(val))) {
 		if (inet_pton(AF_INET, val, &c.a4) != 1) {
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"peer sent invalid IV_IPV4 '%s'\n", val);
 			return -1;
 		}
@@ -719,7 +778,7 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 	}
 	if (peerinfo_get(pi, pi_len, "IV_IPV6=", val, sizeof(val))) {
 		if (inet_pton(AF_INET6, val, &c.a6) != 1) {
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"peer sent invalid IV_IPV6 '%s'\n", val);
 			return -1;
 		}
@@ -736,7 +795,7 @@ static int km2_read_buf(struct session *sess, uint8_t *buf)
 		    c.has6 != sess->peer_vpn6_announced ||
 		    (c.has4 && memcmp(&c.a4, &sess->peer_vpn4, 4)) ||
 		    (c.has6 && memcmp(&c.a6, &sess->peer_vpn6, 16))) {
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"peer changed its VPN IP on rekey, dropping\n");
 			return -1;
 		}
@@ -774,126 +833,123 @@ static int km2_read(struct session *sess)
 }
 
 /* ------------------------------------------------------------------ */
-/* Per-peer host routes                                                 */
-/* ------------------------------------------------------------------ */
-
-/*
- * Add or delete a host route to the peer's VPN IP via the tun device.
- * Failures are tolerated (duplicate add, already-gone delete): they are
- * logged but never fail the session.
- *
- * When the session has a server-pushed address (pull mode), pin the
- * same-family one as the route's source: the device may carry one
- * address per pulled server, and without the hint the kernel would
- * pick the first one — possibly another server's — which that server
- * then drops as a bad source.  `ip` auto-detects the family from the
- * address, so the one command serves both v4 (prefix 32) and v6 (128).
- */
-static int peer_route(struct session *sess, bool add, const char *ip,
-		       int prefix)
-{
-	int ret;
-
-	if (add) {
-		const char *psrc =
-			(prefix == 128) ?
-				(sess->addr6_pushed ? sess->pushed_addr6 :
-						      NULL) :
-				(sess->addr4_pushed ? sess->pushed_addr4 :
-						      NULL);
-		/* host route to the peer's own VPN address: on-link, no
-		 * gateway (the peer is directly reachable on the tun)
-		 */
-		ret = platform->route_add(sess->cfg.ifname, ip, prefix, NULL,
-					  psrc);
-	} else {
-		ret = platform->route_del(sess->cfg.ifname, ip, prefix);
-	}
-	if (ret != 0)
-		plogmsg(sess->peer_name, "warning: route %s %s/%d failed\n",
-			add ? "add" : "del", ip, prefix);
-	return ret;
-}
-
-/* ------------------------------------------------------------------ */
 /* Managed-tun source-NAT (multi-server on an embedder-owned device)    */
 /* ------------------------------------------------------------------ */
 
 /*
- * An embedder's tun (Android's VpnService) carries a single address and
- * cannot express a per-route source (unlike the daemon's `ip route ... src`),
- * so the OS sources every packet from that one address.  For a multi-server
- * pull session that means a server would drop our traffic (wrong inner
- * source).  So the tun uses a FIXED placeholder source address and EVERY
- * server's traffic is source-NAT'd from it to that server's own pushed address
- * (ldco_peer_set_snat): TX rewrites the source placeholder -> pushed, RX the
- * destination back.  A constant placeholder (never on the wire — SNAT rewrites
- * it away) makes all servers symmetric, so removing any one live leaves the
- * others intact.  MUST match the app's placeholder (UvpnVpnService
- * PLACEHOLDER_V4/V6); 192.0.0.8 is the RFC 7600 dummy address.  Only in
- * managed-tun mode — the daemon uses per-route src hints and ldco_peer_set_snat
- * is a no-op on the kernel backend.
+ * An embedder's tun (Android's VpnService) carries a single address per
+ * family and cannot express a per-route source (unlike the daemon's
+ * `ip route ... src`), so the OS sources every packet from that one address.
+ * For a pull session that means a server would drop our traffic (wrong inner
+ * source).  So EVERY server's traffic is source-NAT'd from the tun's address
+ * to that server's own pushed address (ldco_peer_set_snat): TX rewrites the
+ * source, RX the destination back.  The tun's address is the static
+ * (mesh) one when configured, which mesh peers then see as is, else a fixed
+ * placeholder (never on the wire): either way all servers are symmetric, so
+ * removing any one live leaves the others intact.  Only in managed-tun mode:
+ * the daemon uses per-route src hints and ldco_peer_set_snat is a no-op on
+ * the kernel backend.
  */
-#define UVPN_MT_PLACEHOLDER4 "192.0.0.8"
-#define UVPN_MT_PLACEHOLDER6 "fd00:6e:706e::1"
-
 static void session_apply_snat(struct session *sess)
 {
 	if (!platform_is_managed_tun())
 		return;
 
-	if (sess->addr4_pushed) {
-		struct in_addr ph, a;
+	if (sess->addr4_pushed && sess->cfg.tun_addr4) {
+		struct in_addr t, a;
 
-		if (inet_pton(AF_INET, UVPN_MT_PLACEHOLDER4, &ph) == 1 &&
+		if (inet_pton(AF_INET, sess->cfg.tun_addr4, &t) == 1 &&
 		    inet_pton(AF_INET, sess->pushed_addr4, &a) == 1)
 			ldco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
-					  AF_INET, &ph, &a);
+					  AF_INET, &t, &a);
 	}
-	if (sess->addr6_pushed) {
-		struct in6_addr ph, a;
+	if (sess->addr6_pushed && sess->cfg.tun_addr6) {
+		struct in6_addr t, a;
 
-		if (inet_pton(AF_INET6, UVPN_MT_PLACEHOLDER6, &ph) == 1 &&
+		if (inet_pton(AF_INET6, sess->cfg.tun_addr6, &t) == 1 &&
 		    inet_pton(AF_INET6, sess->pushed_addr6, &a) == 1)
 			ldco_peer_set_snat(sess->cfg.dco, sess->cfg.dco_peer_id,
-					  AF_INET6, &ph, &a);
+					  AF_INET6, &t, &a);
 	}
 }
 
-/* Report to the embedder a summary of what this server pushed — its VPN
- * address(es), routes (incl. a redirect-gateway default) and DNS — as
- * space-separated token strings (empty when none), so a multi-server UI can
- * show one info section per connected server. */
-static void report_server_info(struct session *sess)
+/* Whether the peer of @sess serves network @r: it has a VPN address of
+ * its family, by which its traffic is routed to it
+ */
+bool session_iroute_routable(const struct session *sess,
+			     const struct peer_iroute *r)
 {
-	char addr[128] = "", routes[1024] = "", dns[512] = "";
+	return r->fam == AF_INET ? sess->peer_vpn4_set : sess->peer_vpn6_set;
+}
 
-	if (!platform->server_info)
-		return;
+/* Map the @n networks @list behind the peer of @sess to it in the data
+ * plane, or take them away (@add false); a no-op on the kernel backend,
+ * which routes by the system table
+ */
+static void iroutes_to_dco(struct session *sess,
+			   const struct peer_iroute *list, int n, bool add)
+{
+	for (int i = 0; i < n; i++) {
+		const struct peer_iroute *r = &list[i];
+		const struct in_addr *d4 = NULL;
+		const struct in6_addr *d6 = NULL;
+		int ret;
 
-	if (sess->addr4_pushed)
-		snprintf(addr + strlen(addr), sizeof(addr) - strlen(addr),
-			 "%s/%d ", sess->pushed_addr4, sess->pushed_prefix4);
-	if (sess->addr6_pushed)
-		snprintf(addr + strlen(addr), sizeof(addr) - strlen(addr),
-			 "%s/%d ", sess->pushed_addr6, sess->pushed_prefix6);
+		if (!session_iroute_routable(sess, r))
+			continue;
+		if (r->fam == AF_INET)
+			d4 = (const struct in_addr *)r->net;
+		else
+			d6 = (const struct in6_addr *)r->net;
+		ret = add ? ldco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id,
+					  d4, d6, r->prefix) :
+			    ldco_route_del(sess->cfg.dco, sess->cfg.dco_peer_id,
+					  d4, d6, r->prefix);
+		if (ret < 0 && !(ret == -ENOENT && !add))
+			plogmsg(sess->log_name, "iroute %s/%d: %s: %s\n",
+				r->dst, r->prefix,
+				add ? "cannot add" : "cannot remove",
+				strerror(-ret));
+	}
+}
 
-	for (int i = 0; i < sess->pushed_route_count; i++)
-		snprintf(routes + strlen(routes), sizeof(routes) - strlen(routes),
-			 "%s/%d ", sess->pushed_routes[i].dst,
-			 sess->pushed_routes[i].prefix);
-	if (sess->redirect_gw4)
-		snprintf(routes + strlen(routes), sizeof(routes) - strlen(routes),
-			 "%s", "0.0.0.0/0 ");
-	if (sess->redirect_gw6)
-		snprintf(routes + strlen(routes), sizeof(routes) - strlen(routes),
-			 "%s", "::/0 ");
+static bool iroute_listed(const struct peer_iroute *r,
+			  const struct peer_iroute *list, int n)
+{
+	for (int i = 0; i < n; i++)
+		if (list[i].fam == r->fam && list[i].prefix == r->prefix &&
+		    !memcmp(list[i].net, r->net, sizeof(r->net)))
+			return true;
+	return false;
+}
 
-	for (int i = 0; i < sess->pushed_dns_count; i++)
-		snprintf(dns + strlen(dns), sizeof(dns) - strlen(dns), "%s ",
-			 sess->pushed_dns[i]);
+bool session_set_iroutes(struct session *sess, const struct peer_iroute *r,
+			 int n, struct peer_iroute *gone, int *ngone)
+{
+	bool changed = n != sess->iroute_count;
 
-	platform->server_info(sess->peer_name, addr, routes, dns);
+	*ngone = 0;
+	for (int i = 0; i < sess->iroute_count; i++)
+		if (!iroute_listed(&sess->iroutes[i], r, n)) {
+			gone[(*ngone)++] = sess->iroutes[i];
+			changed = true;
+		}
+	if (!changed)
+		return false;
+	/* the new ones only: the others are in already */
+	for (int i = 0; sess->dco_peer_registered && i < n; i++)
+		if (!iroute_listed(&r[i], sess->iroutes, sess->iroute_count))
+			iroutes_to_dco(sess, &r[i], 1, true);
+	memcpy(sess->iroutes, r, n * sizeof(*r));
+	sess->iroute_count = n;
+	return true;
+}
+
+void session_drop_iroutes(struct session *sess, const struct peer_iroute *gone,
+			  int ngone)
+{
+	if (sess->dco_peer_registered)
+		iroutes_to_dco(sess, gone, ngone, false);
 }
 
 /* ------------------------------------------------------------------ */
@@ -925,12 +981,12 @@ static int install_keys(struct session *sess)
 					       EKM_LABEL_P2P_PEER_ID,
 					       strlen(EKM_LABEL_P2P_PEER_ID),
 					       NULL, 0, 0) != 1) {
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"TLS export of the p2p peer-id failed\n");
 			return -1;
 		}
 		id = ((uint32_t)eid[0] << 16) | ((uint32_t)eid[1] << 8) | eid[2];
-		plogmsg(sess->peer_name,
+		plogmsg(sess->log_name,
 			"peer %u announced no IV_ID — assuming stock OpenVPN p2p, using peer-id 0x%06x\n",
 			sess->cfg.dco_peer_id, id);
 		sess->peer_tx_id = id;
@@ -957,10 +1013,10 @@ static int install_keys(struct session *sess)
 				       EKM_LABEL_DATA_KEYS,
 				       strlen(EKM_LABEL_DATA_KEYS), NULL, 0,
 				       0) != 1) {
-		plogmsg(sess->peer_name, "TLS export of the data keys failed\n");
+		plogmsg(sess->log_name, "TLS export of the data keys failed\n");
 		return -1;
 	}
-	plogmsg(sess->peer_name, "data keys from TLS-EKM\n");
+	plogmsg(sess->log_name, "data keys from TLS-EKM\n");
 
 	uint8_t enc_key[CIPHER_KEY_LEN], enc_nonce[NONCE_TAIL_LEN];
 	uint8_t dec_key[CIPHER_KEY_LEN], dec_nonce[NONCE_TAIL_LEN];
@@ -971,7 +1027,7 @@ static int install_keys(struct session *sess)
 	/* Register the peer with DCO if not done yet */
 	if (!sess->dco_peer_registered) {
 		if (!sess->peer_vpn4_set && !sess->peer_vpn6_set)
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"peer %u announced no VPN IP — no data-plane reachability (MP mode routes by inner IP)\n",
 				sess->cfg.dco_peer_id);
 
@@ -997,12 +1053,27 @@ static int install_keys(struct session *sess)
 				NULL :
 				(const struct sockaddr *)&sess->cfg.peer_addr,
 			vpn4, vpn6);
+		if (ret == -EOPNOTSUPP && rx_id != sess->cfg.dco_peer_id) {
+			plogmsg(sess->log_name,
+				"peer-id %u needs an ovpn module with rx_id "
+				"support, which mainline lacks: load one, or "
+				"set LIBDCO_BACKEND=userspace; "
+				"not reconnecting\n",
+				rx_id);
+			sess->no_reconnect = true;
+			return -1;
+		}
 		if (ret < 0) {
-			plogmsg(sess->peer_name, "ldco_new_peer failed: %s\n",
+			plogmsg(sess->log_name, "ldco_new_peer failed: %s\n",
 				strerror(-ret));
 			return -1;
 		}
 		sess->dco_peer_registered = true;
+
+		/* a server we pulled routes every address when alone */
+		if (sess->cfg.pull && sess->cfg.is_initiator)
+			ldco_peer_set_router(sess->cfg.dco,
+					     sess->cfg.dco_peer_id, 1);
 
 		/* Managed-tun multi-server: map this session's assigned address
 		 * onto the device's single canonical one in the data plane.
@@ -1024,62 +1095,26 @@ static int install_keys(struct session *sess)
 			      CIPHER_KEY_LEN, enc_nonce, dec_key,
 			      CIPHER_KEY_LEN, dec_nonce);
 	if (ret < 0) {
-		plogmsg(sess->peer_name, "ldco_new_key failed: %s\n",
+		plogmsg(sess->log_name, "ldco_new_key failed: %s\n",
 			strerror(-ret));
 		return -1;
 	}
 	if (sess->rekeying) {
 		ret = ldco_swap_keys(sess->cfg.dco, sess->cfg.dco_peer_id);
 		if (ret < 0) {
-			plogmsg(sess->peer_name, "ldco_swap_keys failed: %s\n",
+			plogmsg(sess->log_name, "ldco_swap_keys failed: %s\n",
 				strerror(-ret));
 			return -1;
 		}
 	}
 
-	/* Host routes to the peer's VPN IP */
-	/* Only a route we actually added is ours to delete at teardown
-	 * (an add that failed because the route exists belongs to someone
-	 * else), and it is deleted by the destination recorded here.
-	 */
-	if (sess->peer_vpn4_set && !sess->route4_installed &&
-	    peer_route(sess, true, sess->peer_vpn4_str, 32) == 0) {
-		snprintf(sess->route4_dst, sizeof(sess->route4_dst), "%s",
-			 sess->peer_vpn4_str);
-		sess->route4_installed = true;
-	}
-	if (sess->peer_vpn6_set && !sess->route6_installed &&
-	    peer_route(sess, true, sess->peer_vpn6_str, 128) == 0) {
-		snprintf(sess->route6_dst, sizeof(sess->route6_dst), "%s",
-			 sess->peer_vpn6_str);
-		sess->route6_installed = true;
-	}
-
-	/* Server-pushed routes ride on the same trigger.  They are installed
-	 * via the VPN gateway (route-gateway / the peer's VPN address) so the
-	 * kernel ovpn MP path resolves the subnet's next-hop to a peer; the
-	 * assigned address is the source hint, like the host routes.
+	/* The data plane first: tell it which subnets this peer serves (a
+	 * no-op on the kernel backend, which uses the FIB), then the system's
+	 * routes go in with the session's network settings, below.
 	 */
 	for (int i = 0; i < sess->pushed_route_count; i++) {
 		struct pushed_route *r = &sess->pushed_routes[i];
 		bool v6 = strchr(r->dst, ':') != NULL;
-		const char *gw = v6 ? (sess->peer_vpn6_set ? sess->peer_vpn6_str :
-							      NULL) :
-				      (sess->peer_vpn4_set ? sess->peer_vpn4_str :
-							     NULL);
-		const char *src = v6 ? (sess->addr6_pushed ? sess->pushed_addr6 :
-							      NULL) :
-				       (sess->addr4_pushed ? sess->pushed_addr4 :
-							     NULL);
-
-		if (r->installed)
-			continue;
-		if (platform->route_add(sess->cfg.ifname, r->dst, r->prefix, gw,
-					src) == 0)
-			r->installed = true;
-		/* Tell the userspace data plane this subnet is served by this
-		 * peer (no-op on the kernel backend, which uses the FIB).
-		 */
 		struct in_addr d4;
 		struct in6_addr d6;
 
@@ -1090,6 +1125,8 @@ static int install_keys(struct session *sess)
 			ldco_route_add(sess->cfg.dco, sess->cfg.dco_peer_id, &d4,
 				      NULL, r->prefix);
 	}
+	iroutes_to_dco(sess, sess->iroutes, sess->iroute_count, true);
+
 	/* redirect-gateway: a default route per requested family (IPv4 by
 	 * default, IPv6 with the "ipv6" flag, IPv4 dropped by "!ipv4"),
 	 * gated on actually having an address of that family.
@@ -1098,7 +1135,6 @@ static int install_keys(struct session *sess)
 	bool rg6 = sess->redirect_gw6 && sess->addr6_pushed;
 
 	if (rg4 || rg6) {
-		platform->redirect_gateway(sess->cfg.ifname, rg4, rg6);
 		if (rg4) {
 			struct in_addr any4 = { 0 };
 
@@ -1113,14 +1149,19 @@ static int install_keys(struct session *sess)
 		}
 	}
 
-	/* One-shot: the tunnel configuration for this session is complete
-	 * (address, routes, DNS all reported/installed) — the signal an
-	 * embedder establishes its device on
+	/* Once: the session's addresses, routes and DNS go into the network
+	 * settings.  A failure fails the session, whose teardown takes them
+	 * out again.
 	 */
-	if (!sess->configured_reported) {
-		report_server_info(sess);
-		platform->configured(sess->cfg.ifname);
-		sess->configured_reported = true;
+	if (!sess->net_order) {
+		static uint64_t order;
+
+		sess->net_order = ++order;
+		if (sess->cfg.net_changed &&
+		    sess->cfg.net_changed(sess, sess->cfg.hook_arg) < 0) {
+			sess->net_order = 0;
+			return -1;
+		}
 	}
 
 	return 0;
@@ -1146,14 +1187,16 @@ static int session_activate(struct session *sess)
 
 	sess->state = SESS_ACTIVE;
 	sess->keys_installed_at = now_secs();
+	if (!sess->up_since)
+		sess->up_since = sess->keys_installed_at;
 	trace("STATE: -> ACTIVE (keys installed, key_id %u)", sess->key_id);
 	if (sess->rekeying) {
 		sess->rekeying = false;
-		plogmsg(sess->peer_name,
+		plogmsg(sess->log_name,
 			"peer %u rekey complete (key_id %u, %s)\n",
 			sess->cfg.dco_peer_id, sess->key_id, sess->cfg.ifname);
 	} else {
-		plogmsg(sess->peer_name, "data channel active (%s)\n",
+		plogmsg(sess->log_name, "data channel active (%s)\n",
 			sess->cfg.ifname);
 	}
 	return 0;
@@ -1194,15 +1237,16 @@ int session_send_cr_response(struct session *sess, const char *text)
 	int b64 = EVP_EncodeBlock((uint8_t *)(out + pfx),
 				  (const uint8_t *)text, (int)tlen);
 
-	if (b64 < 0)
-		return -1;
-	int total = pfx + b64 + 1; /* include the NUL, as for other ctrl msgs */
+	/* include the NUL, as for other ctrl msgs */
+	bool sent = b64 >= 0 && SSL_write(sess->ssl, out, pfx + b64 + 1) > 0;
 
-	if (SSL_write(sess->ssl, out, total) <= 0)
+	/* the answer in base64 is still the answer */
+	OPENSSL_cleanse(out, sizeof(out));
+	if (!sent)
 		return -1;
 	flush_tls_output(sess);
 	sess->cr_pending = false;
-	plogmsg(sess->peer_name, "sent challenge response\n");
+	plogmsg(sess->log_name, "sent challenge response\n");
 	trace("TX CR_RESPONSE");
 	return 0;
 }
@@ -1225,14 +1269,19 @@ static int netmask_to_prefix(const char *mask)
 	return m == 0 ? p : -1;
 }
 
-/* Install a pulled local VPN address on the tun device and record it
- * so it is removed at teardown.  @v6 selects the family slot (a server
- * may push both an IPv4 and an IPv6 address).  `ip` auto-detects the
- * family from @addr.
+/* Record a pulled local VPN address, which the network settings carry
+ * while the session is up.  @v6 selects the family slot (a server may
+ * push both an IPv4 and an IPv6 address).
  */
 static void pull_set_addr(struct session *sess, bool v6, const char *addr,
 			  int prefix)
 {
+	if (prefix < 0 || prefix > (v6 ? 128 : 32)) {
+		plogmsg(sess->log_name,
+			"pull: ignoring pushed address '%s/%d'\n", addr,
+			prefix);
+		return;
+	}
 	if (v6) {
 		snprintf(sess->pushed_addr6, sizeof(sess->pushed_addr6), "%s",
 			 addr);
@@ -1244,10 +1293,6 @@ static void pull_set_addr(struct session *sess, bool v6, const char *addr,
 		sess->pushed_prefix4 = prefix;
 		sess->addr4_pushed = true;
 	}
-
-	if (platform->addr_add(sess->cfg.ifname, addr, prefix) != 0)
-		plogmsg(sess->peer_name, "warning: addr add %s/%d failed\n",
-			addr, prefix);
 }
 
 /*
@@ -1276,9 +1321,9 @@ static void pull_add_route(struct session *sess, const char *dst, int prefix)
 	struct in6_addr a6;
 
 	if (prefix < 0 || sess->pushed_route_count >= MAX_PUSHED_ROUTES ||
-	    (inet_pton(AF_INET, dst, &a4) != 1 &&
-	     inet_pton(AF_INET6, dst, &a6) != 1)) {
-		plogmsg(sess->peer_name,
+	    (!(inet_pton(AF_INET, dst, &a4) == 1 && prefix <= 32) &&
+	     !(inet_pton(AF_INET6, dst, &a6) == 1 && prefix <= 128))) {
+		plogmsg(sess->log_name,
 			"pull: ignoring unusable pushed route '%s/%d'\n", dst,
 			prefix);
 		return;
@@ -1289,7 +1334,189 @@ static void pull_add_route(struct session *sess, const char *dst, int prefix)
 
 	snprintf(r->dst, sizeof(r->dst), "%s", dst);
 	r->prefix = prefix;
-	r->installed = false;
+}
+
+/*
+ * Use a pushed DNS server, "A", "A:port" or "[A6]:port", for @domains
+ * ("" for all names).  False if it is unusable.
+ */
+static bool pull_add_dns(struct session *sess, const char *spec,
+			 const char *domains)
+{
+	char addr[INET6_ADDRSTRLEN + 8], canon[INET6_ADDRSTRLEN];
+	const char *port = NULL;
+	uint8_t bin[sizeof(struct in6_addr)];
+	struct pushed_dns *g;
+	int af = AF_INET, total = 0;
+	char *c;
+
+	if (strlen(spec) >= sizeof(addr))
+		goto bad;
+	snprintf(addr, sizeof(addr), "%s", spec);
+	if (addr[0] == '[' && (c = strchr(addr, ']'))) {
+		*c = '\0';
+		if (c[1] == ':')
+			port = spec + (c - addr) + 2;
+		memmove(addr, addr + 1, strlen(addr + 1) + 1);
+	} else if ((c = strchr(addr, ':')) && !strchr(c + 1, ':')) {
+		*c = '\0';
+		port = spec + (c - addr) + 1;
+	}
+	if (inet_pton(AF_INET, addr, bin) != 1) {
+		af = AF_INET6;
+		if (inet_pton(AF_INET6, addr, bin) != 1)
+			goto bad;
+	}
+	/* in canonical form, so that a server pushed twice is seen */
+	inet_ntop(af, bin, canon, sizeof(canon));
+	for (int i = 0; i < sess->pushed_dns_count; i++) {
+		g = &sess->pushed_dns[i];
+		for (int j = 0; j < g->count; j++)
+			if (!strcmp(g->addr[j], canon))
+				return true;
+		total += g->count;
+	}
+	if (total == MAX_PUSHED_DNS) {
+		plogmsg(sess->log_name,
+			"pull: too many DNS servers, ignoring '%s'\n", spec);
+		return false;
+	}
+	if (port && strcmp(port, "53"))
+		plogmsg(sess->log_name,
+			"pull: DNS server '%s': port not supported, using 53\n",
+			spec);
+	for (g = sess->pushed_dns; g < sess->pushed_dns + sess->pushed_dns_count;
+	     g++)
+		if (!strcmp(g->domains, domains))
+			break;
+	if (g == sess->pushed_dns + sess->pushed_dns_count) {
+		snprintf(g->domains, sizeof(g->domains), "%s", domains);
+		sess->pushed_dns_count++;
+	}
+	snprintf(g->addr[g->count++], sizeof(g->addr[0]), "%s", canon);
+	return true;
+
+bad:
+	plogmsg(sess->log_name, "pull: ignoring unusable DNS server '%s'\n",
+		spec);
+	return false;
+}
+
+/* One "dns server PRIO ..." of stock 2.7's --dns, from its options */
+struct dns_server {
+	long prio;
+	char addrs[512]; /* "address": "A[:port] ..." */
+	char domains[512]; /* "resolve-domains"; "" for all names */
+	bool plain; /* "transport": plain DNS, not DoT or DoH */
+};
+
+#define MAX_DNS_SERVERS 8
+
+/*
+ * Note a "dns server PRIO KEY VALUE" option in @ds (@n in use).  False
+ * when it is not one uvpn uses: dnssec, sni, a value too long, too many
+ * servers.
+ */
+static bool dns_server_opt(struct dns_server *ds, int *n, const char *o)
+{
+	struct dns_server *s = NULL;
+	char key[32];
+	long prio;
+	int off = 0;
+	char *dst;
+
+	if (sscanf(o + 11, "%ld %31s %n", &prio, key, &off) != 2 || !off)
+		return false;
+	o += 11 + off;
+	for (int i = 0; i < *n && !s; i++)
+		if (ds[i].prio == prio)
+			s = &ds[i];
+	if (!s) {
+		if (*n == MAX_DNS_SERVERS)
+			return false;
+		s = &ds[(*n)++];
+		memset(s, 0, sizeof(*s));
+		s->prio = prio;
+		s->plain = true;
+	}
+	if (!strcmp(key, "transport")) {
+		s->plain = !strcmp(o, "plain");
+		return true;
+	}
+	if (!strcmp(key, "address"))
+		dst = s->addrs;
+	else if (!strcmp(key, "resolve-domains"))
+		dst = s->domains;
+	else
+		return false;
+	if (strlen(o) >= sizeof(s->addrs))
+		return false;
+	snprintf(dst, sizeof(s->addrs), "%s", o);
+	return true;
+}
+
+/*
+ * Keep the domain names of space-separated @list that are valid.  False
+ * if it had names and none was: the server is not for all names either.
+ */
+static bool dns_domains(const struct session *sess, char *list)
+{
+	char out[sizeof(((struct dns_server *)0)->domains)] = "";
+	bool had = *list;
+	char *save = NULL;
+
+	for (char *d = strtok_r(list, " ", &save); d;
+	     d = strtok_r(NULL, " ", &save)) {
+		if (strspn(d, "abcdefghijklmnopqrstuvwxyz"
+			      "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") !=
+			    strlen(d) ||
+		    strlen(d) > 253) {
+			plogmsg(sess->log_name,
+				"pull: ignoring DNS domain '%s'\n", d);
+			continue;
+		}
+		snprintf(out + strlen(out), sizeof(out) - strlen(out), "%s%s",
+			 *out ? " " : "", d);
+	}
+	strcpy(list, out);
+	return !had || *out;
+}
+
+/*
+ * Use the "dns server"s in @ds, lowest PRIO first, as stock does.  False
+ * if none had a usable address.
+ */
+static bool pull_use_dns_servers(struct session *sess, struct dns_server *ds,
+				 int n)
+{
+	bool used = false;
+
+	for (int i = 1; i < n; i++) {
+		struct dns_server t = ds[i];
+		int j = i;
+
+		for (; j > 0 && ds[j - 1].prio > t.prio; j--)
+			ds[j] = ds[j - 1];
+		ds[j] = t;
+	}
+	for (int i = 0; i < n; i++) {
+		char *save = NULL;
+
+		if (!ds[i].addrs[0])
+			continue;
+		if (!ds[i].plain) {
+			plogmsg(sess->log_name,
+				"pull: dns server %ld: only plain DNS is supported, not using it\n",
+				ds[i].prio);
+			continue;
+		}
+		if (!dns_domains(sess, ds[i].domains))
+			continue;
+		for (const char *a = strtok_r(ds[i].addrs, " ", &save); a;
+		     a = strtok_r(NULL, " ", &save))
+			used |= pull_add_dns(sess, a, ds[i].domains);
+	}
+	return used;
 }
 
 static int apply_push_reply(struct session *sess, char *opts)
@@ -1300,6 +1527,11 @@ static int apply_push_reply(struct session *sess, char *opts)
 	bool got_peer_id = false;
 	bool got_ekm = false;
 	char *save = NULL;
+	struct dns_server dns[MAX_DNS_SERVERS];
+	int n_dns = 0;
+	/* dhcp-option DNS/DNS6, used only without a usable "dns server" */
+	const char *dhcp_dns[MAX_PUSHED_DNS];
+	int n_dhcp_dns = 0;
 
 	for (char *o = strtok_r(opts, ",", &save); o;
 	     o = strtok_r(NULL, ",", &save)) {
@@ -1348,7 +1580,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 			got_peer_id = true;
 		} else if (!strncmp(o, "cipher ", 7)) {
 			if (strcmp(o + 7, "AES-256-GCM") != 0) {
-				plogmsg(sess->peer_name,
+				plogmsg(sess->log_name,
 					"pull: server pushed unsupported cipher '%s'\n",
 					o + 7);
 				return -1;
@@ -1358,7 +1590,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 		} else if (!strncmp(o, "protocol-flags ", 15)) {
 			char *fsave = NULL;
 
-			for (char *f = strtok_r(o + 15, " ", &fsave); f;
+			for (const char *f = strtok_r(o + 15, " ", &fsave); f;
 			     f = strtok_r(NULL, " ", &fsave))
 				if (!strcmp(f, "tls-ekm"))
 					got_ekm = true;
@@ -1437,12 +1669,11 @@ static int apply_push_reply(struct session *sess, char *opts)
 			}
 		} else if (!strncmp(o, "dhcp-option DNS ", 16) ||
 			   !strncmp(o, "dhcp-option DNS6 ", 17)) {
-			const char *addr = o + (o[15] == ' ' ? 16 : 17);
-
-			if (sess->pushed_dns_count < MAX_PUSHED_DNS)
-				snprintf(sess->pushed_dns[sess->pushed_dns_count++],
-					 INET6_ADDRSTRLEN, "%s", addr);
-			platform->dns_add(addr);
+			if (n_dhcp_dns < MAX_PUSHED_DNS)
+				dhcp_dns[n_dhcp_dns++] =
+					o + (o[15] == ' ' ? 16 : 17);
+		} else if (!strncmp(o, "dns server ", 11)) {
+			handled = dns_server_opt(dns, &n_dns, o);
 		} else if (!strncmp(o, "redirect-gateway", 16)) {
 			/* default redirects IPv4; the "!ipv4" flag disables
 			 * it and the "ipv6" flag additionally redirects IPv6
@@ -1458,22 +1689,37 @@ static int apply_push_reply(struct session *sess, char *opts)
 		 * the server wanted to inject, including options uvpn does not
 		 * implement (tagged so it is clear they had no effect).  The
 		 * auth-token value is a credential (it stands in for the
-		 * password on renegotiation), so only its name is logged.
+		 * password on renegotiation), so only its name is logged;
+		 * auth-token-user names the user, so it is left out too.
 		 */
 		if (!strncmp(o, "auth-token ", 11))
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"pull: server pushed 'auth-token [redacted]'\n");
+		else if (!strncmp(o, "auth-token-user ", 16))
+			plogmsg(sess->log_name,
+				"pull: server pushed 'auth-token-user [redacted]'\n");
 		else
-			plogmsg(sess->peer_name, "pull: server pushed '%s'%s\n",
+			plogmsg(sess->log_name, "pull: server pushed '%s'%s\n",
 				o, handled ? "" : " (unsupported — ignored)");
 	}
 
 	if (!got_peer_id || !got_ekm || (!ip[0] && !ip6[0])) {
-		plogmsg(sess->peer_name, "pull: PUSH_REPLY lacks %s\n",
+		plogmsg(sess->log_name, "pull: PUSH_REPLY lacks %s\n",
 			!got_peer_id ? "peer-id" :
 			!got_ekm     ? "tls-ekm key derivation" :
 				       "ifconfig");
 		return -1;
+	}
+
+	/* A server pushes dhcp-option DNS too, for older clients: as in stock
+	 * 2.6+, it is used only when no "dns server" is
+	 */
+	if (!pull_use_dns_servers(sess, dns, n_dns)) {
+		for (int i = 0; i < n_dhcp_dns; i++)
+			pull_add_dns(sess, dhcp_dns[i], "");
+	} else if (n_dhcp_dns) {
+		plogmsg(sess->log_name,
+			"pull: dhcp-option DNS ignored: 'dns server' pushed\n");
 	}
 
 	if (ip[0]) {
@@ -1481,7 +1727,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 		struct in_addr addr;
 
 		if (prefix < 0 || inet_pton(AF_INET, ip, &addr) != 1) {
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"pull: unsupported ifconfig '%s %s' (only topology subnet is supported)\n",
 				ip, mask);
 			return -1;
@@ -1496,7 +1742,7 @@ static int apply_push_reply(struct session *sess, char *opts)
 
 		if (prefix6 < 0 || prefix6 > 128 ||
 		    inet_pton(AF_INET6, ip6, &addr6) != 1) {
-			plogmsg(sess->peer_name,
+			plogmsg(sess->log_name,
 				"pull: unsupported ifconfig-ipv6 '%s/%d'\n",
 				ip6, prefix6);
 			return -1;
@@ -1511,13 +1757,13 @@ static int apply_push_reply(struct session *sess, char *opts)
 	 * remote (server/gateway) VPN IP and the peer-id the server handed us.
 	 */
 	if (sess->addr4_pushed)
-		plogmsg(sess->peer_name,
+		plogmsg(sess->log_name,
 			"pull: connected: local IP %s/%d, remote IP %s, peer-id %u (%s)\n",
 			sess->pushed_addr4, sess->pushed_prefix4,
 			sess->peer_vpn4_set ? sess->peer_vpn4_str : "none",
 			sess->peer_rx_id, sess->cfg.ifname);
 	if (sess->addr6_pushed)
-		plogmsg(sess->peer_name,
+		plogmsg(sess->log_name,
 			"pull: connected: local IP %s/%d, remote IP %s, peer-id %u (%s)\n",
 			sess->pushed_addr6, sess->pushed_prefix6,
 			sess->peer_vpn6_set ? sess->peer_vpn6_str : "none",
@@ -1552,50 +1798,24 @@ void session_teardown(struct session *sess, bool from_kernel)
 			SESS_ERROR; /* also makes a repeated call a no-op */
 	}
 
-	if (sess->route4_installed) {
-		peer_route(sess, false, sess->route4_dst, 32);
-		sess->route4_installed = false;
-	}
-	if (sess->route6_installed) {
-		peer_route(sess, false, sess->route6_dst, 128);
-		sess->route6_installed = false;
-	}
-	for (int i = 0; i < sess->pushed_route_count; i++) {
-		struct pushed_route *r = &sess->pushed_routes[i];
-
-		if (r->installed) {
-			platform->route_del(sess->cfg.ifname, r->dst,
-					    r->prefix);
-			r->installed = false;
-		}
-	}
-
-	/* Remove the address(es) installed from a PUSH_REPLY: a reconnect
-	 * may be assigned different ones
+	/* Its settings leave the network settings before the data plane
+	 * forgets the peer.  A reconnect may be assigned other addresses.
 	 */
-	if (sess->addr4_pushed) {
-		if (platform->addr_del(sess->cfg.ifname, sess->pushed_addr4,
-				       sess->pushed_prefix4) != 0)
-			plogmsg(sess->peer_name,
-				"warning: addr del %s/%d failed\n",
-				sess->pushed_addr4, sess->pushed_prefix4);
-		sess->addr4_pushed = false;
+	if (sess->net_order) {
+		sess->net_order = 0;
+		if (sess->cfg.net_changed)
+			sess->cfg.net_changed(sess, sess->cfg.hook_arg);
 	}
-	if (sess->addr6_pushed) {
-		if (platform->addr_del(sess->cfg.ifname, sess->pushed_addr6,
-				       sess->pushed_prefix6) != 0)
-			plogmsg(sess->peer_name,
-				"warning: addr del %s/%d failed\n",
-				sess->pushed_addr6, sess->pushed_prefix6);
-		sess->addr6_pushed = false;
-	}
+	sess->addr4_pushed = sess->addr6_pushed = false;
 
 	if (sess->dco_peer_registered) {
 		if (!from_kernel) {
+			iroutes_to_dco(sess, sess->iroutes, sess->iroute_count,
+				       false);
 			int ret = ldco_del_peer(sess->cfg.dco,
 					       sess->cfg.dco_peer_id);
 			if (ret < 0 && ret != -ENOENT)
-				plogmsg(sess->peer_name,
+				plogmsg(sess->log_name,
 					"ldco_del_peer(%u) failed: %s\n",
 					sess->cfg.dco_peer_id, strerror(-ret));
 		}
@@ -1621,7 +1841,7 @@ void session_teardown(struct session *sess, bool from_kernel)
  * Applies only when cfg.remote_cert_tls_server is set (pulled servers;
  * uvpn never verifies a client this way).  Returns true if acceptable.
  */
-static bool remote_cert_tls_ok(struct session *sess, X509 *cert)
+static bool remote_cert_tls_ok(const struct session *sess, X509 *cert)
 {
 	if (!sess->cfg.remote_cert_tls_server)
 		return true;
@@ -1644,16 +1864,17 @@ static bool remote_cert_tls_ok(struct session *sess, X509 *cert)
 		sk_ASN1_OBJECT_pop_free(eku, ASN1_OBJECT_free);
 
 	if (!ok)
-		plogmsg(sess->peer_name,
+		plogmsg(sess->log_name,
 			"remote-cert-tls server: peer certificate is not a TLS server certificate (%s), rejected\n",
-			!ku ? "no keyUsage" : !eku ? "no extendedKeyUsage" :
-						     "no serverAuth EKU");
+			!ku  ? "no keyUsage" :
+			!eku ? "no extendedKeyUsage" :
+			       "no serverAuth EKU");
 	return ok;
 }
 
-static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
-				      X509_STORE_CTX *ctx)
+static int verify_peer_fingerprint_cb(int preverify_ok, X509_STORE_CTX *ctx)
 {
+	(void)preverify_ok;
 	/* We only care about the leaf certificate (depth 0) */
 	if (X509_STORE_CTX_get_error_depth(ctx) != 0)
 		return 1;
@@ -1681,13 +1902,14 @@ static int verify_peer_fingerprint_cb(int preverify_ok __attribute__((unused)),
 		    0) {
 			if (!remote_cert_tls_ok(sess, cert))
 				return 0;
-			memcpy(sess->matched_fp, digest, 32);
-			sess->matched_fp_set = true;
+			memcpy(sess->matched_id, digest, 32);
+			sess->matched_id_kind = SESSION_ID_CERT;
 			return 1;
 		}
 	}
 
-	plogmsg(sess->peer_name, "peer certificate matches no configured fingerprint\n");
+	plogmsg(sess->log_name,
+		"peer certificate matches no configured fingerprint\n");
 	return 0;
 }
 
@@ -1703,7 +1925,7 @@ static int verify_peer_ca_cb(int preverify_ok, X509_STORE_CTX *ctx)
 
 	SSL *ssl = X509_STORE_CTX_get_ex_data(
 		ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
-	struct session *sess =
+	const struct session *sess =
 		SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), g_ssl_ctx_idx);
 
 	return sess && remote_cert_tls_ok(sess,
@@ -1714,13 +1936,89 @@ static int verify_peer_ca_cb(int preverify_ok, X509_STORE_CTX *ctx)
 /* TLS peer raw public-key verification callback (WireGuard-style)       */
 /* ------------------------------------------------------------------ */
 
-static int verify_peer_rawkey_cb(int preverify_ok __attribute__((unused)),
-				 X509_STORE_CTX *ctx)
+/* Adopt <peer> @pe as this session's identity, with its networks */
+static void peer_entry_adopt(struct session *sess, const struct peer_id *pe)
 {
-	/* We only care about the leaf certificate (depth 0) */
-	if (X509_STORE_CTX_get_error_depth(ctx) != 0)
-		return 1;
+	snprintf(sess->matched_peer_name, sizeof(sess->matched_peer_name),
+		 "%s", pe->name);
+	memcpy(sess->iroutes, pe->iroutes, sizeof(sess->iroutes));
+	sess->iroute_count = pe->iroute_count;
+}
 
+/*
+ * Accept the peer's raw public key @rpk if it is ML-DSA-65 and its hash is
+ * pinned by a configured <peer>, and adopt that peer.  The algorithm is
+ * checked first: a pin alone does not show which algorithm is behind it.
+ * Returns 1 if accepted, else 0 (logged).
+ */
+static int peer_entry_accept_rpk(struct session *sess, EVP_PKEY *rpk)
+{
+	uint8_t hash[RAWKEY_LEN];
+
+	if (!EVP_PKEY_is_a(rpk, "ML-DSA-65")) {
+		plogmsg(sess->log_name,
+			"peer presented a raw key that is not ML-DSA-65\n");
+		return 0;
+	}
+	if (rawkey_pub_hash(rpk, hash) < 0)
+		return 0;
+	for (int i = 0; sess->cfg.peer_count && i < *sess->cfg.peer_count;
+	     i++) {
+		const struct peer_id *pe = &sess->cfg.peers[i];
+		uint8_t pin[RAWKEY_LEN];
+
+		if (pe->has_fp ||
+		    rawkey_decode(pe->pubkey_b64, pin, pe->name) < 0 ||
+		    CRYPTO_memcmp(hash, pin, RAWKEY_LEN))
+			continue;
+		peer_entry_adopt(sess, pe);
+		memcpy(sess->matched_id, hash, RAWKEY_LEN);
+		sess->matched_id_kind = SESSION_ID_RAWKEY;
+		return 1;
+	}
+	plogmsg(sess->log_name, "peer matches no configured <peer>\n");
+	return 0;
+}
+
+/*
+ * Accept the peer's leaf @cert if it matches the fingerprint of ANY
+ * configured <peer>, and adopt that peer's name as this session's identity.
+ * A pubkey <peer> is matched only by a raw key.  Returns 1 if accepted,
+ * else 0 (a certificate matching no <peer> is logged).
+ */
+static int peer_entry_accept(struct session *sess, X509 *cert)
+{
+	uint8_t digest[32];
+	unsigned int dlen = sizeof(digest);
+
+	if (!cert || !X509_digest(cert, EVP_sha256(), digest, &dlen) ||
+	    dlen != 32)
+		return 0;
+
+	for (int i = 0; sess->cfg.peer_count && i < *sess->cfg.peer_count;
+	     i++) {
+		const struct peer_id *pe = &sess->cfg.peers[i];
+
+		if (!pe->has_fp || CRYPTO_memcmp(digest, pe->fp, 32))
+			continue;
+		peer_entry_adopt(sess, pe);
+		memcpy(sess->matched_id, digest, 32);
+		sess->matched_id_kind = SESSION_ID_CERT;
+		return 1;
+	}
+
+	plogmsg(sess->log_name, "peer matches no configured <peer>\n");
+	return 0;
+}
+
+/*
+ * The verdict is ours alone: OpenSSL reports a raw key as untrusted
+ * (@preverify_ok is 0), so accept only on a <peer> match, and refuse a
+ * peer that presented neither a raw key nor a certificate.
+ */
+static int verify_peer_entry_cb(int preverify_ok, X509_STORE_CTX *ctx)
+{
+	(void)preverify_ok;
 	SSL *ssl = X509_STORE_CTX_get_ex_data(
 		ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
 	SSL_CTX *ssl_ctx = SSL_get_SSL_CTX(ssl);
@@ -1728,25 +2026,15 @@ static int verify_peer_rawkey_cb(int preverify_ok __attribute__((unused)),
 
 	if (!sess)
 		return 0;
+	EVP_PKEY *rpk = X509_STORE_CTX_get0_rpk(ctx);
 
-	X509 *cert = X509_STORE_CTX_get_current_cert(ctx);
+	if (rpk)
+		return peer_entry_accept_rpk(sess, rpk);
+	/* We only care about the leaf certificate (depth 0) */
+	if (X509_STORE_CTX_get_error_depth(ctx) != 0)
+		return 1;
 
-	/* Accept if the presented public key matches ANY configured <peer>,
-	 * and adopt that peer's name as this session's identity.
-	 */
-	for (int i = 0; i < sess->cfg.peer_count; i++) {
-		if (rawkey_cert_pubkey_matches(cert,
-					       sess->cfg.peers[i].pubkey_b64) == 1) {
-			snprintf(sess->matched_peer_name,
-				 sizeof(sess->matched_peer_name), "%s",
-				 sess->cfg.peers[i].name);
-			return 1;
-		}
-	}
-
-	plogmsg(sess->peer_name,
-		"peer public key matches no configured <peer>\n");
-	return 0;
+	return peer_entry_accept(sess, X509_STORE_CTX_get_current_cert(ctx));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1811,28 +2099,17 @@ static int use_ca_inline(SSL_CTX *ctx, const char *pem)
 	return 0;
 }
 
-/* Raw-key mode: wrap our Ed25519 keypair in an in-memory self-signed
- * certificate and load it as this context's TLS credentials.  The cert's
- * CN is cosmetic — the peer identifies us by our public key, under its own
- * local <peer> name — so a fixed label is used.
+/* Raw-key mode: load our ML-DSA-65 key alone; it is presented as an
+ * RFC 7250 raw public key, with no certificate around it.
  */
 static int use_rawkey(SSL_CTX *ctx, const struct session_cfg *cfg)
 {
-	EVP_PKEY *pkey = rawkey_privkey_from_b64(cfg->privkey_b64);
+	EVP_PKEY *pkey = rawkey_privkey_load(cfg->privkey_b64);
+	int ok = pkey && SSL_CTX_use_PrivateKey(ctx, pkey) == 1;
 
-	if (!pkey) {
-		logmsg("rawkey: invalid privkey\n");
-		return -1;
-	}
-
-	X509 *cert = rawkey_self_signed_cert(pkey, "uvpn");
-	int ok = cert && SSL_CTX_use_certificate(ctx, cert) == 1 &&
-		 SSL_CTX_use_PrivateKey(ctx, pkey) == 1;
-
-	X509_free(cert);
-	EVP_PKEY_free(pkey); /* SSL_CTX_use_* took their own references */
+	EVP_PKEY_free(pkey); /* the context took its own reference */
 	if (!ok) {
-		logmsg("rawkey: failed to install in-memory certificate\n");
+		logmsg("rawkey: failed to load the private key\n");
 		ERR_print_errors_fp(stderr);
 		return -1;
 	}
@@ -1850,6 +2127,32 @@ static int use_rawkey(SSL_CTX *ctx, const struct session_cfg *cfg)
  * to both BIOs: SSL_free releases them (sess->bio_* are only valid
  * while sess->ssl is alive).
  */
+/*
+ * A mesh session presents a raw public key when we have one, else our
+ * certificate, and takes either from the peer: its <peer> decides.  The
+ * two extensions name what the client sends and what the server sends,
+ * so which one carries our own type depends on the role: set per SSL,
+ * as a simultaneous open may swap it.
+ */
+static int set_mesh_cert_types(SSL *ssl, bool rawkey, bool initiator)
+{
+	static const unsigned char either[] = { TLSEXT_cert_type_rpk,
+						TLSEXT_cert_type_x509 };
+	const unsigned char ours[] = { rawkey ? TLSEXT_cert_type_rpk :
+						TLSEXT_cert_type_x509 };
+	const unsigned char *client = initiator ? ours : either;
+	const unsigned char *server = initiator ? either : ours;
+	size_t client_len = initiator ? sizeof(ours) : sizeof(either);
+	size_t server_len = initiator ? sizeof(either) : sizeof(ours);
+
+	if (SSL_set1_client_cert_type(ssl, client, client_len) != 1 ||
+	    SSL_set1_server_cert_type(ssl, server, server_len) != 1) {
+		ERR_print_errors_fp(stderr);
+		return -1;
+	}
+	return 0;
+}
+
 static int session_ssl_new(struct session *sess)
 {
 	if (sess->ssl) {
@@ -1859,6 +2162,7 @@ static int session_ssl_new(struct session *sess)
 
 	sess->bio_in = BIO_new(BIO_s_mem());
 	sess->bio_out = BIO_new(BIO_s_mem());
+	sess->msg_head_len = 0; /* a new stream starts with a new message */
 	sess->ssl = (sess->bio_in && sess->bio_out) ? SSL_new(sess->ssl_ctx) :
 						      NULL;
 	if (!sess->ssl) {
@@ -1876,13 +2180,17 @@ static int session_ssl_new(struct session *sess)
 	else
 		SSL_set_accept_state(sess->ssl);
 
+	if (sess->cfg.peer_count && *sess->cfg.peer_count > 0 &&
+	    set_mesh_cert_types(sess->ssl, sess->rawkey_mode,
+				sess->cfg.is_initiator) < 0)
+		return -1;
 	return 0;
 }
 
 /*
- * Compute the remote's display name (sess->peer_name), prefixed to this
- * session's log messages: the configured "host[:port]" for an initiated
- * remote, or the formatted transport address for a responder.
+ * Compute the remote's display name (sess->peer_name): the configured
+ * "host[:port]" for an initiated remote, or the formatted transport
+ * address for a responder.
  */
 static void format_peer_name(struct session *sess)
 {
@@ -1905,6 +2213,15 @@ static void format_peer_name(struct session *sess)
 		 strchr(host, ':') ? "[%s]:%s" : "%s:%s", host, port);
 }
 
+/* The log prefix: the name, and the address dialed if the name is another
+ * address, so that it is never mistaken for the one in use */
+static void format_log_name(struct session *sess)
+{
+	snprintf(sess->log_name, sizeof(sess->log_name),
+		 sess->cfg.peer_via ? "%s via %s" : "%s", sess->peer_name,
+		 sess->cfg.peer_via);
+}
+
 int session_init(struct session *sess, const struct session_cfg *cfg)
 {
 	memset(sess, 0, sizeof(*sess));
@@ -1918,6 +2235,7 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 	sess->state = SESS_INIT;
 	sess->created_at = now_secs();
 	format_peer_name(sess);
+	format_log_name(sess);
 
 	/* Select the tls-crypt key matching our starting role; a later
 	 * role flip (simultaneous open) reselects it.
@@ -1931,6 +2249,7 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 
 	reliable_init(&sess->rel_send);
 	reliable_init(&sess->rel_recv);
+	sess->rel_send.fixed_timeout = sess->cfg.tcp;
 
 	/* Allocate SSL context index once */
 	if (g_ssl_ctx_idx < 0)
@@ -1951,40 +2270,28 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 
 	SSL_CTX_set_ex_data(sess->ssl_ctx, g_ssl_ctx_idx, sess);
 
-	/* Post-quantum key exchange is mandatory, with no fallback: TLS 1.3,
-	 * hybrid ML-KEM groups only, and no session tickets so that every
-	 * handshake runs a full key exchange.
+	/* TLS 1.3, the hybrid ML-KEM groups unless tls-groups lists others,
+	 * and no session tickets so that every handshake runs a full key
+	 * exchange.
 	 */
 	if (SSL_CTX_set_min_proto_version(sess->ssl_ctx, TLS1_3_VERSION) != 1 ||
-	    SSL_CTX_set1_groups_list(sess->ssl_ctx, TLS_PQ_GROUPS) != 1) {
-		plogmsg(sess->peer_name,
+	    SSL_CTX_set1_groups_list(sess->ssl_ctx, tls_groups(sess)) != 1) {
+		plogmsg(sess->log_name,
 			"TLS library cannot enforce TLS 1.3 with the groups %s\n",
-			TLS_PQ_GROUPS);
+			tls_groups(sess));
 		ERR_print_errors_fp(stderr);
 		goto err;
 	}
 	SSL_CTX_set_num_tickets(sess->ssl_ctx, 0);
 	SSL_CTX_set_options(sess->ssl_ctx, SSL_OP_NO_TICKET);
 
+	/* Our identity: a raw ML-DSA-65 key (WireGuard-style), or a certificate
+	 * and key (inline PEM wins over a path) */
 	if (cfg->privkey_b64) {
-		/* Raw-key (WireGuard-style) mode; the two modes do not
-		 * interoperate.
-		 */
 		sess->rawkey_mode = true;
 		if (use_rawkey(sess->ssl_ctx, cfg) < 0)
 			goto err;
-		SSL_CTX_set_verify(sess->ssl_ctx,
-				   SSL_VERIFY_PEER |
-					   SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-				   verify_peer_rawkey_cb);
-
-		if (session_ssl_new(sess) < 0)
-			goto err;
-		return 0;
-	}
-
-	/* Load certificate and private key (inline PEM wins over a path) */
-	if (cfg->cert_inline) {
+	} else if (cfg->cert_inline) {
 		if (use_cert_inline(sess->ssl_ctx, cfg->cert_inline) < 0)
 			goto err;
 	} else if (cfg->cert_file &&
@@ -1993,7 +2300,9 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 		ERR_print_errors_fp(stderr);
 		goto err;
 	}
-	if (cfg->key_inline) {
+	if (cfg->privkey_b64) {
+		/* loaded with the certificate above */
+	} else if (cfg->key_inline) {
 		if (use_key_inline(sess->ssl_ctx, cfg->key_inline) < 0)
 			goto err;
 	} else if (cfg->key_file &&
@@ -2003,8 +2312,14 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 		goto err;
 	}
 
-	/* Peer verification */
-	if (cfg->peer_fingerprint_count > 0) {
+	/* Peer verification: a mesh peer against the <peer> list, a server
+	 * against its peer-fingerprints or CA */
+	if (cfg->peer_count && *cfg->peer_count > 0) {
+		SSL_CTX_set_verify(sess->ssl_ctx,
+				   SSL_VERIFY_PEER |
+					   SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+				   verify_peer_entry_cb);
+	} else if (cfg->peer_fingerprint_count > 0) {
 		/* Custom fingerprint-based verification: no CA needed */
 		SSL_CTX_set_verify(sess->ssl_ctx,
 				   SSL_VERIFY_PEER |
@@ -2025,6 +2340,11 @@ int session_init(struct session *sess, const struct session_cfg *cfg)
 				   cfg->remote_cert_tls_server ?
 					   verify_peer_ca_cb :
 					   NULL);
+	} else {
+		/* never a handshake that verifies nobody */
+		plogmsg(sess->log_name,
+			"no ca or peer-fingerprint to verify the peer with\n");
+		goto err;
 	}
 
 	/* Create the SSL object with memory BIOs */
@@ -2037,6 +2357,8 @@ err:
 	session_free(sess);
 	return -1;
 }
+
+static void push_acc_free(struct session *sess);
 
 void session_free(struct session *sess)
 {
@@ -2056,6 +2378,7 @@ void session_free(struct session *sess)
 	OPENSSL_cleanse(sess->auth_token, sizeof(sess->auth_token));
 	OPENSSL_cleanse(sess->auth_token_user, sizeof(sess->auth_token_user));
 	sess->auth_token_set = sess->auth_token_user_set = false;
+	push_acc_free(sess);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2123,72 +2446,223 @@ static int pending_auth_secs(const char *rec)
  *   INFO_PRE,<EXTRA> / INFO,<EXTRA>   surface a URL/challenge once
  * Shared by the SESS_PULL and SESS_AUTH_PENDING states.
  */
+#define PUSH_ACC_MAX 65536
+
+static void push_acc_free(struct session *sess)
+{
+	if (sess->push_acc) {
+		OPENSSL_cleanse(sess->push_acc, sess->push_acc_len);
+		free(sess->push_acc);
+	}
+	sess->push_acc = NULL;
+	sess->push_acc_len = 0;
+}
+
+/*
+ * Add one PUSH_REPLY part (@opts, the text after "PUSH_REPLY,") to
+ * sess->push_acc.  A server splits a long reply into parts that end in
+ * "push-continuation 2", except the last, which ends in
+ * "push-continuation 1" (an unsplit reply has neither).  Returns 1 when
+ * more parts follow, 0 when sess->push_acc holds the whole reply, -1 on
+ * error.
+ */
+static int push_collect(struct session *sess, char *opts)
+{
+	char *last = strrchr(opts, ',');
+	const char *lo = last ? last + 1 : opts;
+	bool more = false;
+
+	if (!strncmp(lo, "push-continuation ", 18)) {
+		more = !strcmp(lo + 18, "2");
+		if (last)
+			*last = '\0';
+		else
+			*opts = '\0';
+	}
+
+	size_t len = strlen(opts);
+
+	if (sess->push_acc_len + len + 2 > PUSH_ACC_MAX) {
+		plogmsg(sess->log_name, "pull: PUSH_REPLY too long\n");
+		return -1;
+	}
+	/* not realloc(): the old buffer, which may hold an auth-token, is
+	 * wiped before it is freed
+	 */
+	char *p = malloc(sess->push_acc_len + len + 2);
+
+	if (!p)
+		return -1;
+	if (sess->push_acc) {
+		memcpy(p, sess->push_acc, sess->push_acc_len);
+		OPENSSL_cleanse(sess->push_acc, sess->push_acc_len + 1);
+		free(sess->push_acc);
+	}
+	sess->push_acc = p;
+	if (sess->push_acc_len && len)
+		p[sess->push_acc_len++] = ',';
+	memcpy(p + sess->push_acc_len, opts, len);
+	sess->push_acc_len += len;
+	p[sess->push_acc_len] = '\0';
+	return more ? 1 : 0;
+}
+
+/* Whether @msg, @len bytes so far, has just come to start with @word */
+static bool msg_starts(const char *msg, size_t len, const char *word)
+{
+	return len == strlen(word) && !memcmp(msg, word, len);
+}
+
+/*
+ * End the session if @msg (@len bytes) from our server is "RESTART" or
+ * "HALT", and return true. A stock client exits on a halt; uvpn leaves
+ * the link down and runs on, as it may run with no link at all.
+ */
+static bool server_pushed_end(struct session *sess, const char *msg,
+			      size_t len)
+{
+	bool halt = len >= 4 && !memcmp(msg, "HALT", 4);
+	const char *m = msg + (halt ? 4 : 7);
+	size_t n = len - (halt ? 4 : 7);
+
+	if (!halt && !(len >= 7 && !memcmp(msg, "RESTART", 7)))
+		return false;
+
+	sess->pushed_end = halt ? PUSHED_END_HALT : PUSHED_END_RESTART;
+	/* "[N]" after the comma asks for the next remote */
+	if (!halt && n >= 2 && m[0] == ',' && m[1] == '[')
+		for (size_t i = 2; i < n && m[i] != ']'; i++)
+			if (m[i] == 'N')
+				sess->pushed_end = PUSHED_END_RESTART_NEXT;
+
+	trace("RX %s (control channel)", halt ? "HALT" : "RESTART");
+	plogmsg(sess->log_name, "%s\n",
+		halt ? "server pushed a halt: not reconnecting" :
+		sess->pushed_end == PUSHED_END_RESTART_NEXT ?
+		       "server pushed a restart: reconnecting to the next remote" :
+		       "server pushed a restart: reconnecting");
+	sess->state = SESS_ERROR; /* reaped by main */
+	return true;
+}
+
 static void handle_pull_messages(struct session *sess)
 {
-	char buf[2048];
-	int n = SSL_read(sess->ssl, buf, sizeof(buf) - 1);
+	char buf[4096];
+	int n;
 
-	if (n <= 0)
-		return;
-	buf[n] = '\0';
+	/* drain every complete record: one packet can complete several */
+	while ((n = SSL_read(sess->ssl, buf, sizeof(buf) - 1)) > 0) {
+		buf[n] = '\0';
 
-	for (int off = 0; off < n; off += (int)strlen(buf + off) + 1) {
-		char *rec = buf + off;
+		for (int off = 0; off < n; off += (int)strlen(buf + off) + 1) {
+			char *rec = buf + off;
 
-		if (*rec == '\0')
-			continue;
+			if (*rec == '\0')
+				continue;
 
-		if (strncmp(rec, "PUSH_REPLY,", 11) == 0) {
-			trace("RX PUSH_REPLY");
-			if (apply_push_reply(sess, rec + 11) < 0 ||
-			    session_activate(sess) < 0)
+			if (strncmp(rec, "PUSH_REPLY,", 11) == 0) {
+				trace("RX PUSH_REPLY");
+				int more = push_collect(sess, rec + 11);
+
+				if (more > 0)
+					continue; /* wait for the next part */
+				if (more < 0 ||
+				    apply_push_reply(sess, sess->push_acc) < 0 ||
+				    session_activate(sess) < 0)
+					sess->state = SESS_ERROR;
+				push_acc_free(sess);
+				return; /* keys installed (or failed): done */
+			} else if (strncmp(rec, "AUTH_FAILED", 11) == 0) {
+				plogmsg(sess->log_name,
+					"server rejected authentication\n");
 				sess->state = SESS_ERROR;
-			return; /* keys installed (or failed): done */
-		} else if (strncmp(rec, "AUTH_FAILED", 11) == 0) {
-			plogmsg(sess->peer_name,
-				"server rejected authentication\n");
-			sess->state = SESS_ERROR;
-			return;
-		} else if (strncmp(rec, "AUTH_PENDING", 12) == 0 &&
-			   (rec[12] == '\0' || rec[12] == ',')) {
-			int secs = pending_auth_secs(rec);
+				return;
+			} else if (server_pushed_end(sess, rec, strlen(rec))) {
+				return;
+			} else if (strncmp(rec, "AUTH_PENDING", 12) == 0 &&
+				   (rec[12] == '\0' || rec[12] == ',')) {
+				int secs = pending_auth_secs(rec);
 
-			sess->pending_auth_until = now_secs() + secs;
-			if (sess->state != SESS_AUTH_PENDING) {
-				trace("STATE: PULL -> AUTH_PENDING (%ds)", secs);
-				sess->state = SESS_AUTH_PENDING;
-			}
-		} else if (strncmp(rec, "INFO_PRE,", 9) == 0 ||
-			   strncmp(rec, "INFO,", 5) == 0) {
-			const char *extra = rec + (rec[4] == '_' ? 9 : 5);
-			bool cr = strncmp(extra, "CR_TEXT:", 8) == 0;
-
-			/* Surface only methods we can complete: a URL (browser)
-			 * or an inline text challenge (answered via CR_RESPONSE).
-			 */
-			if (cr || strncmp(extra, "WEB_AUTH:", 9) == 0 ||
-			    strncmp(extra, "OPEN_URL:", 9) == 0) {
-				if (cr)
-					sess->cr_pending = true;
-				if (!sess->auth_pending_reported &&
-				    platform->auth_pending) {
-					/* Stock sends AUTH_PENDING before
-					 * INFO_PRE, so pending_auth_until is
-					 * already set; fall back to the default
-					 * window if it somehow is not. */
-					time_t nowt = now_secs();
-					unsigned tsecs =
-					    sess->pending_auth_until > nowt
-					    ? (unsigned)(sess->pending_auth_until
-							 - nowt)
-					    : UVPN_AUTH_PENDING_DEFAULT;
-
-					platform->auth_pending(sess->peer_name,
-							       extra, tsecs);
-					sess->auth_pending_reported = true;
+				sess->pending_auth_until = now_secs() + secs;
+				if (sess->state != SESS_AUTH_PENDING) {
+					trace("STATE: PULL -> AUTH_PENDING (%ds)", secs);
+					sess->state = SESS_AUTH_PENDING;
 				}
-			} else {
-				trace("RX INFO ignored");
+			} else if (strncmp(rec, "INFO_PRE,", 9) == 0 ||
+				   strncmp(rec, "INFO,", 5) == 0) {
+				const char *extra = rec + (rec[4] == '_' ? 9 : 5);
+				bool cr = strncmp(extra, "CR_TEXT:", 8) == 0;
+
+				/* Surface only methods we can complete: a URL (browser)
+				 * or an inline text challenge (answered via CR_RESPONSE).
+				 */
+				if (cr || strncmp(extra, "WEB_AUTH:", 9) == 0 ||
+				    strncmp(extra, "OPEN_URL:", 9) == 0) {
+					if (cr)
+						sess->cr_pending = true;
+					if (!sess->auth_pending_reported &&
+					    platform->auth_pending) {
+						/* Stock sends AUTH_PENDING before
+						 * INFO_PRE, so pending_auth_until is
+						 * already set; fall back to the default
+						 * window if it somehow is not. */
+						time_t nowt = now_secs();
+						unsigned tsecs =
+						    sess->pending_auth_until > nowt
+						    ? (unsigned)(sess->pending_auth_until
+								 - nowt)
+						    : UVPN_AUTH_PENDING_DEFAULT;
+
+						platform->auth_pending(sess->peer_name,
+								       extra, tsecs);
+						sess->auth_pending_reported = true;
+					}
+				} else {
+					trace("RX INFO ignored");
+				}
+			}
+		}
+	}
+}
+
+/*
+ * Control messages once the session is up. "EXIT" is acted on at once;
+ * from our server, "RESTART" and "HALT" at their end, as flags may
+ * follow. Anything else is skipped, wherever reads cut it, as one of
+ * these may come right behind it.
+ */
+static void handle_active_messages(struct session *sess)
+{
+	char buf[1024];
+	int n;
+
+	/* drain every complete record: one packet can complete several */
+	while ((n = SSL_read(sess->ssl, buf, sizeof(buf))) > 0) {
+		for (int i = 0; i < n; i++) {
+			const char *h = sess->msg_head;
+			size_t len;
+
+			if (!buf[i]) {
+				len = sess->msg_head_len;
+				sess->msg_head_len = 0; /* the next one starts */
+				if (sess->cfg.pull &&
+				    server_pushed_end(sess, h, len))
+					return;
+				continue;
+			}
+			if (sess->msg_head_len == sizeof(sess->msg_head))
+				continue; /* past every word looked for */
+			sess->msg_head[sess->msg_head_len++] = buf[i];
+			len = sess->msg_head_len;
+
+			if (msg_starts(h, len, "EXIT")) {
+				trace("RX EXIT (control channel)");
+				plogmsg(sess->log_name,
+					"peer %u announced exit\n",
+					sess->cfg.dco_peer_id);
+				/* reaped by main; no exit echo */
+				sess->state = SESS_ERROR;
+				return;
 			}
 		}
 	}
@@ -2211,16 +2685,16 @@ static int session_check_identity(struct session *sess)
 	if (!sess->auth_identity_set) {
 		snprintf(sess->auth_peer_name, sizeof(sess->auth_peer_name),
 			 "%s", sess->matched_peer_name);
-		sess->auth_fp_set = sess->matched_fp_set;
-		memcpy(sess->auth_fp, sess->matched_fp, sizeof(sess->auth_fp));
+		sess->auth_id_kind = sess->matched_id_kind;
+		memcpy(sess->auth_id, sess->matched_id, sizeof(sess->auth_id));
 		sess->auth_identity_set = true;
 		return 0;
 	}
 	if (strcmp(sess->auth_peer_name, sess->matched_peer_name) != 0 ||
-	    sess->auth_fp_set != sess->matched_fp_set ||
-	    (sess->auth_fp_set &&
-	     memcmp(sess->auth_fp, sess->matched_fp, sizeof(sess->auth_fp)))) {
-		plogmsg(sess->peer_name,
+	    sess->auth_id_kind != sess->matched_id_kind ||
+	    (sess->auth_id_kind != SESSION_ID_NONE &&
+	     memcmp(sess->auth_id, sess->matched_id, sizeof(sess->auth_id)))) {
+		plogmsg(sess->log_name,
 			"peer %u presented a different identity on rekey, dropping\n",
 			sess->cfg.dco_peer_id);
 		return -1;
@@ -2231,19 +2705,16 @@ static int session_check_identity(struct session *sess)
 /* Name of the key-exchange group the handshake settled on */
 static const char *tls_group_name(SSL *ssl)
 {
-#ifdef UVPN_WOLFSSL
-	const char *name = wolfSSL_get_curve_name(ssl);
-#else
 	const char *name = SSL_get0_group_name(ssl);
-#endif
 	return name ? name : "unknown";
 }
 
-static bool tls_group_allowed(const char *name)
+/* Whether @name is one of the colon-separated @groups */
+static bool tls_group_in(const char *groups, const char *name)
 {
 	size_t n = strlen(name);
 
-	for (const char *p = TLS_PQ_GROUPS; *p;) {
+	for (const char *p = groups; *p;) {
 		size_t len = strcspn(p, ":");
 
 		if (len == n && !strncasecmp(p, name, n))
@@ -2274,29 +2745,39 @@ static void drive_state_machine(struct session *sess)
 				return;
 			}
 
-			/* Raw-key mode: the verify callback recorded which
+			/* The verify callback recorded which
 			 * <peer> the remote authenticated as; adopt that name
 			 * as the session identity for all further logging
 			 * (re-fires on each rekey handshake).
 			 */
-			if (sess->rawkey_mode && sess->matched_peer_name[0])
+			if (sess->matched_peer_name[0]) {
 				snprintf(sess->peer_name,
 					 sizeof(sess->peer_name), "%s",
 					 sess->matched_peer_name);
+				snprintf(sess->log_name, sizeof(sess->log_name),
+					 "%s", sess->peer_name);
+			}
 
-			plogmsg(sess->peer_name, "%s, key exchange %s\n",
+			plogmsg(sess->log_name, "%s, key exchange %s\n",
 				SSL_get_version(sess->ssl),
 				tls_group_name(sess->ssl));
 
-			/* The context only offers post-quantum groups; refuse
-			 * anything else should the library disagree.
+			/* Refuse a group the context did not offer, should
+			 * the library disagree.
 			 */
-			if (!tls_group_allowed(tls_group_name(sess->ssl))) {
-				plogmsg(sess->peer_name,
-					"rejected: key exchange is not post-quantum\n");
+			const char *group = tls_group_name(sess->ssl);
+
+			if (!tls_group_in(tls_groups(sess), group)) {
+				plogmsg(sess->log_name,
+					"rejected: key exchange %s was not offered\n",
+					group);
 				sess->state = SESS_ERROR;
 				return;
 			}
+			if (!tls_group_in(TLS_PQ_GROUPS, group))
+				plogmsg(sess->log_name,
+					"WARNING: key exchange %s, no post-quantum protection\n",
+					group);
 
 			if (sess->cfg.is_initiator) {
 				/* The initiator writes key material first */
@@ -2365,28 +2846,9 @@ static void drive_state_machine(struct session *sess)
 		handle_pull_messages(sess);
 		break;
 
-	case SESS_ACTIVE: {
-		/*
-		 * Control-channel messages after session establishment
-		 * (OpenVPN-style NUL-terminated strings over TLS).  Only "EXIT"
-		 * (explicit exit notification) is understood.
-		 */
-		char msg[64];
-		int n = SSL_read(sess->ssl, msg, sizeof(msg) - 1);
-
-		if (n <= 0)
-			break; /* no application data pending */
-		msg[n] = '\0';
-
-		if (strncmp(msg, "EXIT", 4) == 0) {
-			trace("RX EXIT (control channel)");
-			plogmsg(sess->peer_name, "peer %u announced exit\n",
-				sess->cfg.dco_peer_id);
-			sess->state =
-				SESS_ERROR; /* reaped by main; no exit echo */
-		}
+	case SESS_ACTIVE:
+		handle_active_messages(sess);
 		break;
-	}
 
 	default:
 		break;
@@ -2427,8 +2889,8 @@ static int rekey_begin(struct session *sess)
 	sess->auth_pending_reported = false;
 	sess->cr_pending = false;
 
-	reliable_init(&sess->rel_send);
-	reliable_init(&sess->rel_recv);
+	reliable_restart(&sess->rel_send);
+	reliable_restart(&sess->rel_recv);
 
 	if (session_ssl_new(sess) < 0) {
 		sess->state = SESS_ERROR;
@@ -2444,7 +2906,7 @@ int session_rekey_start(struct session *sess)
 	if (sess->state != SESS_ACTIVE)
 		return 0; /* only an established session can renegotiate */
 
-	plogmsg(sess->peer_name, "peer %u rekey: renegotiating (key_id %u)\n",
+	plogmsg(sess->log_name, "peer %u rekey: renegotiating (key_id %u)\n",
 		sess->cfg.dco_peer_id, next_key_id(sess->key_id));
 
 	if (rekey_begin(sess) < 0)
@@ -2486,7 +2948,12 @@ int session_rekey_start(struct session *sess)
  *    of the reset that started this rekey — or the peer started
  *    simultaneously (both ends bump to the same key_id, so the streams
  *    stay aligned).  Consume packet 0 and (re-)ACK it.
+ *  - ACTIVE and key_id matches ours: a retransmission of the reset of
+ *    the rekey that has already completed here.  (Re-)ACK it.
  *  - anything else: stale or out of place, drop.
+ *
+ * Packets the peer sent after its reset may already sit in the receive
+ * window; the caller delivers them once packet 0 is consumed.
  */
 static void handle_soft_reset(struct session *sess, uint8_t key_id,
 			      uint32_t pkt_id)
@@ -2496,7 +2963,7 @@ static void handle_soft_reset(struct session *sess, uint8_t key_id,
 
 	if (sess->state == SESS_ACTIVE && key_id == next_key_id(sess->key_id)) {
 		trace("RX SOFT_RESET (key_id %u): joining rekey", key_id);
-		plogmsg(sess->peer_name,
+		plogmsg(sess->log_name,
 			"peer %u rekey: peer renegotiates (key_id %u)\n",
 			sess->cfg.dco_peer_id, key_id);
 		if (rekey_begin(sess) < 0)
@@ -2523,6 +2990,14 @@ static void handle_soft_reset(struct session *sess, uint8_t key_id,
 		if (sess->rel_recv.recv_next_id == 0)
 			sess->rel_recv.recv_next_id =
 				1; /* simultaneous reset */
+		reliable_queue_ack(&sess->rel_recv, 0);
+		send_ack_pkt(sess);
+	} else if (sess->state == SESS_ACTIVE && key_id == sess->key_id) {
+		/* Our ACK of the reset was lost; without a fresh one the peer
+		 * keeps retransmitting it.
+		 */
+		trace("RX SOFT_RESET (key_id %u): already rekeyed, re-ACK",
+		      key_id);
 		reliable_queue_ack(&sess->rel_recv, 0);
 		send_ack_pkt(sess);
 	} else {
@@ -2610,9 +3085,11 @@ static void session_become_responder(struct session *sess)
 	 * decrypt for us as a fellow initiator).
 	 */
 	memset(&sess->wrap_replay, 0, sizeof(sess->wrap_replay));
+	sess->peer_echoed_sid = false;
+	sess->tls_started = false;
 
-	reliable_init(&sess->rel_send);
-	reliable_init(&sess->rel_recv);
+	reliable_restart(&sess->rel_send);
+	reliable_restart(&sess->rel_recv);
 
 	if (session_ssl_new(sess) < 0) {
 		sess->state = SESS_ERROR;
@@ -2676,7 +3153,7 @@ static bool simopen_resolve(struct session *sess, uint8_t opcode,
 		return false;
 	}
 
-	plogmsg(sess->peer_name,
+	plogmsg(sess->log_name,
 		"peer %u simultaneous open — becoming responder (higher session id)\n",
 		sess->cfg.dco_peer_id);
 	session_become_responder(sess);
@@ -2687,12 +3164,76 @@ static bool simopen_resolve(struct session *sess, uint8_t opcode,
 /* Receive a UDP packet                                                  */
 /* ------------------------------------------------------------------ */
 
+void session_set_wrap_keys(struct session *sess, const struct tls_wrap_key *ini,
+			   const struct tls_wrap_key *resp)
+{
+	sess->cfg.wrap_key_initiator = *ini;
+	sess->cfg.wrap_key_responder = *resp;
+	sess->cfg.wrap_key = sess->cfg.is_initiator ? *ini : *resp;
+}
+
+/*
+ * Does the ACK block opening @plain (@len bytes) acknowledge packets of
+ * session @sid?  1 if so, 0 if it carries no ACKs, -1 if it names another
+ * session or is cut short.
+ */
+static int ack_names_session(const uint8_t *plain, size_t len,
+			     const uint8_t *sid)
+{
+	size_t off;
+
+	if (len < 1)
+		return -1;
+	if (!plain[0])
+		return 0;
+	off = 1 + (size_t)plain[0] * 4;
+	if (len < off + SESSION_ID_SIZE)
+		return -1;
+	return memcmp(plain + off, sid, SESSION_ID_SIZE) ? -1 : 1;
+}
+
+/*
+ * May control payload @opcode reach the TLS stream?  A responder feeds
+ * none until the initiator has acknowledged our reset under our session
+ * id: an initiator that cannot see our replies, behind a spoofed source
+ * address, must not draw our first flight, many times its own size and
+ * signed at some cost, to that address.
+ */
+static bool control_payload_allowed(const struct session *sess,
+				    uint8_t opcode)
+{
+	return sess->cfg.is_initiator || sess->peer_echoed_sid ||
+	       opcode != P_CONTROL_V1;
+}
+
+/*
+ * Let a responder's TLS handshake begin on its first TLS data, if the
+ * owner allows: false fails the session.
+ */
+static bool tls_start_allowed(struct session *sess, uint8_t opcode)
+{
+	if (sess->cfg.is_initiator || sess->tls_started ||
+	    opcode != P_CONTROL_V1)
+		return true;
+	if (sess->cfg.tls_start &&
+	    !sess->cfg.tls_start(sess, sess->cfg.hook_arg)) {
+		sess->state = SESS_ERROR;
+		return false;
+	}
+	sess->tls_started = true;
+	return true;
+}
+
 int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 			const struct sockaddr *src, socklen_t srclen)
 {
 	uint8_t plain[MAX_PKT_SIZE];
 	size_t plain_len;
 
+	/* a failed session only awaits teardown: it takes nothing more, so
+	 * neither asks its owner again nor acknowledges */
+	if (sess->state == SESS_ERROR)
+		return 0;
 	if (len < 1 + SESSION_ID_SIZE)
 		return 0;
 	/* Anything larger than MAX_PKT_SIZE plus the tls-crypt overhead
@@ -2766,7 +3307,7 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 	}
 
 	/* Remember peer address in case it floated (fresh packets only) */
-	if (src && srclen <= sizeof(sess->cfg.peer_addr)) {
+	if (src && (size_t)srclen <= sizeof(sess->cfg.peer_addr)) {
 		memcpy(&sess->cfg.peer_addr, src, srclen);
 		sess->cfg.peer_addrlen = srclen;
 	}
@@ -2788,6 +3329,15 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 	 */
 	const uint8_t *p = plain;
 	size_t remaining = plain_len;
+
+	switch (ack_names_session(plain, plain_len, sess->session_id)) {
+	case -1:
+		trace("RX DROP: ACK for another session");
+		return 0;
+	case 1:
+		sess->peer_echoed_sid = true;
+		break;
+	}
 
 	/* Parse ACK block (may free slots in the send window) */
 	if (!reliable_parse_ack_block(&sess->rel_send, &p, &remaining))
@@ -2819,23 +3369,49 @@ int session_recv_packet(struct session *sess, const uint8_t *buf, size_t len,
 
 	/* SOFT_RESET starts the peer's new stream: handle it before the
 	 * (old) receive window, which would discard packet 0 as a
-	 * duplicate of the previous stream.
+	 * duplicate of the previous stream.  Then fall through to the
+	 * delivery loop: packets 1+ that overtook the reset are already
+	 * buffered (and ACKed, so the peer will not send them again).
 	 */
 	if (opcode == P_CONTROL_SOFT_RESET_V1) {
 		handle_soft_reset(sess, key_id, pkt_id);
-		return 0;
-	}
+	} else {
+		/* Unacknowledged too, so that it is sent again once allowed */
+		if (!control_payload_allowed(sess, opcode)) {
+			trace("RX DROP: op=%u before our session id was echoed",
+			      opcode);
+			return 0;
+		}
+		if (!tls_start_allowed(sess, opcode))
+			return 0;
 
-	/* Queue ACK for this packet */
-	reliable_queue_ack(&sess->rel_recv, pkt_id);
+		/* Feed into receive window (the per-packet opcode is stored
+		 * with it, so out-of-order delivery keeps each payload's own
+		 * opcode rather than the opcode of whichever datagram
+		 * happened to flush it).
+		 */
+		enum rel_recv r = reliable_recv(&sess->rel_recv, pkt_id,
+						opcode, p, remaining);
 
-	/* Feed into receive window (the per-packet opcode is stored with it,
-	 * so out-of-order delivery keeps each payload's own opcode rather
-	 * than the opcode of whichever datagram happened to flush it).
-	 */
-	if (!reliable_recv(&sess->rel_recv, pkt_id, opcode, p, remaining)) {
-		trace("RX DROP: pid=%u duplicate or recv window full", pkt_id);
-		return 0; /* duplicate or buffer full */
+		/* Not ACKed, so that the peer sends it again */
+		if (r == REL_RECV_DROPPED) {
+			trace("RX DROP: pid=%u beyond the recv window", pkt_id);
+			return 0;
+		}
+
+		reliable_queue_ack(&sess->rel_recv, pkt_id);
+
+		if (r == REL_RECV_DUPLICATE) {
+			trace("RX DROP: pid=%u duplicate", pkt_id);
+			/* A duplicate means our ACK was lost: re-send it now,
+			 * or the peer keeps retransmitting. A responder waits
+			 * for the session id echo first, so that a spoofed
+			 * source cannot draw a reply per repeated reset.
+			 */
+			if (sess->cfg.is_initiator || sess->peer_echoed_sid)
+				send_ack_pkt(sess);
+			return 0;
+		}
 	}
 
 	/* Deliver in-order payloads */
@@ -2862,11 +3438,11 @@ void session_tick(struct session *sess)
 	time_t now = now_secs();
 
 	/* Retransmit overdue send-window entries */
-	struct rel_entry *e;
+	const struct rel_entry *e;
 
-	while ((e = reliable_retransmit(&sess->rel_send, now)) != NULL) {
-		trace("RETX op=%u pid=%u (timeout now %ds)", e->opcode,
-		      e->packet_id, e->timeout);
+	while ((e = reliable_retransmit(&sess->rel_send, now_ms())) != NULL) {
+		trace("RETX op=%u pid=%u (timeout now %dms)", e->opcode,
+		      e->packet_id, e->timeout_ms);
 		send_control_pkt(sess, e->opcode, sess->key_id, e->buf, e->len,
 				 e->packet_id);
 	}
@@ -2886,7 +3462,8 @@ void session_tick(struct session *sess)
 	 * auth is deferred (SESS_AUTH_PENDING): the server withholds the reply
 	 * on purpose and pushes it unsolicited (REQUEST_PUSH) when ready.
 	 */
-	if (sess->state == SESS_PULL && now - sess->last_push_req >= 2)
+	if (sess->state == SESS_PULL && !sess->push_acc &&
+	    now - sess->last_push_req >= 2)
 		send_push_request(sess);
 
 	/* Periodic renegotiation: replace the data-channel keys in-band

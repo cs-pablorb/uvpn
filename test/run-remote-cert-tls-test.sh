@@ -5,7 +5,7 @@
 # Copyright (C) 2026 Clavenza Srl
 # Author: Antonio Quartulli <antonio@clavenza.it>
 #
-# Topology as in run-server-interop-test.sh (stock --server, uvpn --pull over
+# Topology as in run-server-interop-test.sh (stock --server, uvpn pulling over
 # a veth pair), with a throw-away CA issuing:
 #
 #   srv   keyUsage + EKU serverAuth       the real server
@@ -165,12 +165,12 @@ start_server() {
     sleep 0.5
 }
 
-# start_client <trust option...>: uvpn --pull with the given verification
+# start_client <trust option...>: uvpn pulling with the given verification
 start_client() {
     [ -n "$CLI_PID" ] && { kill "$CLI_PID" 2>/dev/null || true; wait "$CLI_PID" 2>/dev/null || true; }
     : > "$CLI_LOG"
     ip netns exec "$CLI_NS" "$UVPN" \
-        --port "$VPN_PORT" --dev tun0 --pull \
+        --port "$VPN_PORT" --dev tun0 \
         --remote "$SRV_TRANSPORT" "$VPN_PORT" \
         --tls-crypt "$CERTS_DIR/tc.key" \
         --cert "$TMP/cli.crt" --key "$TMP/cli.key" \

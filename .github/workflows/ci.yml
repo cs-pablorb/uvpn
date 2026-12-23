@@ -1,0 +1,219 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# Build uvpn against libdco main, run the unit tests (also under ASan and
+# UBSan), cppcheck and the end-to-end suite on the userspace data plane,
+# cross build for Windows, and build and run the unit tests on macOS.
+#
+# The Linux jobs run in debian:trixie, which has the OpenSSL 3.5 uvpn
+# needs; the macOS job takes the runner image's OpenSSL and checks its
+# version.  ci/ holds the steps, so a job can be reproduced locally
+# (README, "Testing").
+name: CI
+
+# a pull request's commits build once, as the pull request
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      libdco-ref:
+        description: libdco branch, tag or commit to build against
+        default: main
+
+permissions:
+  contents: read
+
+# a newer push to a pull request supersedes the run in progress
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LIBDCO_REF: ${{ inputs.libdco-ref || 'main' }}
+
+jobs:
+  build:
+    name: build (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      # the checkout is a git clone only with git in the container
+      - name: Install git
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: uvpn
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microvpn/libdco
+          ref: ${{ env.LIBDCO_REF }}
+          path: libdco
+      - name: Install dependencies
+        run: uvpn/ci/deps.sh build
+      - name: Build
+        run: uvpn/ci/build.sh
+      - name: Unit tests
+        run: meson test -C uvpn/build --suite unit --print-errorlogs
+      # once: what cppcheck reports depends on its version, not on the
+      # compiler
+      - name: cppcheck
+        if: matrix.cc == 'gcc'
+        run: |
+          cppcheck --version
+          meson compile -C uvpn/build cppcheck
+
+  # libdco and uvpn with ASan and UBSan, and the unit tests under them
+  sanitizers:
+    name: sanitizers (unit tests)
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    env:
+      # gcc: its sanitizer runtimes come with the compiler, clang's are a
+      # package of their own on Debian
+      MESON_ARGS: -Db_sanitize=address,undefined
+      # No leak check yet: the config and main unit programs do not
+      # release the configs they parse, and LeakSanitizer fails them (#56)
+      ASAN_OPTIONS: detect_leaks=0
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - name: Install git
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: uvpn
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microvpn/libdco
+          ref: ${{ env.LIBDCO_REF }}
+          path: libdco
+      - name: Install dependencies
+        run: uvpn/ci/deps.sh build
+      - name: Build
+        run: uvpn/ci/build.sh
+      - name: libdco tests
+        run: meson test -C libdco/build --print-errorlogs
+      - name: Unit tests
+        run: meson test -C uvpn/build --suite unit --print-errorlogs
+
+  e2e:
+    name: e2e (userspace, ${{ matrix.shard }}/4)
+    needs: build
+    runs-on: ubuntu-24.04
+    # the tests set up user and network namespaces and tun devices
+    container:
+      image: debian:trixie
+      options: --privileged
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Install git
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: uvpn
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microvpn/libdco
+          ref: ${{ env.LIBDCO_REF }}
+          path: libdco
+      - name: Install dependencies
+        run: uvpn/ci/deps.sh e2e
+      - name: Build
+        run: uvpn/ci/build.sh
+      # the interop tests' reference: a stock OpenVPN-compatible 2.7 build
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/openvpn
+          key: openvpn-trixie-${{ hashFiles('uvpn/ci/openvpn.sh') }}
+      - name: Reference OpenVPN
+        run: uvpn/ci/openvpn.sh /opt/openvpn
+      - name: End-to-end tests
+        working-directory: uvpn
+        env:
+          BACKENDS: userspace
+          SHARD: ${{ matrix.shard }}/4
+          SKIP_UNIT: 1
+          UVPN_CI: 1
+          # the tests with two servers run both on it
+          OPENVPN_BIN: /opt/openvpn/sbin/openvpn
+          OPENVPN_BIN2: /opt/openvpn/sbin/openvpn
+        run: bash test/run-all.sh
+      - name: Keep the failed tests' logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs-${{ matrix.shard }}
+          path: /tmp/uvpn-runall-*.log
+          if-no-files-found: ignore
+
+  windows:
+    name: windows (mingw-w64 cross build)
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      - name: Install git
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: uvpn
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microvpn/libdco
+          ref: ${{ env.LIBDCO_REF }}
+          path: libdco
+      - name: Install dependencies
+        run: uvpn/ci/deps.sh windows
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/openssl-mingw
+          key: openssl-mingw-trixie-${{ hashFiles('uvpn/ci/openssl-mingw.sh') }}
+      - name: OpenSSL for mingw-w64
+        run: uvpn/ci/openssl-mingw.sh /opt/openssl-mingw
+      - name: Cross build
+        env:
+          OPENSSL_MINGW: /opt/openssl-mingw
+        run: uvpn/ci/build.sh windows
+
+  macos:
+    name: macos (build, unit tests)
+    # Intel: nothing here needs Apple silicon, and its runners are scarce
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: uvpn
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microvpn/libdco
+          ref: ${{ env.LIBDCO_REF }}
+          path: libdco
+      # The image has ninja, pkgconf and OpenSSL 3 already.  Homebrew builds
+      # most of what it installs from source on Intel, so meson comes from
+      # pip instead, at the version the Debian jobs get, by hash.
+      - name: Install meson
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes \
+              -r uvpn/ci/meson-requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          ossl=$(brew --prefix openssl@3)
+          export PKG_CONFIG_PATH="$ossl/lib/pkgconfig"
+          echo "OpenSSL $(pkg-config --modversion libcrypto), meson $(meson --version)"
+          pkg-config --atleast-version=3.5 libcrypto || {
+              echo "::error::the image's OpenSSL is older than the 3.5 uvpn needs"
+              exit 1
+          }
+          uvpn/ci/build.sh
+      - name: Unit tests
+        run: meson test -C uvpn/build --suite unit --print-errorlogs
