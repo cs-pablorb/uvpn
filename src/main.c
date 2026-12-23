@@ -1651,36 +1651,20 @@ static void revoke_session(struct app_ctx *ctx, int slot, const char *why)
 static const char *owned_elsewhere(const struct args *a,
 				   const struct session *s)
 {
-	const char *other = NULL;
+	const struct peer_id *pe = NULL;
+	uint8_t b[16] = { 0 };
 
-	for (int i = 0; i < a->peers.count; i++) {
-		const struct peer_id *pe = &a->peers.list[i];
-		uint8_t b[16];
-
-		if (!(s->peer_vpn4_announced && pe->vpn_ip4 &&
-		      inet_pton(AF_INET, pe->vpn_ip4, b) == 1 &&
-		      !memcmp(b, &s->peer_vpn4, 4)) &&
-		    !(s->peer_vpn6_announced && pe->vpn_ip6 &&
-		      inet_pton(AF_INET6, pe->vpn_ip6, b) == 1 &&
-		      !memcmp(b, &s->peer_vpn6, 16)))
-			continue;
-		if (!strcmp(pe->name, s->matched_peer_name))
-			return NULL;
-		other = pe->name;
+	if (s->peer_vpn4_announced) {
+		memcpy(b, &s->peer_vpn4, 4);
+		pe = peer_table_addr_owner(&a->peers, AF_INET, b,
+					   s->matched_peer_name);
 	}
-	for (int i = 0; !other && i < a->peers.count; i++) {
-		const struct peer_id *pe = &a->peers.list[i];
-
-		for (int r = 0; r < pe->iroute_count; r++)
-			if ((s->peer_vpn4_announced &&
-			     netconf_in_iroute(&pe->iroutes[r], AF_INET,
-					       &s->peer_vpn4)) ||
-			    (s->peer_vpn6_announced &&
-			     netconf_in_iroute(&pe->iroutes[r], AF_INET6,
-					       &s->peer_vpn6)))
-				other = pe->name;
+	if (!pe && s->peer_vpn6_announced) {
+		memcpy(b, &s->peer_vpn6, 16);
+		pe = peer_table_addr_owner(&a->peers, AF_INET6, b,
+					   s->matched_peer_name);
 	}
-	return other;
+	return pe ? pe->name : NULL;
 }
 
 /*

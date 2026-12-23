@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 struct peer_id;
+struct peer_iroute;
 
 /*
  * A list of SHA-256 fingerprints, on the heap.  fp_list_sort sorts it and
@@ -43,10 +44,19 @@ struct peer_name_ref {
 	int peer;
 };
 
+/* A vpn-ip (@r NULL), or the network of iroute @r */
+struct peer_addr_ref {
+	int fam;
+	uint8_t addr[16];
+	const struct peer_iroute *r;
+	int peer;
+};
+
 /*
  * The <peer> blocks, in config order, and their indexes: by_hash holds
  * each one's SHA-256, of its DER SubjectPublicKeyInfo for a raw-key one,
- * else its certificate fingerprint; by_name holds each one's name.
+ * else its certificate fingerprint; by_name holds each one's name; pins
+ * and nets hold their vpn-ips and iroutes, by address.
  */
 struct peer_table {
 	struct peer_id *list;
@@ -55,12 +65,26 @@ struct peer_table {
 	struct peer_ref *by_hash;
 	int nhash;
 	struct peer_name_ref *by_name;
+	struct peer_addr_ref *pins, *nets;
+	int npin, nnet;
 };
 
 /* A new zeroed entry at the end; NULL when out of memory or full (@max) */
 struct peer_id *peer_table_add(struct peer_table *t, int max);
 /* Build the name index; -1 on a name used twice (logged) */
 int peer_table_index_names(struct peer_table *t);
+/* Build the vpn-ip and iroute indexes; -1 when out of memory (logged) */
+int peer_table_index_addrs(struct peer_table *t);
+/* The first vpn-ip at or above @addr, as an index in t->pins */
+int peer_table_pin_from(const struct peer_table *t, int fam,
+			const uint8_t addr[16]);
+/*
+ * The <peer> other than @self that pins VPN IP @addr (zero-padded) or has it
+ * in an iroute.  NULL if none, or if @self pins it too.
+ */
+const struct peer_id *peer_table_addr_owner(const struct peer_table *t, int fam,
+					    const uint8_t addr[16],
+					    const char *self);
 /* -1 if two <peer>s name one identity, a pubkey or a fingerprint (logged) */
 int peer_table_check_identities(const struct peer_table *t);
 /*

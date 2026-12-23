@@ -4,6 +4,7 @@
  *
  * See trust.h for the contract.
  */
+#include "compat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -286,9 +287,136 @@ const struct peer_id *peer_table_by_name(const struct peer_table *t,
 	return NULL;
 }
 
+static int addr_cmp(const struct peer_addr_ref *a, int fam,
+		    const uint8_t addr[16])
+{
+	int c = (a->fam > fam) - (a->fam < fam);
+
+	return c ? c : memcmp(a->addr, addr, sizeof(a->addr));
+}
+
+/* By address, then prefix length, then config order */
+static int addr_ref_cmp(const void *x, const void *y)
+{
+	const struct peer_addr_ref *a = x, *b = y;
+	int c = addr_cmp(a, b->fam, b->addr);
+
+	if (!c && a->r && b->r)
+		c = (a->r->prefix > b->r->prefix) -
+		    (a->r->prefix < b->r->prefix);
+	return c ? c : (a->peer > b->peer) - (a->peer < b->peer);
+}
+
+/* The first of the @n refs in @v at or above @addr; @n if none */
+static int addr_from(const struct peer_addr_ref *v, int n, int fam,
+		     const uint8_t addr[16])
+{
+	int lo = 0, hi = n;
+
+	while (lo < hi) {
+		int mid = lo + (hi - lo) / 2;
+
+		if (addr_cmp(&v[mid], fam, addr) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+static void drop_addrs(struct peer_table *t)
+{
+	free(t->pins);
+	free(t->nets);
+	t->pins = t->nets = NULL;
+	t->npin = t->nnet = 0;
+}
+
+int peer_table_index_addrs(struct peer_table *t)
+{
+	size_t npin = 0, nnet = 0;
+
+	drop_addrs(t);
+	for (int i = 0; i < t->count; i++) {
+		npin += !!t->list[i].vpn_ip4 + !!t->list[i].vpn_ip6;
+		nnet += (size_t)t->list[i].iroute_count;
+	}
+	if (npin)
+		t->pins = calloc(npin, sizeof(*t->pins));
+	if (nnet)
+		t->nets = calloc(nnet, sizeof(*t->nets));
+	if ((npin && !t->pins) || (nnet && !t->nets)) {
+		drop_addrs(t);
+		logmsg("config: out of memory\n");
+		return -1;
+	}
+	for (int i = 0; i < t->count; i++) {
+		const struct peer_id *pe = &t->list[i];
+		const char *pin[2] = { pe->vpn_ip4, pe->vpn_ip6 };
+
+		for (int f = 0; f < 2; f++) {
+			struct peer_addr_ref q = {
+				.fam = f ? AF_INET6 : AF_INET, .peer = i
+			};
+
+			if (pin[f] && inet_pton(q.fam, pin[f], q.addr) == 1)
+				t->pins[t->npin++] = q;
+		}
+		for (int k = 0; k < pe->iroute_count; k++) {
+			struct peer_addr_ref *q = &t->nets[t->nnet++];
+
+			q->fam = pe->iroutes[k].fam;
+			memcpy(q->addr, pe->iroutes[k].net, sizeof(q->addr));
+			q->r = &pe->iroutes[k];
+			q->peer = i;
+		}
+	}
+	if (t->npin)
+		qsort(t->pins, (size_t)t->npin, sizeof(*t->pins), addr_ref_cmp);
+	if (t->nnet)
+		qsort(t->nets, (size_t)t->nnet, sizeof(*t->nets), addr_ref_cmp);
+	return 0;
+}
+
+int peer_table_pin_from(const struct peer_table *t, int fam,
+			const uint8_t addr[16])
+{
+	return addr_from(t->pins, t->npin, fam, addr);
+}
+
+const struct peer_id *peer_table_addr_owner(const struct peer_table *t, int fam,
+					    const uint8_t addr[16],
+					    const char *self)
+{
+	const struct peer_id *owner = NULL;
+	uint8_t net[16];
+
+	for (int i = peer_table_pin_from(t, fam, addr);
+	     i < t->npin && !addr_cmp(&t->pins[i], fam, addr); i++) {
+		owner = &t->list[t->pins[i].peer];
+		if (!strcmp(owner->name, self))
+			return NULL;
+	}
+	if (owner || !t->nnet)
+		return owner;
+
+	/* the networks that can hold @addr are @addr cut to each length */
+	memcpy(net, addr, sizeof(net));
+	for (int len = fam == AF_INET ? 32 : 128; len >= 0; len--) {
+		if (len < 128)
+			net[len / 8] &= (uint8_t)~(0x80 >> (len % 8));
+		for (int i = addr_from(t->nets, t->nnet, fam, net);
+		     i < t->nnet && !addr_cmp(&t->nets[i], fam, net); i++)
+			if (t->nets[i].r->prefix == len)
+				return &t->list[t->nets[i].peer];
+	}
+	return NULL;
+}
+
 void peer_table_free(struct peer_table *t)
 {
 	drop_keys(t);
+	drop_addrs(t);
 	free(t->by_name);
 	for (int i = 0; i < t->count; i++)
 		free(t->list[i].iroutes);

@@ -857,6 +857,7 @@ static void test_owned_elsewhere(void)
 	p[1].name = "free";
 	p[2].name = "v4only";
 	p[2].vpn_ip4 = "10.0.0.3";
+	CHECK(peer_table_index_addrs(&a.peers) == 0);
 
 	/* an unpinned <peer>, as a dialed session too, and no <peer> */
 	inet_pton(AF_INET, "10.0.0.2", &s.peer_vpn4);
@@ -881,12 +882,14 @@ static void test_owned_elsewhere(void)
 	s.peer_vpn6_announced = false;
 	p[2].iroutes = &net4;
 	p[2].iroute_count = 1;
+	CHECK(peer_table_index_addrs(&a.peers) == 0);
 	inet_pton(AF_INET, "10.1.3.9", &s.peer_vpn4);
 	CHECK(!strcmp(owned_elsewhere(&a, &s), "v4only"));
 	inet_pton(AF_INET, "10.1.4.9", &s.peer_vpn4);
 	CHECK(!owned_elsewhere(&a, &s));
 	p[0].iroutes = &net6;
 	p[0].iroute_count = 1;
+	CHECK(peer_table_index_addrs(&a.peers) == 0);
 	inet_pton(AF_INET6, "fd01::9", &s.peer_vpn6);
 	CHECK(!owned_elsewhere(&a, &s));
 	s.peer_vpn6_announced = true;
@@ -894,7 +897,98 @@ static void test_owned_elsewhere(void)
 
 	/* a reload dropped the <peer>s: their addresses are free again */
 	a.peers.count = 0;
+	CHECK(peer_table_index_addrs(&a.peers) == 0);
 	CHECK(!owned_elsewhere(&a, &s));
+}
+
+/* What owned_elsewhere() looks up, by a pass over every <peer> */
+static bool owned_by_scan(const struct args *a, const struct session *s)
+{
+	bool other = false;
+
+	for (int i = 0; i < a->peers.count; i++) {
+		const struct peer_id *pe = &a->peers.list[i];
+		uint8_t b[16];
+		bool pin = pe->vpn_ip4 &&
+			   inet_pton(AF_INET, pe->vpn_ip4, b) == 1 &&
+			   !memcmp(b, &s->peer_vpn4, 4);
+
+		if (pin && !strcmp(pe->name, s->matched_peer_name))
+			return false;
+		other |= pin;
+		for (int r = 0; r < pe->iroute_count; r++)
+			other |= netconf_in_iroute(&pe->iroutes[r], AF_INET,
+						   &s->peer_vpn4);
+	}
+	return other;
+}
+
+/* A repeatable number below @n */
+static uint32_t rnd(uint32_t n)
+{
+	static uint32_t seed = 1;
+
+	seed = seed * 1103515245 + 12345;
+	return (seed >> 16) % n;
+}
+
+/* The index agrees with a scan, over nested networks and shared pins */
+static void test_owned_elsewhere_scan(void)
+{
+	enum { N = 40 };
+	static struct peer_id p[N];
+	static struct peer_iroute r[N];
+	static char name[N][8], ip[N][20];
+	int owned = 0, bad = 0;
+
+	for (int round = 0; round < 200; round++) {
+		struct args a = { .peers = { .list = p, .count = N } };
+
+		memset(p, 0, sizeof(p));
+		for (int i = 0; i < N; i++) {
+			snprintf(name[i], sizeof(name[i]), "p%d", i);
+			p[i].name = name[i];
+			if (rnd(2)) {
+				uint32_t h = rnd(64);
+
+				snprintf(ip[i], sizeof(ip[i]), "10.0.%u.%u",
+					 h / 32, h % 32);
+				p[i].vpn_ip4 = ip[i];
+			}
+			if (rnd(3))
+				continue;
+			int len = 20 + (int)rnd(13);
+			uint32_t n = 0x0a010000 | rnd(4096);
+
+			n = htonl(n & (0xffffffffu << (32 - len)));
+			r[i] = (struct peer_iroute){ .fam = AF_INET,
+						     .prefix = len };
+			memcpy(r[i].net, &n, 4);
+			p[i].iroutes = &r[i];
+			p[i].iroute_count = 1;
+		}
+		CHECK(peer_table_index_addrs(&a.peers) == 0);
+		for (int k = 0; k < 200; k++) {
+			struct session s = { .peer_vpn4_announced = true };
+			uint32_t n = rnd(2) ? 0x0a010000 | rnd(4096) :
+					      0x0a000000 | rnd(544);
+
+			n = htonl(n);
+			memcpy(&s.peer_vpn4, &n, 4);
+			if (rnd(2))
+				snprintf(s.matched_peer_name,
+					 sizeof(s.matched_peer_name), "p%u",
+					 rnd(N));
+			bool got = owned_elsewhere(&a, &s) != NULL;
+
+			bad += got != owned_by_scan(&a, &s);
+			owned += got;
+		}
+		a.peers.count = 0;
+		CHECK(peer_table_index_addrs(&a.peers) == 0);
+	}
+	CHECK(bad == 0);
+	CHECK(owned > 1000 && owned < 39000);
 }
 
 /* A session of <peer> @name holding VPN IP @ip, in slot @slot */
@@ -2412,6 +2506,7 @@ int main(void)
 	RUN(test_peer_same);
 	RUN(test_same_identity);
 	RUN(test_owned_elsewhere);
+	RUN(test_owned_elsewhere_scan);
 	RUN(test_reload_trust_pins);
 	RUN(test_link_adopts);
 	RUN(test_reload_plan_unchanged);

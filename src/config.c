@@ -376,32 +376,6 @@ static bool iroute_same(const struct peer_iroute *x,
 	       !memcmp(x->net, y->net, sizeof(x->net));
 }
 
-/* A network, or a pinned vpn-ip, and the <peer> it belongs to */
-struct iroute_ref {
-	int fam;
-	uint8_t addr[16];
-	const struct peer_iroute *r; /* NULL for a vpn-ip */
-	int peer;
-};
-
-static int iroute_addr_cmp(const struct iroute_ref *a,
-			   const struct iroute_ref *b)
-{
-	int c = (a->fam > b->fam) - (a->fam < b->fam);
-
-	return c ? c : memcmp(a->addr, b->addr, sizeof(a->addr));
-}
-
-static int iroute_ref_cmp(const void *x, const void *y)
-{
-	const struct iroute_ref *a = x, *b = y;
-	int c = iroute_addr_cmp(a, b);
-
-	if (!c && a->r && b->r)
-		c = (a->r->prefix > b->r->prefix) - (a->r->prefix < b->r->prefix);
-	return c ? c : (a->peer > b->peer) - (a->peer < b->peer);
-}
-
 /*
  * Refuse a network behind two <peer>s, and one that takes our own or a
  * <peer>'s vpn-ip with it.  Both lists are sorted, so this costs
@@ -410,90 +384,41 @@ static int iroute_ref_cmp(const void *x, const void *y)
 static int check_iroutes(const struct args *a)
 {
 	const struct peer_table *t = &a->peers;
-	struct iroute_ref *nets = NULL, *pins = NULL;
-	int nnet = 0, npin = 0, ret = -1;
 
-	for (int i = 0; i < t->count; i++)
-		nnet += t->list[i].iroute_count;
-	if (!nnet)
-		return 0;
-	nets = calloc(nnet, sizeof(*nets));
-	pins = calloc(2 * (size_t)t->count, sizeof(*pins));
-	if (!nets || !pins) {
-		logmsg("uvpn: out of memory\n");
-		goto out;
-	}
-	nnet = 0;
-	for (int i = 0; i < t->count; i++) {
-		const struct peer_id *pe = &t->list[i];
-		const char *pin[2] = { pe->vpn_ip4, pe->vpn_ip6 };
-
-		for (int k = 0; k < pe->iroute_count; k++) {
-			struct iroute_ref *q = &nets[nnet++];
-
-			q->fam = pe->iroutes[k].fam;
-			memcpy(q->addr, pe->iroutes[k].net, sizeof(q->addr));
-			q->r = &pe->iroutes[k];
-			q->peer = i;
-		}
-		for (int f = 0; f < 2; f++) {
-			struct iroute_ref *q = &pins[npin];
-
-			q->fam = f ? AF_INET6 : AF_INET;
-			q->peer = i;
-			if (pin[f] && inet_pton(q->fam, pin[f], q->addr) == 1)
-				npin++;
-		}
-	}
-	qsort(nets, nnet, sizeof(*nets), iroute_ref_cmp);
-	qsort(pins, npin, sizeof(*pins), iroute_ref_cmp);
-
-	for (int i = 0; i < nnet; i++) {
-		const struct peer_iroute *r = nets[i].r;
-		const struct peer_id *pe = &t->list[nets[i].peer];
+	for (int i = 0; i < t->nnet; i++) {
+		const struct peer_iroute *r = t->nets[i].r;
+		const struct peer_id *pe = &t->list[t->nets[i].peer];
 		const char *own = r->fam == AF_INET ? a->local_vpn4 :
 						      a->local_vpn6;
 
 		/* equal networks sort next to each other, in config order */
-		if (i && iroute_same(nets[i - 1].r, r)) {
+		if (i && iroute_same(t->nets[i - 1].r, r)) {
 			logmsg("uvpn: iroute %s/%d behind both <peer> %s and %s\n",
-			       r->dst, r->prefix, t->list[nets[i - 1].peer].name,
-			       pe->name);
-			goto out;
+			       r->dst, r->prefix,
+			       t->list[t->nets[i - 1].peer].name, pe->name);
+			return -1;
 		}
 		if (iroute_covers(r, own)) {
 			logmsg("uvpn: <peer> %s: iroute %s/%d covers our own address %s\n",
 			       pe->name, r->dst, r->prefix, own);
-			goto out;
+			return -1;
 		}
 		/* the addresses it covers are a range from its network up, so
 		 * only the first vpn-ip at or above the network can be one */
-		int lo = 0, hi = npin;
+		int k = peer_table_pin_from(t, r->fam, r->net);
 
-		while (lo < hi) {
-			int mid = lo + (hi - lo) / 2;
-
-			if (iroute_addr_cmp(&pins[mid], &nets[i]) < 0)
-				lo = mid + 1;
-			else
-				hi = mid;
-		}
-		if (lo < npin && pins[lo].fam == r->fam &&
-		    iroute_has(r, pins[lo].addr)) {
-			const struct peer_id *o = &t->list[pins[lo].peer];
+		if (k < t->npin && t->pins[k].fam == r->fam &&
+		    iroute_has(r, t->pins[k].addr)) {
+			const struct peer_id *o = &t->list[t->pins[k].peer];
 
 			logmsg("uvpn: <peer> %s: iroute %s/%d covers the vpn-ip %s of <peer> %s\n",
 			       pe->name, r->dst, r->prefix,
 			       r->fam == AF_INET ? o->vpn_ip4 : o->vpn_ip6,
 			       o->name);
-			goto out;
+			return -1;
 		}
 	}
-	ret = 0;
-out:
-	free(nets);
-	free(pins);
-	return ret;
+	return 0;
 }
 
 /*
@@ -1720,6 +1645,7 @@ int parse_args(int argc, char **argv, struct args *a)
 	}
 	if (peer_table_index_names(&a->peers) < 0 ||
 	    peer_table_check_identities(&a->peers) < 0 ||
+	    peer_table_index_addrs(&a->peers) < 0 ||
 	    check_iroutes(a) < 0)
 		return -1;
 	fp_list_sort(&a->fps);
